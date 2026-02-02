@@ -1,0 +1,319 @@
+from dash import dcc, html, callback, Input, Output, dash_table
+import dash_bootstrap_components as dbc
+import plotly.express as px
+import plotly.graph_objects as go
+import pandas as pd
+from src.dashboard import data_loader, config
+
+layout = dbc.Container([
+    dbc.Row([
+        dbc.Col(html.H2("Visão Geral e Resumo Executivo", className="text-primary"), width=12)
+    ], className="mb-4"),
+
+    dbc.Row([
+        dbc.Col(
+            dbc.Alert(
+                [
+                    html.Strong("Como interpretar rapidamente:"),
+                    html.Ul([
+                        html.Li("Benford: chi-quadrado baixo indica aderência; alerta quando alto."),
+                        html.Li("Consenso: mais modelos = maior confiança; filtre por consenso mínimo."),
+                        html.Li("Série temporal: eventos com ≥3 modelos marcados em laranja."),
+                    ], className="mb-0")
+                ],
+                color="info", className="mb-3", style={"fontSize": "13px"}
+            ), width=12
+        )
+    ]),
+    
+    dbc.Row([
+        dbc.Col(dbc.Card([
+            dbc.CardBody([
+                html.P("Total de Registros", style={"fontSize": "14px", "fontWeight": "600", "margin": "0"}),
+                html.Div(id="total-records", style={"fontSize": "16px", "fontWeight": "bold", "color": "#00A8E8", "margin": "0.5rem 0"})
+            ])
+        ], color="light", inverse=False, style={"border": "1px solid #ddd"}), width=3),
+        dbc.Col(dbc.Card([
+            dbc.CardBody([
+                html.P("Total de Potenciais Anomalias", style={"fontSize": "14px", "fontWeight": "600", "margin": "0"}),
+                html.Div(id="total-anomalies", style={"fontSize": "16px", "fontWeight": "bold", "color": "#F25F5C", "margin": "0.5rem 0"})
+            ])
+        ], color="light", inverse=False, style={"border": "1px solid #ddd"}), width=3),
+         dbc.Col(dbc.Card([
+            dbc.CardBody([
+                html.P("Valor Total (R$)", style={"fontSize": "14px", "fontWeight": "600", "margin": "0"}),
+                html.Div(id="total-value", style={"fontSize": "16px", "fontWeight": "bold", "color": "#00CC66", "margin": "0.5rem 0"})
+            ])
+        ], color="light", inverse=False, style={"border": "1px solid #ddd"}), width=3),
+         dbc.Col(dbc.Card([
+            dbc.CardBody([
+                html.P("Valor Anômalo (R$)", style={"fontSize": "14px", "fontWeight": "600", "margin": "0"}),
+                html.Div(id="anomalous-value", style={"fontSize": "16px", "fontWeight": "bold", "color": "#FFD166", "margin": "0.5rem 0"})
+            ])
+        ], color="light", inverse=False, style={"border": "1px solid #ddd"}), width=3),
+    ], className="mb-4"),
+
+    # Consensus Metrics
+    dbc.Row([
+        dbc.Col(dbc.Card([
+            dbc.CardBody([
+                html.P("Detectado por 4 Modelos", style={"fontSize": "14px", "fontWeight": "600", "margin": "0"}),
+                html.Div(id="consensus-4", style={"fontSize": "16px", "fontWeight": "bold", "color": "#343A40", "margin": "0.5rem 0"})
+            ])
+        ], color="light", inverse=False, style={"border": "1px solid #ddd"}), width=3),
+        dbc.Col(dbc.Card([
+            dbc.CardBody([
+                html.P("Detectado por 3 Modelos", style={"fontSize": "14px", "fontWeight": "600", "margin": "0"}),
+                html.Div(id="consensus-3", style={"fontSize": "16px", "fontWeight": "bold", "color": "#343A40", "margin": "0.5rem 0"})
+            ])
+        ], color="light", inverse=False, style={"border": "1px solid #ddd"}), width=3),
+        dbc.Col(dbc.Card([
+            dbc.CardBody([
+                html.P("Detectado por 2 Modelos", style={"fontSize": "14px", "fontWeight": "600", "margin": "0"}),
+                html.Div(id="consensus-2", style={"fontSize": "16px", "fontWeight": "bold", "color": "#343A40", "margin": "0.5rem 0"})
+            ])
+        ], color="light", inverse=False, style={"border": "1px solid #ddd"}), width=3),
+        dbc.Col(dbc.Card([
+            dbc.CardBody([
+                html.P("Detectado por 1 Modelo", style={"fontSize": "14px", "fontWeight": "600", "margin": "0"}),
+                html.Div(id="consensus-1", style={"fontSize": "16px", "fontWeight": "bold", "color": "#343A40", "margin": "0.5rem 0"})
+            ])
+        ], color="light", inverse=False, style={"border": "1px solid #ddd"}), width=3),
+    ], className="mb-4"),
+
+    dbc.Row([
+        dbc.Col([
+            dcc.Graph(id='anomalies-by-model', style={'height': '400px'})
+        ], width=6),
+        dbc.Col([
+            dbc.Row([
+                dbc.Col([
+                    dcc.Dropdown(
+                        id='anomaly-agg',
+                        options=[
+                            {"label": "Diário", "value": "D"},
+                            {"label": "Semanal", "value": "W"},
+                            {"label": "Mensal", "value": "M"},
+                        ],
+                        value="D",
+                        clearable=False,
+                        style={"marginBottom": "0.5rem"}
+                    )
+                ], width=12)
+            ]),
+            dcc.Graph(id='anomalies-over-time', style={'height': '360px'})
+        ], width=6)
+    ]),
+
+    dbc.Row([
+        dbc.Col(dcc.Graph(id='benford-first-digit', style={'height': '320px'}), width=4),
+        dbc.Col(dcc.Graph(id='benford-first-two-digits', style={'height': '320px'}), width=4),
+        dbc.Col(dcc.Graph(id='benford-second-digit', style={'height': '320px'}), width=4),
+    ], className="mt-4"),
+    
+    dbc.Row([
+        dbc.Col([
+            html.H4("Anomalias com Consenso (> 1 Modelo)", className="mt-4 mb-3"),
+            dash_table.DataTable(
+                id='consensus-table',
+                columns=[
+                    {"name": "Empresa", "id": "emp"},
+                    {"name": "Documento", "id": "no_doc"},
+                    {"name": "Lotação", "id": "nome_lotacao"},
+                    {"name": "Data", "id": "data_lancto"},
+                    {"name": "Valor", "id": "mont_mi"},
+                    {"name": "Tipo Doc", "id": "doc_tipo"},
+                    {"name": "Modelos", "id": "detected_by"},
+                ],
+                style_table={'overflowX': 'auto'},
+                style_cell={'textAlign': 'left', 'fontFamily': 'Arial'},
+                style_header={
+                    'backgroundColor': 'rgb(230, 230, 230)',
+                    'fontWeight': 'bold'
+                },
+                page_size=10
+            )
+        ], width=12)
+    ]),
+    html.Div(id="dummy-input", style={"display": "none"})
+], fluid=True)
+
+
+def get_overview_figures(agg_freq: str = "D"):
+    # Load Base Data for Total Records and Total Value
+    df_base = data_loader.load_base_data()
+    
+    if df_base.empty:
+        total_records = 0
+        total_val = 0
+    else:
+        total_records = len(df_base)
+        total_val = df_base['mont_mi'].sum()
+
+    # Load Ensemble Data for Anomalies
+    df_ensemble = data_loader.load_data()
+    
+    consensus_counts = {4: 0, 3: 0, 2: 0, 1: 0}
+    table_data = []
+
+    if df_ensemble.empty:
+        total_anomalies = 0
+        anom_val = 0
+        anomalies = pd.DataFrame()
+    else:
+        total_anomalies = len(df_ensemble)
+        anom_val = df_ensemble[config.VALUE_COL].sum()
+        anomalies = df_ensemble
+        
+        # Calculate Consensus Counts and Table Data
+        if 'detected_by' in df_ensemble.columns:
+            # Count commas + 1 to get number of models
+            def count_models(x):
+                if pd.isna(x) or not str(x).strip(): return 0
+                return len([m.strip() for m in str(x).split(',') if m.strip()])
+            
+            df_ensemble['model_count'] = df_ensemble['detected_by'].apply(count_models)
+            counts = df_ensemble['model_count'].value_counts()
+            for k, v in counts.items():
+                if k in consensus_counts:
+                    consensus_counts[k] = v
+            
+            # Prepare Table Data (Consensus > 1)
+            consensus_df = df_ensemble[df_ensemble['model_count'] > 1].copy()
+            
+            # Format Date and Value for Table
+            if 'data_lancto' in consensus_df.columns:
+                 consensus_df['data_lancto'] = pd.to_datetime(consensus_df['data_lancto'], dayfirst=True, errors='coerce').dt.strftime('%d/%m/%Y')
+            
+            if 'mont_mi' in consensus_df.columns:
+                 consensus_df['mont_mi'] = consensus_df['mont_mi'].apply(lambda x: f"R$ {x:,.2f}".replace(',', 'X').replace('.', ',').replace('X', '.'))
+
+            # Select only columns that exist
+            desired_cols = ['emp', 'no_doc', 'nome_lotacao', 'data_lancto', 'mont_mi', 'doc_tipo', 'detected_by']
+            available_cols = [col for col in desired_cols if col in consensus_df.columns]
+            table_data = consensus_df[available_cols].to_dict('records') if available_cols else []
+
+    def format_currency_millions(val):
+        val_mi = val / 1_000_000
+        return f"R$ {val_mi:,.2f} Mi".replace(",", "X").replace(".", ",").replace("X", ".")
+
+    # Graph 1: Anomalies by Model (From individual files)
+    model_counts = {}
+    for model_name, model_key in config.MODELS.items():
+        if model_key == 'ensemble': continue
+        df_model = data_loader.get_model_data(model_name)
+        if not df_model.empty:
+            model_counts[model_name] = len(df_model)
+    
+    if model_counts:
+        df_counts = pd.DataFrame(list(model_counts.items()), columns=['Model', 'Count'])
+        fig_models = px.bar(df_counts, x='Model', y='Count', title="Anomalias por Modelo (Individual)", template=config.PLOTLY_TEMPLATE)
+        fig_models.update_traces(marker_color=config.COLORS['primary'])
+        fig_models.update_layout(title_font_size=16, height=400)
+    else:
+        fig_models = go.Figure()
+        fig_models.update_layout(title="Dados de modelos individuais não encontrados", template=config.PLOTLY_TEMPLATE, title_font_size=16, height=400)
+
+    # Graph 2: Time Series (From Ensemble)
+    def build_time_series(freq: str):
+        if anomalies.empty or config.DATE_COL not in anomalies.columns:
+            fig_empty = go.Figure()
+            fig_empty.update_layout(title="Sem dados temporais de anomalias", template=config.PLOTLY_TEMPLATE, title_font_size=16, height=360)
+            return fig_empty
+        df_time = anomalies.copy()
+        df_time[config.DATE_COL] = pd.to_datetime(df_time[config.DATE_COL], dayfirst=True, errors='coerce')
+        anom_time = df_time.set_index(config.DATE_COL).resample(freq).size().reset_index(name='Frequência')
+
+        # Eventos com >=3 modelos
+        events = pd.DataFrame()
+        if 'model_count' in df_time.columns:
+            events = df_time[df_time['model_count'] >= 3].copy()
+        elif 'detected_by' in df_time.columns:
+            events = df_time[df_time['detected_by'].fillna('').apply(lambda x: len([m.strip() for m in str(x).split(',') if m.strip()]) >= 3)]
+        if not events.empty:
+            events = events.set_index(config.DATE_COL).resample(freq).size().reset_index(name='Eventos_3p')
+
+        fig_time = px.scatter(anom_time, x=config.DATE_COL, y='Frequência', title=f"Evolução Temporal de Anomalias ({freq})", template=config.PLOTLY_TEMPLATE)
+        fig_time.update_traces(marker_color=config.COLORS['danger'], marker_size=8)
+        fig_time.update_layout(title_font_size=16, height=360)
+        fig_time.add_trace(go.Scatter(x=anom_time[config.DATE_COL], y=anom_time['Frequência'], mode='lines', line=dict(color=config.COLORS['danger'], width=1), showlegend=False))
+
+        if not events.empty:
+            fig_time.add_trace(go.Scatter(
+                x=events[config.DATE_COL],
+                y=events['Eventos_3p'],
+                mode='markers',
+                marker=dict(color=config.COLORS['warning'], size=10, symbol='diamond'),
+                name='Eventos (≥3 modelos)'
+            ))
+        return fig_time
+
+    # Benford charts
+    benford_df = data_loader.load_benford_data()
+
+    def build_benford_fig(df_benford, label, title, x_title):
+        fig = go.Figure()
+        data = df_benford[df_benford['label'] == label]
+        if data.empty:
+            fig.update_layout(title=f"Sem dados Benford para {title}", template=config.PLOTLY_TEMPLATE, title_font_size=14, height=320)
+            return fig
+        data = data.sort_values('digit')
+        # Métrica de aderência (qui-quadrado simples sobre proporções)
+        chi2 = float(((data['observed'] - data['theoretical']) ** 2 / data['theoretical'].replace(0, 1e-9)).sum())
+        status = "OK" if chi2 <= 0.05 else "Alerta"
+        title_with_metric = f"{title} | χ²={chi2:.3f} ({status})"
+        fig.add_bar(x=data['digit'], y=data['theoretical'], name='Teórico', marker_color=config.COLORS['info'])
+        fig.add_bar(x=data['digit'], y=data['observed'], name='Observado', marker_color=config.COLORS['primary'])
+        fig.update_layout(
+            title=title_with_metric,
+            template=config.PLOTLY_TEMPLATE,
+            barmode='group',
+            legend_title_text='',
+            title_font_size=14,
+            height=320,
+            margin=dict(l=40, r=20, t=50, b=40),
+            title_font_color=config.COLORS['warning'] if status == "Alerta" else None
+        )
+        fig.update_xaxes(title_text=x_title)
+        fig.update_yaxes(title_text='Probabilidade')
+        return fig
+
+    fig_benford_first = build_benford_fig(benford_df, 'primeiro_digito', 'Benford - 1º Dígito', 'Dígito')
+    fig_benford_first_two = build_benford_fig(benford_df, 'segundo_digito', 'Benford - 1º e 2º Dígitos', 'Dígito (10-99)')
+    fig_benford_second_only = build_benford_fig(benford_df, 'segundo_digito_isolado', 'Benford - 2º Dígito', 'Dígito')
+
+    return (f"{total_records:,}".replace(",", "."), 
+            f"{total_anomalies:,}".replace(",", "."), 
+            format_currency_millions(total_val), 
+            format_currency_millions(anom_val),
+            str(consensus_counts[4]),
+            str(consensus_counts[3]),
+            str(consensus_counts[2]),
+            str(consensus_counts[1]),
+            fig_models,
+            build_time_series(agg_freq),
+            fig_benford_first,
+            fig_benford_first_two,
+            fig_benford_second_only,
+            table_data)
+
+@callback(
+    [Output("total-records", "children"),
+     Output("total-anomalies", "children"),
+     Output("total-value", "children"),
+     Output("anomalous-value", "children"),
+     Output("consensus-4", "children"),
+     Output("consensus-3", "children"),
+     Output("consensus-2", "children"),
+     Output("consensus-1", "children"),
+     Output("anomalies-by-model", "figure"),
+     Output("anomalies-over-time", "figure"),
+     Output("benford-first-digit", "figure"),
+     Output("benford-first-two-digits", "figure"),
+     Output("benford-second-digit", "figure"),
+     Output("consensus-table", "data")],
+    [Input("dummy-input", "children"),
+     Input("anomaly-agg", "value")]
+)
+def update_overview(_, agg_freq):
+    return get_overview_figures(agg_freq or "D")

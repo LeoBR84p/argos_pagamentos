@@ -1,0 +1,30 @@
+# Escopo de versionamento: apenas src e arquivos da raiz
+/*
+!/.gitignore
+!/src/
+!/src/**
+!/*.md
+!/*.toml
+!/*.txt
+!/*.py
+
+# Ambientes e cache
+.venv/
+**/__pycache__/
+*.pyc
+*.pyo
+*.pyd
+
+# Dados - Pastas específicas
+input/*
+output/*
+
+# Dados - Tipos de arquivo (em qualquer pasta)
+*.csv
+*.xlsx
+*.duckdb
+*.parquet
+*.pt
+*.pth
+*.json
+*.pkl
