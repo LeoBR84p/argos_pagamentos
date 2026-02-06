@@ -40,6 +40,12 @@ class SarimaDataProcessor:
         df = pd.read_csv(self.cfg.input_file, sep=';')
         logger.info(f"Registros originais: {len(df)}")
         
+        # Garantir que nome_lotacao e destino sejam sempre string
+        if self.cfg.col_group in df.columns:
+            df[self.cfg.col_group] = df[self.cfg.col_group].fillna('').astype(str).str.strip()
+        if self.cfg.col_destino in df.columns:
+            df[self.cfg.col_destino] = df[self.cfg.col_destino].astype(str).str.strip()
+        
         # Converter data
         df['data_lancto'] = pd.to_datetime(df['data_lancto'], format='%d/%m/%Y %H:%M', errors='coerce')
         df['data_lancto'] = df['data_lancto'].fillna(
@@ -51,6 +57,17 @@ class SarimaDataProcessor:
         df = df[df[self.cfg.col_estorno].isna() | (df[self.cfg.col_estorno] == '')]
         
         logger.info(f"Após filtros: {len(df)} registros")
+        
+        # Normalizar nome_lotacao vazio para 'AUTO' ANTES de particionar
+        if self.cfg.col_group in df.columns:
+            df[self.cfg.col_group] = (
+                df[self.cfg.col_group]
+                .fillna('')
+                .astype(str)
+                .str.strip()
+            )
+            df.loc[df[self.cfg.col_group] == '', self.cfg.col_group] = 'AUTO'
+            logger.info(f"Normalizado: {(df[self.cfg.col_group] == 'AUTO').sum()} registros com nome_lotacao='AUTO'")
         
         # Converter datas de config
         train_start = pd.to_datetime(self.cfg.train_start_date_sarima, format='%d/%m/%Y')
@@ -96,6 +113,17 @@ class SarimaDataProcessor:
         
         # Converter mont_mi para float (pode estar como string com decimal brasileiro)
         df = df.copy()
+
+        # Normalizar nome_lotacao vazio para permitir treinamento
+        group_col = self.cfg.col_group
+        if group_col in df.columns:
+            df[group_col] = (
+                df[group_col]
+                .fillna('')
+                .astype(str)
+                .str.strip()
+            )
+            df.loc[df[group_col] == '', group_col] = 'AUTO'
         if df[self.cfg.col_amount].dtype == 'object':
             # String: remover ponto de milhar, substituir vírgula por ponto
             df[self.cfg.col_amount] = (
@@ -117,8 +145,10 @@ class SarimaDataProcessor:
         agg.columns = ['mes', 'nome_lotacao', 'destino', 'y_real']
         agg['mes'] = agg['mes'].astype(str)  # Converter para string YYYY-MM
         
-        # Garantir y_real é float
+        # Garantir tipos corretos
         agg['y_real'] = agg['y_real'].astype(float)
+        agg['nome_lotacao'] = agg['nome_lotacao'].astype(str)
+        agg['destino'] = agg['destino'].astype(str)
         
         if fill_zeros and not agg.empty:
             # Preencher meses faltantes com 0
@@ -133,10 +163,7 @@ class SarimaDataProcessor:
                 return agg
             
             agg_filled = []
-            for series in agg.groupby(['nome_lotacao', 'destino']):
-                key, group = series
-                nome_lotacao, destino = key
-                
+            for (nome_lotacao, destino), group in agg.groupby(['nome_lotacao', 'destino']):
                 # Criar grid completo de meses
                 full_grid = pd.DataFrame({
                     'mes': [str(m) for m in meses],
@@ -154,6 +181,10 @@ class SarimaDataProcessor:
                 agg_filled.append(merged)
             
             agg = pd.concat(agg_filled, ignore_index=True)
+            
+            # Garantir tipos após concatenação
+            agg['nome_lotacao'] = agg['nome_lotacao'].astype(str)
+            agg['destino'] = agg['destino'].astype(str)
         
         return agg
     
@@ -173,9 +204,14 @@ class SarimaDataProcessor:
         Returns:
             Array de valores (ordenado por mes)
         """
+        # Garantir tipos como string para lookup
+        nome_lotacao = str(nome_lotacao)
+        destino = str(destino)
+        
         mask = (df['nome_lotacao'] == nome_lotacao) & (df['destino'] == destino)
         subset = df[mask].sort_values('mes')
         return subset['y_real'].values
+
 
 
 class SarimaScorer:
@@ -218,15 +254,32 @@ class SarimaScorer:
             train_scores_dict: Dict com série -> array de err_rel
         """
         for series, err_rel in train_scores_dict.items():
-            mean_err = np.nanmean(err_rel)
-            std_err = np.nanstd(err_rel)
+            # Garantir que err_rel é um array
+            if not isinstance(err_rel, np.ndarray):
+                err_rel = np.array([err_rel])
+            
+            # Remover NaN e infinitos
+            err_rel_clean = err_rel[np.isfinite(err_rel)]
+            
+            if len(err_rel_clean) == 0:
+                logger.warning(f"{series}: Nenhum erro válido, usando defaults")
+                mean_err = 0.0
+                std_err = 1.0
+            else:
+                mean_err = np.mean(err_rel_clean)
+                std_err = np.std(err_rel_clean)
+                
+                # Garantir std mínimo para evitar divisão por zero
+                if std_err < 1e-6:
+                    logger.debug(f"{series}: std muito baixo ({std_err}), usando 1.0")
+                    std_err = 1.0
             
             self.train_stats[series] = {
                 'mean': mean_err,
                 'std': std_err
             }
             
-            logger.debug(f"{series}: mean_err={mean_err:.6f}, std_err={std_err:.6f}")
+            logger.debug(f"{series}: mean_err={mean_err:.6f}, std_err={std_err:.6f}, n_samples={len(err_rel_clean)}")
     
     def calculate_z_score(self, err_rel: np.ndarray, series: str) -> np.ndarray:
         """
@@ -246,11 +299,18 @@ class SarimaScorer:
         mean = self.train_stats[series]['mean']
         std = self.train_stats[series]['std']
         
-        if std == 0:
-            # Fallback: se desvio é 0, retornar 0
-            return np.zeros_like(err_rel)
+        # Garantir valores finitos
+        if not np.isfinite(mean):
+            mean = 0.0
+        if not np.isfinite(std) or std < 1e-6:
+            logger.debug(f"{series}: std inválido ou muito pequeno ({std}), usando 1.0")
+            std = 1.0
         
         z_score = (err_rel - mean) / std
+        
+        # Garantir que z_scores são finitos
+        z_score = np.where(np.isfinite(z_score), z_score, 0.0)
+        
         return z_score
     
     def classify_anomaly(self, z_score: float) -> str:
@@ -292,43 +352,109 @@ class SarimaOutputWriter:
         """Inicializar escritor."""
         self.cfg = config
     
+    def _format_currency_br(self, value: float) -> str:
+        """
+        Formatar valor em formato monetário brasileiro.
+        Ex: 4214.96 -> 4.214,96
+        
+        Args:
+            value: Valor numerário
+            
+        Returns:
+            String formatada no padrão brasileiro
+        """
+        if pd.isna(value):
+            return ""
+        return f"{value:,.2f}".replace(",", "|").replace(".", ",").replace("|", ".")
+    
     def write_forecast_csv(self, df: pd.DataFrame) -> None:
         """Salvar forecast mensal (bottom)."""
         logger.info(f"Salvando forecast em {self.cfg.output_forecast_csv}")
-        df.to_csv(self.cfg.output_forecast_csv, index=False, sep=';')
+        
+        # Cópia para não modificar o DataFrame original
+        df_output = df.copy()
+        
+        # Garantir tipos corretos para strings
+        if 'nome_lotacao' in df_output.columns:
+            df_output['nome_lotacao'] = df_output['nome_lotacao'].astype(str)
+        if 'destino' in df_output.columns:
+            df_output['destino'] = df_output['destino'].astype(str)
+        
+        # Converter valores monetários para formato brasileiro antes de salvar
+        monetary_cols = ['y_prev', 'ci_lower', 'ci_upper']
+        for col in monetary_cols:
+            if col in df_output.columns:
+                df_output[col] = df_output[col].apply(lambda x: self._format_currency_br(x) if pd.notna(x) else '')
+        
+        # Salvar CSV (valores monetários já estão como string em formato BR)
+        df_output.to_csv(self.cfg.output_forecast_csv, index=False, sep=';')
     
     def write_forecast_duckdb(self, df: pd.DataFrame) -> None:
         """Salvar forecast em DuckDB."""
         logger.info(f"Salvando forecast em {self.cfg.output_forecast_duckdb}")
         conn = duckdb.connect(str(self.cfg.output_forecast_duckdb))
         conn.register('forecast_table', df)
-        conn.execute(f"CREATE TABLE forecast AS SELECT * FROM forecast_table")
+        conn.execute(f"CREATE OR REPLACE TABLE forecast AS SELECT * FROM forecast_table")
         conn.close()
     
     def write_aggregated_csv(self, df: pd.DataFrame) -> None:
         """Salvar agregados (reconciliação bottom-up)."""
         logger.info(f"Salvando agregados em {self.cfg.output_aggregated_csv}")
-        df.to_csv(self.cfg.output_aggregated_csv, index=False, sep=';')
+        
+        # Cópia para não modificar o DataFrame original
+        df_output = df.copy()
+        
+        # Garantir tipos corretos para strings
+        if 'nome_lotacao' in df_output.columns:
+            df_output['nome_lotacao'] = df_output['nome_lotacao'].astype(str)
+        if 'destino' in df_output.columns:
+            df_output['destino'] = df_output['destino'].astype(str)
+        
+        # Converter valores monetários para formato brasileiro antes de salvar
+        monetary_cols = ['y_prev', 'ci_lower', 'ci_upper']
+        for col in monetary_cols:
+            if col in df_output.columns:
+                df_output[col] = df_output[col].apply(lambda x: self._format_currency_br(x) if pd.notna(x) else '')
+        
+        # Salvar CSV (valores monetários já estão como string em formato BR)
+        df_output.to_csv(self.cfg.output_aggregated_csv, index=False, sep=';')
     
     def write_aggregated_duckdb(self, df: pd.DataFrame) -> None:
         """Salvar agregados em DuckDB."""
         logger.info(f"Salvando agregados em {self.cfg.output_aggregated_duckdb}")
         conn = duckdb.connect(str(self.cfg.output_aggregated_duckdb))
         conn.register('agg_table', df)
-        conn.execute(f"CREATE TABLE aggregated AS SELECT * FROM agg_table")
+        conn.execute(f"CREATE OR REPLACE TABLE aggregated AS SELECT * FROM agg_table")
         conn.close()
     
     def write_score_csv(self, df: pd.DataFrame) -> None:
         """Salvar score final (todas as transações + scores)."""
         logger.info(f"Salvando score em {self.cfg.output_score_csv}")
-        df.to_csv(self.cfg.output_score_csv, index=False, sep=';')
+        
+        # Cópia para não modificar o DataFrame original
+        df_output = df.copy()
+        
+        # Garantir tipos corretos para strings
+        if 'nome_lotacao' in df_output.columns:
+            df_output['nome_lotacao'] = df_output['nome_lotacao'].astype(str)
+        if 'destino' in df_output.columns:
+            df_output['destino'] = df_output['destino'].astype(str)
+        
+        # Converter valores monetários para formato brasileiro antes de salvar
+        monetary_cols = ['y_real', 'y_prev', 'ci_lower', 'ci_upper', 'err_rel', 'z_score']
+        for col in monetary_cols:
+            if col in df_output.columns:
+                df_output[col] = df_output[col].apply(lambda x: self._format_currency_br(x) if pd.notna(x) else '')
+        
+        # Salvar CSV (valores monetários já estão como string em formato BR)
+        df_output.to_csv(self.cfg.output_score_csv, index=False, sep=';')
     
     def write_score_duckdb(self, df: pd.DataFrame) -> None:
         """Salvar score em DuckDB."""
         logger.info(f"Salvando score em {self.cfg.output_score_duckdb}")
         conn = duckdb.connect(str(self.cfg.output_score_duckdb))
         conn.register('score_table', df)
-        conn.execute(f"CREATE TABLE scores AS SELECT * FROM score_table")
+        conn.execute(f"CREATE OR REPLACE TABLE scores AS SELECT * FROM score_table")
         conn.close()
 
 

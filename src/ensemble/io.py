@@ -37,6 +37,7 @@ class AnomalyAggregator:
         self.df_tcn: pd.DataFrame = pd.DataFrame()
         self.df_dq: pd.DataFrame = pd.DataFrame()
         self.df_iso: pd.DataFrame = pd.DataFrame()
+        self.df_sarima: pd.DataFrame = pd.DataFrame()
         logger.info("AnomalyAggregator inicializado")
     
     def load_data(self) -> None:
@@ -81,6 +82,20 @@ class AnomalyAggregator:
         else:
             logger.warning(f"✗ TCN Autoencoder não encontrado: {tcn_path}")
             self.df_tcn = pd.DataFrame(columns=['id'])
+        
+        # Load SARIMA results
+        from src.config import get_sarima_config
+        sarima_cfg = get_sarima_config()
+        sarima_path = sarima_cfg.output_score_csv
+        if os.path.exists(sarima_path):
+            self.df_sarima = pd.read_csv(sarima_path, sep=';', decimal=',')
+            # Filter for anomalies only (nivel_anomalia == 'anomalia')
+            if 'nivel_anomalia' in self.df_sarima.columns:
+                self.df_sarima = self.df_sarima[self.df_sarima['nivel_anomalia'] == 'anomalia']
+            logger.info(f"✓ SARIMA Forecast: {len(self.df_sarima)} registros (Anomalias)")
+        else:
+            logger.warning(f"✗ SARIMA Forecast não encontrado: {sarima_path}")
+            self.df_sarima = pd.DataFrame(columns=['id'])
     
     def aggregate(self) -> pd.DataFrame:
         """
@@ -93,7 +108,7 @@ class AnomalyAggregator:
         
         # Get all unique IDs
         all_ids: Set[Any] = set()
-        for df in [self.df_ae, self.df_dq, self.df_iso, self.df_tcn]:
+        for df in [self.df_ae, self.df_dq, self.df_iso, self.df_tcn, self.df_sarima]:
             if not df.empty and 'id' in df.columns:
                 all_ids.update(df['id'].dropna().unique())
         
@@ -141,6 +156,15 @@ class AnomalyAggregator:
                     detected_by.append('IsoForest')
                     if not base_record:
                         base_record = iso_records.iloc[0].to_dict()
+            
+            # Check SARIMA
+            if not self.df_sarima.empty:
+                sarima_records = self.df_sarima[self.df_sarima['id'] == uid]
+                if len(sarima_records) > 0:
+                    score += weights['sarima']
+                    detected_by.append('SARIMA')
+                    if not base_record:
+                        base_record = sarima_records.iloc[0].to_dict()
             
             # Create result record
             if base_record:

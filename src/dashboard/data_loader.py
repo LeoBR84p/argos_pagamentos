@@ -189,6 +189,8 @@ def get_model_data(model_name):
         path = config.TCN_PATH
     elif model_name == 'Isolation Forest':
         path = config.ISO_FOREST_PATH
+    elif model_name == 'SARIMA':
+        path = config.SARIMA_PATH
     elif model_name == 'IQR':
         path = config.DIST_QUARTIL_PATH
     elif model_name == 'Ensemble':
@@ -201,6 +203,10 @@ def get_model_data(model_name):
              if len(df.columns) < 2:
                  # Se falhar, tenta sem delimitadores específicos
                  df = pd.read_csv(path, on_bad_lines='skip')
+            
+             # For SARIMA, filter for anomalies only
+             if model_name == 'SARIMA' and 'nivel_anomalia' in df.columns:
+                 df = df[df['nivel_anomalia'] == 'anomalia']
                  
              # Ensure log column exists
              if config.VALUE_COL in df.columns:

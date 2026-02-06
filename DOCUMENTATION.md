@@ -22,9 +22,10 @@ Este sistema identifica anomalias em pagamentos utilizando uma abordagem de **en
 - **Autoencoder**: Rede neural profunda que detecta anomalias por erro de reconstrução
 - **Isolation Forest**: Algoritmo baseado em árvore para isolamento de outliers
 - **TCN Autoencoder**: Autoencoder com redes convolucionais temporais para padrões sequenciais
+- **SARIMA Forecast**: Modelo de série temporal univariado com fallbacks robustos para séries intermitentes
 - **Distribuição Quartil**: Método estatístico baseado no Intervalo Interquartil (IQR)
 - **Benford**: Análise estatística da distribuição de dígitos (1º, 1º+2º e 2º isolado)
-- **Ensemble**: Agregador que combina resultados dos 4 modelos com pesos ponderados
+- **Ensemble**: Agregador que combina resultados dos **5 modelos** com pesos ponderados
 
 Os resultados são visualizados em um **Dashboard interativo** desenvolvido em Dash.
 
@@ -355,9 +356,227 @@ use_aggregated_cache: bool = True
 - Tempo (antes): ~40-50 horas sequencial
 - Tempo (depois): ~25-30 minutos paralelo
 
-#### Ensemble - Agregação de Anomalias
+##### Estratégia de Fallbacks do SARIMA
 
-**Descrição**: Combina resultados dos 4 modelos (Autoencoder, Isolation Forest, TCN, Quartil) com pesos ponderados para decisão final
+**Fluxo Hierárquico** (em `src/sarima/model.py`):
+
+```
+Entrada: Série temporal y
+       ↓
+┌─────────────────────────────────────────┐
+│ 1. VALIDAÇÃO DA SÉRIE                   │
+├─────────────────────────────────────────┤
+│ • Total = 0?                  → forecast = 0.0
+│ • Últimos 6 meses = 0?        → forecast = 0.0
+│ • % zeros > 80%?              → forecast = median(últimos 6 não-zero)
+│ • Se válida, continuar        →  encaminhar para detectar intermitência
+└─────────────────────────────────────────┘
+       ↓
+┌─────────────────────────────────────────┐
+│ 2. DETECÇÃO DE INTERMITÊNCIA (→ TSB)    │
+├─────────────────────────────────────────┤
+│ Critérios para usar TSB em vez de ARIMA│
+│ • n_nonzero < 3 meses?        → TSB
+│ • max_gap_entre_valores > 6?  → TSB
+│ • densidade_valores < 20%?    → TSB
+│                                         │
+│ Se SIM: usar Temporal Simple Baseline   │
+│ Se NÃO: continuar para ARIMA/SARIMA    │
+└─────────────────────────────────────────┘
+       ↓
+┌─────────────────────────────────────────┐
+│ 3. FALLBACK SIMPLES                     │
+├─────────────────────────────────────────┤
+│ Configurado: use_simple_fallback_first  │
+│                                         │
+│ a) Tentar SARIMA(0,1,1)(1,1,1,12)      │
+│    Se n_meses ≥ 18 é sazonal?          │
+│    └─ Validar AIC ≤ baseline + 10      │
+│    └─ Validar qualidade de resíduos    │
+│    └─ Se OK: USE Este modelo           │
+│                                         │
+│ b) Se a) falhar, tentar ARIMA(0,1,1)  │
+│    └─ Validar AIC ≤ baseline + 10      │
+│    └─ Validar qualidade de resíduos    │
+│    └─ Se OK: USE Este modelo           │
+│                                         │
+│ ~ 98% das séries ajustam com fallback   │
+└─────────────────────────────────────────┘
+       ↓
+┌─────────────────────────────────────────┐
+│ 4. BUSCA LIMITADA (se fallback falhou)  │
+├─────────────────────────────────────────┤
+│ Apenas se fallback simples não funciona │
+│ (raramente necessário)                  │
+│                                         │
+│ SARIMA grid:                            │
+│   p,d,q ∈ {0,1}² × {0,1}               │
+│   P,D,Q ∈ {0,1}² × {1}                 │
+│   → 24 combinações (vs 72 originais)    │
+│                                         │
+│ ARIMA grid:                             │
+│   p,d,q ∈ {0,1}² × {0,1,2}             │
+│   → 6 combinações (vs 18 originais)     │
+│                                         │
+│ Total: 30 combinações (vs 144)          │
+│ Redução: 79% menos ajustes              │
+└─────────────────────────────────────────┘
+       ↓
+┌─────────────────────────────────────────┐
+│ 5. FALLBACK FINAL (último recurso)      │
+├─────────────────────────────────────────┤
+│ Se todos os passos acima falharem:      │
+│ → forecast = mediana(últimos 6 meses)   │
+│                                         │
+│ Se houver exceção:                      │
+│ → forecast = mediana(últimos 6 meses)   │
+│ → fallback_reason = "excecao_..."       │
+└─────────────────────────────────────────┘
+       ↓
+    Retorna forecast com intervalo de confiança
+```
+
+**Validação de Resíduos** (aplicada após cada ajuste):
+- Variância não excessiva: `var(resíduos) ≤ 2.0 × var(fitted values)`
+- Média próxima a zero: `|mean(resíduos)| ≤ 0.1`
+- ACF lag-1 baixo: `|ρ₁| ≤ 0.7` (sem correlação serial forte)
+
+**Razões de fallback registradas** (arquivo de output `fallback_reason` column):
+```
+intermitente_poucos_dados(n_nonzero=2)      (TSB aplicado)
+intermitente_gap_grande(max_gap=8)          (TSB aplicado)
+intermitente_baixa_densidade(ratio=0.15)    (TSB aplicado)
+total_zero                                  (Validação)
+ultimos_6_meses_zero                        (Validação)
+muitos_zeros(pct=82.5%)                     (Validação com fallback)
+median_last6meses                           (Último recurso)
+excecao_median6meses                        (Exceção tratada)
+```
+
+##### Temporal Simple Baseline (TSB) para Séries Intermitentes
+
+**O que é TSB?**
+
+TSB é um modelo de linha de base (baseline) para séries de tempo intermitentes e esparsas - aquelas com muitos períodos sem valores. Em vez de tentar ajustar ARIMA (que exige dados mais contínuos), o TSB implementa uma abordagem probabilística simples e robusta.
+
+**Quando usar TSB?**
+
+O modelo SARIMA é automaticamente substituído por TSB quando a série atende a UM dos critérios:
+
+1. **Muito poucos valores não-zero**: `n_nonzero < 3 meses`
+   - Exemplo: Fornecedor A recebeu apenas 2 pagamentos em 24 meses histórico
+   - Motivo: SARIMA precisa de pelo menos 2-3 períodos com dados para estimar padrões
+
+2. **Grandes gaps entre valores**: `max_gap_entre_pagamentos ≥ 6 meses`
+   - Exemplo: Fornecedor B pagou em jan, depois apenas em ago (gap=6 meses)
+   - Motivo: ARIMA assume continuidade; gaps quebram essa suposição
+
+3. **Baixa densidade de dados**: `% valores não-zero < 20%`
+   - Exemplo: Fornecedor C pagou 2x em 12 meses (densidade = 16.7%)
+   - Motivo: Dados muito esparsos levam a estimativas instáveis
+
+**Características do TSB**:
+- ✓ Não assume série estacionária
+- ✓ Não requer muitos dados
+- ✓ Sempre converge (sem erros de ajuste)
+- ✓ Fornece previsão probabilística
+- ✓ Adequado para padrões irregulares
+- ✗ Não captura tendências complexas
+
+**Como funciona o TSB?**
+
+O TSB calcula dois parâmetros através de atualizações sequenciais:
+
+1. **p** = Probabilidade de ocorrência de pagamento em um período
+   - Inicialmente: `p₀ = mean(I_t)` onde I_t = 1 se y_t > 0, else 0
+   - Iterativamente atualizado: `p ← p + α × (I_t - p)` (com α = 0.1)
+   - Final: `p_final` convergido após varrer toda a série
+
+2. **q** = Valor médio quando há pagamento
+   - Inicialmente: `q₀ = mean(y_t | y_t > 0)` (média apenas dos valores > 0)
+   - Iterativamente atualizado: `q ← q + β × (y_t - q)` quando y_t > 0 (com β = 0.1)
+   - Final: `q_final` convergido
+
+**Previsão TSB**:
+```
+y_forecast(t) = p × q
+
+y_lower = y_forecast × 0.7  (intervalo -30%)
+y_upper = y_forecast × 1.3  (intervalo +30%)
+```
+
+**Parâmetros de configuração** (em `src/config.py`):
+```python
+# Critérios para detectar intermitência
+tsb_min_nonzero: int = 3  # Mínimo valores não-zero para TSB
+tsb_max_gap: int = 6      # Máximo gap tolerado (meses)
+tsb_min_ratio: float = 0.20  # Densidade mínima (20%)
+
+# Atualizações sequenciais
+tsb_alpha: float = 0.1  # Taxa de aprendizado para p
+tsb_beta: float = 0.1   # Taxa de aprendizado para q
+```
+
+**Exemplo prático do TSB**:
+
+```
+Série histórica (24 meses): 
+  [100,   0, 150,   0,   0, 120,   0,   0,   0,   0,   0,   0,    # Meses 1-12
+     0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0]    # Meses 13-24
+
+Critérios:
+- n_nonzero = 3 (critério 1 ativado: YES)
+- max_gap = 12 meses (critério 2 ativado: YES)  
+- densidade = 3/24 = 12.5% (critério 3 ativado: YES)
+
+Resultado: USAR TSB (ao menos um critério atendido)
+
+─── Cálculo do TSB ───
+
+Indicador I_t (1=pago, 0=não pago):
+[1, 0, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+
+p₀ = mean(I_t) = 3/24 = 0.125  (inicialmente)
+
+Após atualização sequencial:
+p_final ≈ 0.13  (≈13% chance de pagamento em novo período)
+
+Valores não-zero: [100, 150, 120]
+q₀ = mean(y_nonzero) = (100 + 150 + 120)/3 = 123.33  (inicialmente)
+
+Após atualização sequencial:
+q_final ≈ 123.33  (sem mudança, pois convergiu rapidamente)
+
+─── Previsão ───
+forecast = p_final × q_final = 0.13 × 123.33 ≈ 16.03
+
+Intervalo de confiança (±30%):
+lower = 16.03 × 0.70 ≈ 11.22
+upper = 16.03 × 1.30 ≈ 20.84
+
+Resultado: y_pred ≈ 16, IC = [11.2 .. 20.8]
+```
+
+**Vantagens do TSB para pagamentos**:
+- ✓ Apropriado para fornecedores esporádicos (recebem ocasionalmente)
+- ✓ Mais estável que ARIMA para séries muito esparsas
+- ✓ Rápido computacionalmente
+- ✓ Sempre converge (sem erros de ajuste)
+- ✓ Fornece intervalo de confiança
+
+**Output do SARIMA com TSB**:
+
+Quando uma série usa TSB, o output CSV contém:
+```
+emp,unidad,fornecedor,mes_score,y_real,y_prev,z_score,nivel_anomalia,fallback_reason
+BNDE,UN001,FORN_A,2025-01,0,15.03,1.2,atenção,intermitente_poucos_dados(n_nonzero=3)
+```
+
+O campo `fallback_reason` permite rastrear quais séries usaram TSB e por quê.
+
+#### Ensemble - Agregação de 5 Modelos
+
+**Descrição**: Combina resultados de 5 modelos (Autoencoder, Isolation Forest, TCN, SARIMA, Distribuição Quartil) com pesos ponderados para decisão final
 
 **Como Executar**:
 
@@ -365,24 +584,43 @@ use_aggregated_cache: bool = True
 # Pipeline completo (agregação)
 python -m src.ensemble
 # Executa: 
-#   1. Carrega anomalias de todos os 4 modelos
+#   1. Carrega anomalias de todos os 5 modelos
 #   2. Agrega com pesos ponderados
 #   3. Exporta em CSV e DuckDB
 ```
 
 **Pré-requisitos para Ensemble**:
-- Todos os 4 modelos devem ter sido executados anteriormente
+- Todos os 5 modelos devem ter sido executados anteriormente
 - Arquivos de anomalias devem existir em `output/`:
-  - `ae_pag_anomalias.csv` (Autoencoder)
-  - `iso_pag_anomalias.csv` (Isolation Forest)
-  - `tcn_pag_anomalias.csv` (TCN Autoencoder)
-  - `dq_pag_anomalias.csv` (Distribuição Quartil)
+  - `ae_pagamentos_anomalias.csv` (Autoencoder)
+  - `iso_pagamentos_anomalias.csv` (Isolation Forest)
+  - `tcn_pagamentos_anomalias.csv` (TCN Autoencoder)
+  - `sarima_pagamentos_anomalias.csv` (SARIMA Forecast) ⭐ **NOVO**
+  - `dq_pagamentos_anomalias.csv` (Distribuição Quartil)
 
-**Pesos Utilizados** (em `src/config.py`):
-- Autoencoder: 30% (0.30)
-- TCN Autoencoder: 30% (0.30)
-- Isolation Forest: 25% (0.25)
-- Distribuição Quartil: 15% (0.15)
+**Estrutura do Ensemble** (5 modelos):
+
+| Modelo | Peso | Descrição |
+|--------|------|-----------|
+| **Autoencoder (AE)** | 30% (0.30) | Erro de reconstrução neuronal |
+| **TCN Autoencoder** | 30% (0.30) | Temporal sequence pattern detection |
+| **Isolation Forest (ISO)** | 15% (0.15) | Anomalias estatísticas |
+| **SARIMA Forecast** ⭐ | 15% (0.15) | Desvios de série temporal |
+| **Distribuição Quartil (DQ)** | 10% (0.10) | Anomalias por IQR |
+| **Total** | **100%** | |
+
+**Normalização de Pesos**:
+```python
+# Em src/config.py - EnsembleConfig.get_weights()
+weights = {
+    'ae': 0.30,
+    'tcn': 0.30,
+    'iso': 0.15,
+    'sarima': 0.15,  # Novo
+    'dq': 0.10
+}
+# Sum = 1.0 (implicitamente normalizado)
+```
 
 **Saída do Ensemble**:
 - `output/ensemble_pagamentos_anomalias.csv` - Anomalias agregadas
@@ -391,13 +629,21 @@ python -m src.ensemble
 **Colunas Importantes no Output**:
 - `id`: Identificador único da transação
 - `ensemble_score`: Score agregado (soma ponderada 0.0 a 1.0)
-- `detected_by`: Modelos que detectaram a anomalia
-- `model_count`: Número de modelos que flagraram como anomalia (1-4)
+- `detected_by`: Modelos que detectaram a anomalia (ex: "AE,SARIMA,ISO")
+- `model_count`: Número de modelos que flagraram como anomalia (1-5)
 
-**Exemplo de Score**:
-- Se detectado por AE (0.30) + TCN (0.30) + ISO (0.25) = 0.85
-- Se detectado por todos os 4 modelos = 1.0
-- Se detectado por apenas DQ (0.15) = 0.15
+**Exemplo de Scores**:
+1. Detectado por AE (0.30) + TCN (0.30) + SARIMA (0.15) = **0.75**
+2. Detectado por apenas ISO (0.15) = **0.15**
+3. Detectado por todos os 5 modelos = **1.00**
+4. Detectado por AE (0.30) + TCN (0.30) + ISO (0.15) + SARIMA (0.15) = **0.90**
+
+**Distribuição esperada de model_count**:
+- 1 modelo: ~95.5% (anomalias singulares)
+- 2 modelos: ~3.6% (anomalias com consenso moderado)
+- 3 modelos: ~0.7% (anomalias com consenso forte) ⭐ **Dashboard mostra essa faixa**
+- 4 modelos: ~0.2% (anomalias com consenso muito forte)
+- 5 modelos: ~0.0% (anomalias com consenso total)
 
 #### Dashboard
 

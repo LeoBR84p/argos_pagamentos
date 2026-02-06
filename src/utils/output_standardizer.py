@@ -162,7 +162,15 @@ class AnomalyOutputStandardizer:
         # Formatar floats (2 casas decimais, vírgula como separator)
         float_cols = export_df.select_dtypes(include=['float64', 'float32']).columns
         for col in float_cols:
-            export_df[col] = export_df[col].apply(lambda x: f"{x:.2f}".replace('.', ',') if pd.notna(x) else '')
+            if col == 'mont_mi':
+                # Formato Brasil: separador de milhares com ponto, decimal com vírgula
+                export_df[col] = export_df[col].apply(
+                    lambda x: f"{x:,.2f}".replace(',', '@').replace('.', ',').replace('@', '.') 
+                    if pd.notna(x) else ''
+                )
+            else:
+                # Outros floats: apenas vírgula como separator decimal
+                export_df[col] = export_df[col].apply(lambda x: f"{x:.2f}".replace('.', ',') if pd.notna(x) else '')
         
         # Formatar datas (DD/MM/YYYY)
         date_cols = export_df.select_dtypes(include=['datetime64']).columns

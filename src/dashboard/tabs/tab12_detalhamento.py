@@ -25,9 +25,51 @@ def load_data():
         except:
             df_ensemble = pd.read_csv(ensemble_path, sep=';', encoding='latin1')
         
-        # Normalizar nomes das colunas
+        # ========== NORMALIZAR NOMES DE COLUNAS IMEDIATAMENTE ==========
         df_base.columns = [_normalize_string(col) for col in df_base.columns]
         df_ensemble.columns = [_normalize_string(col) for col in df_ensemble.columns]
+        
+        # ========== GARANTIR data_lancto ESTÁ PREENCHIDA ==========
+        # Se data_lancto vem vazio ou não existe em ensemble, fazer merge com base
+        if 'data_lancto' not in df_ensemble.columns:
+            # Coluna não existe, criar
+            df_ensemble['data_lancto'] = None
+        
+        # Contar quantas estão vazias
+        empty_count = df_ensemble['data_lancto'].isna().sum()
+        
+        if empty_count > 0:
+            # Há dados vazios, fazer merge com base
+            # Verificar se temos as colunas necessárias
+            required_cols = ['id', 'emp', 'no_doc']
+            missing_in_ensemble = [c for c in required_cols if c not in df_ensemble.columns]
+            missing_in_base = [c for c in required_cols if c not in df_base.columns]
+            
+            if not missing_in_ensemble and not missing_in_base and 'data_lancto' in df_base.columns:
+                # Preparar df_base para merge
+                df_base_merge = df_base[['id', 'emp', 'no_doc', 'data_lancto']].drop_duplicates()
+                
+                # Fazer merge: left porque queremos manter todos os registros do ensemble
+                df_ensemble = df_ensemble.merge(df_base_merge, on=['id', 'emp', 'no_doc'], 
+                                               how='left', suffixes=('_ens', '_base'))
+                
+                # Consolidar data_lancto
+                if 'data_lancto_ens' in df_ensemble.columns:
+                    # Preferir data_lancto_ens, se vazio usar data_lancto_base
+                    df_ensemble['data_lancto'] = df_ensemble['data_lancto_ens'].fillna(df_ensemble['data_lancto_base'])
+                    df_ensemble = df_ensemble.drop(columns=['data_lancto_ens', 'data_lancto_base'], errors='ignore')
+                elif 'data_lancto_base' in df_ensemble.columns:
+                    # Apenas rename se não existir _ens
+                    df_ensemble = df_ensemble.rename(columns={'data_lancto_base': 'data_lancto'})
+        
+        # ========== VERIFICAÇÃO FINAL ==========
+        # Se ainda há NaN em data_lancto, isso é um problema
+        null_count = df_ensemble['data_lancto'].isna().sum()
+        if null_count > 0:
+            print(f"[WARNING] Ainda há {null_count} registros com data_lancto vazio após merge")
+            print(f"[DEBUG] Amostra de registros com data_lancto vazio:")
+            null_records = df_ensemble[df_ensemble['data_lancto'].isna()][['id', 'emp', 'no_doc', 'data_lancto']].head()
+            print(null_records)
         
         # Normalizar valores de string
         for col in df_base.select_dtypes(include=['object']).columns:
@@ -38,6 +80,8 @@ def load_data():
         return df_base, df_ensemble
     except Exception as e:
         print(f"Error loading data: {e}")
+        import traceback
+        traceback.print_exc()
         return pd.DataFrame(), pd.DataFrame()
 
 
@@ -107,10 +151,56 @@ def update_table(pathname):
     if df_filtered.empty:
         return dbc.Alert("Nenhuma anomalia detectada por múltiplos modelos encontrada.", color="info")
 
-    # Select columns to display
+    # Sort by: 1) model_count (desc), 2) error column if exists (desc), 3) mont_mi (desc)
+    sort_cols = ['model_count']
+    sort_ascending = [False]
+    
+    # Check if error-related columns exist
+    error_cols = ['reconstruction_error', 'error', 'score', 'anomaly_score']
+    error_col_found = None
+    for col in error_cols:
+        if col in df_filtered.columns:
+            error_col_found = col
+            break
+    
+    if error_col_found:
+        sort_cols.append(error_col_found)
+        sort_ascending.append(False)
+    
+    # Always sort by mont_mi as final criteria
+    if 'mont_mi' in df_filtered.columns:
+        sort_cols.append('mont_mi')
+        sort_ascending.append(False)
+    
+    df_filtered = df_filtered.sort_values(by=sort_cols, ascending=sort_ascending)
+
+    # Select columns to display - BEFORE formatting
     display_cols = ['emp', 'no_doc', 'nome_lotacao', 'destino', 'data_lancto', 'mont_mi']
+    
     # Ensure columns exist
     display_cols = [c for c in display_cols if c in df_filtered.columns]
+    
+    # Format date and value columns (BEFORE creating table)
+    try:
+        if 'data_lancto' in df_filtered.columns:
+            df_filtered = df_filtered.copy()  # Make copy to avoid SettingWithCopyWarning
+            df_filtered['data_lancto'] = pd.to_datetime(df_filtered['data_lancto'], dayfirst=True, errors='coerce').dt.strftime('%d/%m/%Y')
+        
+        if 'mont_mi' in df_filtered.columns:
+            # Convert localized format (1.234,56) to standard float then format
+            mont_mi_str = df_filtered['mont_mi'].astype(str)
+            # Remove formatting: 1.234,56 → 1234.56
+            mont_mi_numeric = mont_mi_str.str.replace('.', '', regex=False).str.replace(',', '.', regex=False)
+            df_filtered['mont_mi'] = pd.to_numeric(mont_mi_numeric, errors='coerce').apply(
+                lambda x: f"R$ {x:,.2f}".replace(',', 'X').replace('.', ',').replace('X', '.')
+                if pd.notna(x) else "N/D"
+            )
+    except Exception as e:
+        # Log error but continue with unformatted data
+        import traceback
+        logger = __import__('src.utils.logger', fromlist=['setup_logger']).setup_logger(__name__)
+        logger.error(f"Erro ao formatar colunas detalhamento: {e}")
+        traceback.print_exc()
     
     # Validate that 'emp' and 'no_doc' exist for the composite key
     if 'emp' not in df_filtered.columns or 'no_doc' not in df_filtered.columns:
@@ -120,7 +210,15 @@ def update_table(pathname):
     
     table_rows = []
     for idx, row in df_filtered.iterrows():
-        row_data = [html.Td(row[col]) for col in display_cols]
+        row_data = []
+        for col in display_cols:
+            val = row[col]
+            # Convert NaN/NaT to display string
+            if pd.isna(val):
+                display_val = "N/D"
+            else:
+                display_val = str(val)
+            row_data.append(html.Td(display_val))
         
         # [FIX] CORREÇÃO: Usar chave composta [no_doc + emp]
         composite_key = f"{row['no_doc']}_{row['emp']}"

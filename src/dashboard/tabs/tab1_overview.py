@@ -53,32 +53,43 @@ layout = dbc.Container([
         ], color="light", inverse=False, style={"border": "1px solid #ddd"}), width=3),
     ], className="mb-4"),
 
-    # Consensus Metrics
     dbc.Row([
+        dbc.Col(dbc.Card([
+            dbc.CardBody([
+                html.P("Registros Normais", style={"fontSize": "14px", "fontWeight": "600", "margin": "0"}),
+                html.Div(id="normal-records", style={"fontSize": "16px", "fontWeight": "bold", "color": "#00CC66", "margin": "0.5rem 0"})
+            ])
+        ], color="light", inverse=False, style={"border": "1px solid #ddd"}), width=2),
+        dbc.Col(dbc.Card([
+            dbc.CardBody([
+                html.P("Detectado por 5 Modelos", style={"fontSize": "14px", "fontWeight": "600", "margin": "0"}),
+                html.Div(id="consensus-5", style={"fontSize": "16px", "fontWeight": "bold", "color": "#343A40", "margin": "0.5rem 0"})
+            ])
+        ], color="light", inverse=False, style={"border": "1px solid #ddd"}), width=2),
         dbc.Col(dbc.Card([
             dbc.CardBody([
                 html.P("Detectado por 4 Modelos", style={"fontSize": "14px", "fontWeight": "600", "margin": "0"}),
                 html.Div(id="consensus-4", style={"fontSize": "16px", "fontWeight": "bold", "color": "#343A40", "margin": "0.5rem 0"})
             ])
-        ], color="light", inverse=False, style={"border": "1px solid #ddd"}), width=3),
+        ], color="light", inverse=False, style={"border": "1px solid #ddd"}), width=2),
         dbc.Col(dbc.Card([
             dbc.CardBody([
                 html.P("Detectado por 3 Modelos", style={"fontSize": "14px", "fontWeight": "600", "margin": "0"}),
                 html.Div(id="consensus-3", style={"fontSize": "16px", "fontWeight": "bold", "color": "#343A40", "margin": "0.5rem 0"})
             ])
-        ], color="light", inverse=False, style={"border": "1px solid #ddd"}), width=3),
+        ], color="light", inverse=False, style={"border": "1px solid #ddd"}), width=2),
         dbc.Col(dbc.Card([
             dbc.CardBody([
                 html.P("Detectado por 2 Modelos", style={"fontSize": "14px", "fontWeight": "600", "margin": "0"}),
                 html.Div(id="consensus-2", style={"fontSize": "16px", "fontWeight": "bold", "color": "#343A40", "margin": "0.5rem 0"})
             ])
-        ], color="light", inverse=False, style={"border": "1px solid #ddd"}), width=3),
+        ], color="light", inverse=False, style={"border": "1px solid #ddd"}), width=2),
         dbc.Col(dbc.Card([
             dbc.CardBody([
                 html.P("Detectado por 1 Modelo", style={"fontSize": "14px", "fontWeight": "600", "margin": "0"}),
                 html.Div(id="consensus-1", style={"fontSize": "16px", "fontWeight": "bold", "color": "#343A40", "margin": "0.5rem 0"})
             ])
-        ], color="light", inverse=False, style={"border": "1px solid #ddd"}), width=3),
+        ], color="light", inverse=False, style={"border": "1px solid #ddd"}), width=2),
     ], className="mb-4"),
 
     dbc.Row([
@@ -113,7 +124,7 @@ layout = dbc.Container([
     
     dbc.Row([
         dbc.Col([
-            html.H4("Anomalias com Consenso (> 1 Modelo)", className="mt-4 mb-3"),
+            html.H4("Anomalias com Consenso (>= 3 Modelos)", className="mt-4 mb-3"),
             dash_table.DataTable(
                 id='consensus-table',
                 columns=[
@@ -153,7 +164,8 @@ def get_overview_figures(agg_freq: str = "D"):
     # Load Ensemble Data for Anomalies
     df_ensemble = data_loader.load_data()
     
-    consensus_counts = {4: 0, 3: 0, 2: 0, 1: 0}
+    consensus_counts = {5: 0, 4: 0, 3: 0, 2: 0, 1: 0}
+    normal_records = 0
     table_data = []
 
     if df_ensemble.empty:
@@ -164,6 +176,9 @@ def get_overview_figures(agg_freq: str = "D"):
         total_anomalies = len(df_ensemble)
         anom_val = df_ensemble[config.VALUE_COL].sum()
         anomalies = df_ensemble
+        
+        # Calculate normal records
+        normal_records = total_records - total_anomalies
         
         # Calculate Consensus Counts and Table Data
         if 'detected_by' in df_ensemble.columns:
@@ -178,8 +193,30 @@ def get_overview_figures(agg_freq: str = "D"):
                 if k in consensus_counts:
                     consensus_counts[k] = v
             
-            # Prepare Table Data (Consensus > 1)
-            consensus_df = df_ensemble[df_ensemble['model_count'] > 1].copy()
+            # Prepare Table Data (Consensus >= 3)
+            consensus_df = df_ensemble[df_ensemble['model_count'] >= 3].copy()
+            
+            # Sort by: 1) model_count (desc), 2) error columns (desc), 3) mont_mi (desc)
+            sort_cols = ['model_count']
+            sort_ascending = [False]
+            
+            # Check for error columns
+            error_cols = ['reconstruction_error', 'error', 'score', 'anomaly_score', 'z_score']
+            error_col_found = None
+            for col in error_cols:
+                if col in consensus_df.columns:
+                    error_col_found = col
+                    break
+            
+            if error_col_found:
+                sort_cols.append(error_col_found)
+                sort_ascending.append(False)
+            
+            if 'mont_mi' in consensus_df.columns:
+                sort_cols.append('mont_mi')
+                sort_ascending.append(False)
+            
+            consensus_df = consensus_df.sort_values(by=sort_cols, ascending=sort_ascending)
             
             # Format Date and Value for Table
             if 'data_lancto' in consensus_df.columns:
@@ -209,7 +246,15 @@ def get_overview_figures(agg_freq: str = "D"):
         df_counts = pd.DataFrame(list(model_counts.items()), columns=['Model', 'Count'])
         fig_models = px.bar(df_counts, x='Model', y='Count', title="Anomalias por Modelo (Individual)", template=config.PLOTLY_TEMPLATE)
         fig_models.update_traces(marker_color=config.COLORS['primary'])
-        fig_models.update_layout(title_font_size=16, height=400)
+        fig_models.update_layout(
+            title_font_size=16, 
+            height=400,
+            hovermode='x unified',
+            xaxis_title='Modelo',
+            yaxis_title='Quantidade de Anomalias'
+        )
+        # Enable legend click to show/hide traces
+        fig_models.update_layout(clickmode='event+select')
     else:
         fig_models = go.Figure()
         fig_models.update_layout(title="Dados de modelos individuais não encontrados", template=config.PLOTLY_TEMPLATE, title_font_size=16, height=400)
@@ -231,7 +276,10 @@ def get_overview_figures(agg_freq: str = "D"):
         elif 'detected_by' in df_time.columns:
             events = df_time[df_time['detected_by'].fillna('').apply(lambda x: len([m.strip() for m in str(x).split(',') if m.strip()]) >= 3)]
         if not events.empty:
-            events = events.set_index(config.DATE_COL).resample(freq).size().reset_index(name='Eventos_3p')
+            # Filtrar valores NaT antes de resample
+            events = events[events[config.DATE_COL].notna()]
+            if not events.empty:
+                events = events.set_index(config.DATE_COL).resample(freq).size().reset_index(name='Eventos_3p')
 
         fig_time = px.scatter(anom_time, x=config.DATE_COL, y='Frequência', title=f"Evolução Temporal de Anomalias ({freq})", template=config.PLOTLY_TEMPLATE)
         fig_time.update_traces(marker_color=config.COLORS['danger'], marker_size=8)
@@ -286,6 +334,8 @@ def get_overview_figures(agg_freq: str = "D"):
             f"{total_anomalies:,}".replace(",", "."), 
             format_currency_millions(total_val), 
             format_currency_millions(anom_val),
+            str(normal_records),
+            str(consensus_counts[5]),
             str(consensus_counts[4]),
             str(consensus_counts[3]),
             str(consensus_counts[2]),
@@ -302,6 +352,8 @@ def get_overview_figures(agg_freq: str = "D"):
      Output("total-anomalies", "children"),
      Output("total-value", "children"),
      Output("anomalous-value", "children"),
+     Output("normal-records", "children"),
+     Output("consensus-5", "children"),
      Output("consensus-4", "children"),
      Output("consensus-3", "children"),
      Output("consensus-2", "children"),

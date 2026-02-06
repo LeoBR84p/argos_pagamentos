@@ -313,7 +313,8 @@ class EnsembleConfig(BasePathsConfig):
     # Weights
     weight_autoencoder: float = 0.30
     weight_tcn_autoencoder: float = 0.30
-    weight_iso_forest: float = 0.25
+    weight_iso_forest: float = 0.15
+    weight_sarima: float = 0.10
     weight_dist_quartil: float = 0.15
     
     # Control
@@ -357,6 +358,7 @@ class EnsembleConfig(BasePathsConfig):
             'ae': self.weight_autoencoder,
             'tcn': self.weight_tcn_autoencoder,
             'iso': self.weight_iso_forest,
+            'sarima': self.weight_sarima,
             'dq': self.weight_dist_quartil,
         }
         total = sum(weights.values())
@@ -458,6 +460,13 @@ class SarimaConfig(BasePathsConfig, BaseDateConfig, BaseDataConfig):
     residual_variance_threshold: float = 2.0  # Variância excessiva
     residual_mean_threshold: float = 0.1  # Média não nula
     residual_acf_lag1_threshold: float = 0.7  # Autocorrelação lag1 forte
+    
+    # TSB (Temporal Simple Baseline) para séries intermitentes
+    tsb_alpha: float = 0.2  # Taxa de aprendizado para probabilidade
+    tsb_beta: float = 0.2  # Taxa de aprendizado para valor
+    tsb_min_nonzero: int = 6  # Mínimo de meses não-zero para não usar TSB
+    tsb_max_gap: int = 4  # Gap máximo permitido sem usar TSB
+    tsb_min_ratio: float = 0.5  # Razão mínima de não-zeros para não usar TSB
     
     # Paralelização
     n_jobs: int = 4  # Número de workers

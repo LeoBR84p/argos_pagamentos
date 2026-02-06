@@ -20,6 +20,11 @@ ISO_FOREST_PATH = ensemble_cfg.iso_forest_results
 DIST_QUARTIL_PATH = ensemble_cfg.dist_quartil_results
 BENFORD_PATH = benford_cfg.output_csv
 
+# Load SARIMA path
+from src.config import get_sarima_config
+sarima_cfg = get_sarima_config()
+SARIMA_PATH = sarima_cfg.output_score_csv
+
 # Visual Settings
 THEME = dbc.themes.FLATLY  # Light theme
 # Custom Palette - Vibrant and Professional (Light Mode)
@@ -54,6 +59,7 @@ MODELS = {
     'Autoencoder': 'autoencoder',
     'TCN': 'tcn',
     'Isolation Forest': 'iso_forest',
+    'SARIMA': 'sarima',
     'IQR': 'iqr',
     'Ensemble': 'ensemble'
 }
