@@ -17,7 +17,7 @@ layout = dbc.Container([
     dbc.Row([
         dbc.Col([
             dbc.Card([
-                dbc.CardHeader("Boxplots - Top 5 Lotações com Mais Anomalias"),
+                dbc.CardHeader("Boxplots - Top 5 Lotações com Mais Atipicidades"),
                 dbc.CardBody([
                     dbc.Row([
                         dbc.Col([
@@ -38,7 +38,7 @@ layout = dbc.Container([
 
     dbc.Row([
         dbc.Col([
-            html.H4("Anomalias Detectadas", className="mb-3"),
+            html.H4("Atipicidades Detectadas", className="mb-3"),
             dash_table.DataTable(
                 id='iqr-table',
                 columns=[
@@ -82,10 +82,10 @@ def get_iqr_figures(selected_lotacao: str | None):
     if df_anomalies.empty:
         print(f"WARNING: {MODEL_NAME} retornou DataFrame vazio")
         empty_fig = go.Figure()
-        empty_fig.update_layout(title="Sem dados de anomalias", height=500)
+        empty_fig.update_layout(title="Sem dados de atipicidades", height=500)
         return empty_fig, [], lotacao_options, 'all'
 
-    # Identificar top 5 lotações com mais anomalias
+    # Identificar top 5 lotações com mais atipicidades
     if 'nome_lotacao' in df_anomalies.columns:
         top_lotacoes = df_anomalies['nome_lotacao'].value_counts().head(5).index.tolist()
     else:
@@ -135,7 +135,7 @@ def get_iqr_figures(selected_lotacao: str | None):
             
             # Adicionar pontos de anomalias
             if not df_anom_lot.empty and 'mont_mi' in df_anom_lot.columns:
-                # Converter mont_mi das anomalias se necessário
+                # Converter mont_mi das atipicidades se necessário
                 if df_anom_lot['mont_mi'].dtype == 'object':
                     df_anom_lot['mont_mi'] = df_anom_lot['mont_mi'].astype(str).str.replace('.', '', regex=False).str.replace(',', '.', regex=False).astype(float)
                 
@@ -143,13 +143,13 @@ def get_iqr_figures(selected_lotacao: str | None):
                     x=[lotacao] * len(df_anom_lot),
                     y=df_anom_lot['mont_mi'],
                     mode='markers',
-                    name=f'{lotacao} - Anomalias',
+                    name=f'{lotacao} - Atipicidades',
                     marker=dict(color='red', size=8, symbol='x'),
                     showlegend=False
                 ))
         
         fig.update_layout(
-            title="Distribuição de Valores por Lotação (com Anomalias Marcadas)",
+            title="Distribuição de Valores por Lotação (com Atipicidades Marcadas)",
             yaxis_title="Valor (R$)",
             xaxis_title="Lotação",
             height=500,

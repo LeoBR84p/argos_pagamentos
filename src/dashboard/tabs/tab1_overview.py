@@ -35,8 +35,9 @@ layout = dbc.Container([
         ], color="light", inverse=False, style={"border": "1px solid #ddd"}), width=3),
         dbc.Col(dbc.Card([
             dbc.CardBody([
-                html.P("Total de Potenciais Anomalias", style={"fontSize": "14px", "fontWeight": "600", "margin": "0"}),
-                html.Div(id="total-anomalies", style={"fontSize": "16px", "fontWeight": "bold", "color": "#F25F5C", "margin": "0.5rem 0"})
+                html.P("Total de Registros Atípicos", style={"fontSize": "14px", "fontWeight": "600", "margin": "0"}),
+                html.Div(id="total-anomalies", style={"fontSize": "16px", "fontWeight": "bold", "color": "#F25F5C", "margin": "0.5rem 0"}),
+                html.Div(id="total-anomalies-pct", style={"fontSize": "12px", "color": "#666", "margin": "0.25rem 0"})
             ])
         ], color="light", inverse=False, style={"border": "1px solid #ddd"}), width=3),
          dbc.Col(dbc.Card([
@@ -47,11 +48,24 @@ layout = dbc.Container([
         ], color="light", inverse=False, style={"border": "1px solid #ddd"}), width=3),
          dbc.Col(dbc.Card([
             dbc.CardBody([
-                html.P("Valor Anômalo (R$)", style={"fontSize": "14px", "fontWeight": "600", "margin": "0"}),
-                html.Div(id="anomalous-value", style={"fontSize": "16px", "fontWeight": "bold", "color": "#FFD166", "margin": "0.5rem 0"})
+                html.P("Valor Atípico (R$)", style={"fontSize": "14px", "fontWeight": "600", "margin": "0"}),
+                html.Div(id="anomalous-value", style={"fontSize": "16px", "fontWeight": "bold", "color": "#E67E22", "margin": "0.5rem 0"}),
+                html.Div(id="anomalous-value-pct", style={"fontSize": "12px", "color": "#666", "margin": "0.25rem 0"})
             ])
         ], color="light", inverse=False, style={"border": "1px solid #ddd"}), width=3),
-    ], className="mb-4"),
+    ], className="mb-3"),
+
+    dbc.Row([
+        dbc.Col([
+            dbc.Checklist(
+                id="hide-sarima-checkbox",
+                options=[{"label": " Ocultar SARIMA", "value": "hide"}],
+                value=[],
+                inline=True,
+                style={"fontSize": "13px", "marginLeft": "1rem"}
+            )
+        ], width=12)
+    ], className="mb-3"),
 
     dbc.Row([
         dbc.Col(dbc.Card([
@@ -124,7 +138,7 @@ layout = dbc.Container([
     
     dbc.Row([
         dbc.Col([
-            html.H4("Anomalias com Consenso (>= 3 Modelos)", className="mt-4 mb-3"),
+            html.H4("Registros Atípicos com Consenso (>=3 Modelos)", className="mt-4 mb-3"),
             dash_table.DataTable(
                 id='consensus-table',
                 columns=[
@@ -150,7 +164,7 @@ layout = dbc.Container([
 ], fluid=True)
 
 
-def get_overview_figures(agg_freq: str = "D"):
+def get_overview_figures(agg_freq: str = "D", hide_sarima: bool = False):
     # Load Base Data for Total Records and Total Value
     df_base = data_loader.load_base_data()
     
@@ -164,6 +178,17 @@ def get_overview_figures(agg_freq: str = "D"):
     # Load Ensemble Data for Anomalies
     df_ensemble = data_loader.load_data()
     
+    # Filter out SARIMA if checkbox is checked
+    if hide_sarima and not df_ensemble.empty and 'detected_by' in df_ensemble.columns:
+        # Remove "SARIMA" from detected_by field
+        df_ensemble['detected_by'] = df_ensemble['detected_by'].astype(str).str.replace('SARIMA', '', case=False, regex=False)
+        # Clean up extra commas and spaces
+        df_ensemble['detected_by'] = df_ensemble['detected_by'].str.replace(r',\s*,', ',', regex=True)
+        df_ensemble['detected_by'] = df_ensemble['detected_by'].str.replace(r'^,|,$', '', regex=True)
+        df_ensemble['detected_by'] = df_ensemble['detected_by'].str.strip()
+        # Remove records where detected_by becomes empty (only SARIMA detected them)
+        df_ensemble = df_ensemble[df_ensemble['detected_by'].str.len() > 0].copy()
+    
     consensus_counts = {5: 0, 4: 0, 3: 0, 2: 0, 1: 0}
     normal_records = 0
     table_data = []
@@ -173,6 +198,13 @@ def get_overview_figures(agg_freq: str = "D"):
         anom_val = 0
         anomalies = pd.DataFrame()
     else:
+        # Recalculate model_count BEFORE using the data
+        if 'detected_by' in df_ensemble.columns:
+            def count_models(x):
+                if pd.isna(x) or not str(x).strip(): return 0
+                return len([m.strip() for m in str(x).split(',') if m.strip()])
+            df_ensemble['model_count'] = df_ensemble['detected_by'].apply(count_models)
+        
         total_anomalies = len(df_ensemble)
         anom_val = df_ensemble[config.VALUE_COL].sum()
         anomalies = df_ensemble
@@ -181,54 +213,50 @@ def get_overview_figures(agg_freq: str = "D"):
         normal_records = total_records - total_anomalies
         
         # Calculate Consensus Counts and Table Data
-        if 'detected_by' in df_ensemble.columns:
-            # Count commas + 1 to get number of models
-            def count_models(x):
-                if pd.isna(x) or not str(x).strip(): return 0
-                return len([m.strip() for m in str(x).split(',') if m.strip()])
-            
-            df_ensemble['model_count'] = df_ensemble['detected_by'].apply(count_models)
+        if 'model_count' in df_ensemble.columns:
             counts = df_ensemble['model_count'].value_counts()
             for k, v in counts.items():
-                if k in consensus_counts:
-                    consensus_counts[k] = v
+                k_int = int(k)  # Ensure key is integer
+                if k_int in consensus_counts:
+                    consensus_counts[k_int] = int(v)
             
             # Prepare Table Data (Consensus >= 3)
             consensus_df = df_ensemble[df_ensemble['model_count'] >= 3].copy()
             
-            # Sort by: 1) model_count (desc), 2) error columns (desc), 3) mont_mi (desc)
-            sort_cols = ['model_count']
-            sort_ascending = [False]
-            
-            # Check for error columns
-            error_cols = ['reconstruction_error', 'error', 'score', 'anomaly_score', 'z_score']
-            error_col_found = None
-            for col in error_cols:
-                if col in consensus_df.columns:
-                    error_col_found = col
-                    break
-            
-            if error_col_found:
-                sort_cols.append(error_col_found)
-                sort_ascending.append(False)
-            
-            if 'mont_mi' in consensus_df.columns:
-                sort_cols.append('mont_mi')
-                sort_ascending.append(False)
-            
-            consensus_df = consensus_df.sort_values(by=sort_cols, ascending=sort_ascending)
-            
-            # Format Date and Value for Table
-            if 'data_lancto' in consensus_df.columns:
-                 consensus_df['data_lancto'] = pd.to_datetime(consensus_df['data_lancto'], dayfirst=True, errors='coerce').dt.strftime('%d/%m/%Y')
-            
-            if 'mont_mi' in consensus_df.columns:
-                 consensus_df['mont_mi'] = consensus_df['mont_mi'].apply(lambda x: f"R$ {x:,.2f}".replace(',', 'X').replace('.', ',').replace('X', '.'))
+            if not consensus_df.empty:
+                # Sort by: 1) model_count (desc), 2) error columns (desc), 3) mont_mi (desc)
+                sort_cols = ['model_count']
+                sort_ascending = [False]
+                
+                # Check for error columns
+                error_cols = ['reconstruction_error', 'error', 'score', 'anomaly_score', 'z_score']
+                error_col_found = None
+                for col in error_cols:
+                    if col in consensus_df.columns:
+                        error_col_found = col
+                        break
+                
+                if error_col_found:
+                    sort_cols.append(error_col_found)
+                    sort_ascending.append(False)
+                
+                if 'mont_mi' in consensus_df.columns:
+                    sort_cols.append('mont_mi')
+                    sort_ascending.append(False)
+                
+                consensus_df = consensus_df.sort_values(by=sort_cols, ascending=sort_ascending)
+                
+                # Format Date and Value for Table
+                if 'data_lancto' in consensus_df.columns:
+                     consensus_df['data_lancto'] = pd.to_datetime(consensus_df['data_lancto'], dayfirst=True, errors='coerce').dt.strftime('%d/%m/%Y')
+                
+                if 'mont_mi' in consensus_df.columns:
+                     consensus_df['mont_mi'] = consensus_df['mont_mi'].apply(lambda x: f"R$ {x:,.2f}".replace(',', 'X').replace('.', ',').replace('X', '.'))
 
-            # Select only columns that exist
-            desired_cols = ['emp', 'no_doc', 'nome_lotacao', 'data_lancto', 'mont_mi', 'doc_tipo', 'detected_by']
-            available_cols = [col for col in desired_cols if col in consensus_df.columns]
-            table_data = consensus_df[available_cols].to_dict('records') if available_cols else []
+                # Select only columns that exist
+                desired_cols = ['emp', 'no_doc', 'nome_lotacao', 'data_lancto', 'mont_mi', 'doc_tipo', 'detected_by']
+                available_cols = [col for col in desired_cols if col in consensus_df.columns]
+                table_data = consensus_df[available_cols].to_dict('records') if available_cols else []
 
     def format_currency_millions(val):
         val_mi = val / 1_000_000
@@ -244,14 +272,14 @@ def get_overview_figures(agg_freq: str = "D"):
     
     if model_counts:
         df_counts = pd.DataFrame(list(model_counts.items()), columns=['Model', 'Count'])
-        fig_models = px.bar(df_counts, x='Model', y='Count', title="Anomalias por Modelo (Individual)", template=config.PLOTLY_TEMPLATE)
+        fig_models = px.bar(df_counts, x='Model', y='Count', title="Registros Atípicos por Modelo (Individual)", template=config.PLOTLY_TEMPLATE)
         fig_models.update_traces(marker_color=config.COLORS['primary'])
         fig_models.update_layout(
             title_font_size=16, 
             height=400,
             hovermode='x unified',
             xaxis_title='Modelo',
-            yaxis_title='Quantidade de Anomalias'
+            yaxis_title='Quantidade de Registros Atípicos'
         )
         # Enable legend click to show/hide traces
         fig_models.update_layout(clickmode='event+select')
@@ -261,32 +289,51 @@ def get_overview_figures(agg_freq: str = "D"):
 
     # Graph 2: Time Series (From Ensemble)
     def build_time_series(freq: str):
-        if anomalies.empty or config.DATE_COL not in anomalies.columns:
+        if anomalies.empty:
             fig_empty = go.Figure()
             fig_empty.update_layout(title="Sem dados temporais de anomalias", template=config.PLOTLY_TEMPLATE, title_font_size=16, height=360)
             return fig_empty
+        
         df_time = anomalies.copy()
+        
+        # Check if date column exists and has data
+        if config.DATE_COL not in df_time.columns or df_time[config.DATE_COL].isna().all():
+            fig_empty = go.Figure()
+            fig_empty.update_layout(title="Sem dados de data disponíveis", template=config.PLOTLY_TEMPLATE, title_font_size=16, height=360)
+            return fig_empty
+        
         df_time[config.DATE_COL] = pd.to_datetime(df_time[config.DATE_COL], dayfirst=True, errors='coerce')
-        anom_time = df_time.set_index(config.DATE_COL).resample(freq).size().reset_index(name='Frequência')
+        
+        # Remove rows with NaT dates and check if any data remains
+        df_time_valid = df_time[df_time[config.DATE_COL].notna()].copy()
+        if df_time_valid.empty:
+            fig_empty = go.Figure()
+            title_text = f"Sem dados temporais válidos ({len(df_time)} registros sem data válida)"
+            fig_empty.update_layout(title=title_text, template=config.PLOTLY_TEMPLATE, title_font_size=16, height=360)
+            return fig_empty
+        
+        anom_time = df_time_valid.set_index(config.DATE_COL).resample(freq).size().reset_index(name='Frequência')
 
         # Eventos com >=3 modelos
         events = pd.DataFrame()
-        if 'model_count' in df_time.columns:
-            events = df_time[df_time['model_count'] >= 3].copy()
-        elif 'detected_by' in df_time.columns:
-            events = df_time[df_time['detected_by'].fillna('').apply(lambda x: len([m.strip() for m in str(x).split(',') if m.strip()]) >= 3)]
+        if 'model_count' in df_time_valid.columns:
+            events = df_time_valid[df_time_valid['model_count'] >= 3].copy()
+        elif 'detected_by' in df_time_valid.columns:
+            events = df_time_valid[df_time_valid['detected_by'].fillna('').apply(lambda x: len([m.strip() for m in str(x).split(',') if m.strip()]) >= 3)]
         if not events.empty:
             # Filtrar valores NaT antes de resample
-            events = events[events[config.DATE_COL].notna()]
-            if not events.empty:
-                events = events.set_index(config.DATE_COL).resample(freq).size().reset_index(name='Eventos_3p')
+            events_valid = events[events[config.DATE_COL].notna()].copy()
+            if not events_valid.empty:
+                events = events_valid.set_index(config.DATE_COL).resample(freq).size().reset_index(name='Eventos_3p')
+            else:
+                events = pd.DataFrame()
 
-        fig_time = px.scatter(anom_time, x=config.DATE_COL, y='Frequência', title=f"Evolução Temporal de Anomalias ({freq})", template=config.PLOTLY_TEMPLATE)
+        fig_time = px.scatter(anom_time, x=config.DATE_COL, y='Frequência', title=f"Evolução Temporal da Qtd de Valores Atípicos", template=config.PLOTLY_TEMPLATE)
         fig_time.update_traces(marker_color=config.COLORS['danger'], marker_size=8)
         fig_time.update_layout(title_font_size=16, height=360)
         fig_time.add_trace(go.Scatter(x=anom_time[config.DATE_COL], y=anom_time['Frequência'], mode='lines', line=dict(color=config.COLORS['danger'], width=1), showlegend=False))
 
-        if not events.empty:
+        if not events.empty and 'Eventos_3p' in events.columns:
             fig_time.add_trace(go.Scatter(
                 x=events[config.DATE_COL],
                 y=events['Eventos_3p'],
@@ -296,8 +343,18 @@ def get_overview_figures(agg_freq: str = "D"):
             ))
         return fig_time
 
+
+
     # Benford charts
     benford_df = data_loader.load_benford_data()
+
+    # Valores críticos de chi-quadrado com α=0.05 (significância 5%)
+    # df = número de categorias - 1
+    BENFORD_CRITICAL_VALUES = {
+        'primeiro_digito': 15.507,          # df=8 (9 dígitos: 1-9)
+        'segundo_digito_isolado': 16.919,   # df=9 (10 dígitos: 0-9)
+        'segundo_digito': 112.022            # df=89 (90 combinações: 10-99)
+    }
 
     def build_benford_fig(df_benford, label, title, x_title):
         fig = go.Figure()
@@ -308,7 +365,9 @@ def get_overview_figures(agg_freq: str = "D"):
         data = data.sort_values('digit')
         # Métrica de aderência (qui-quadrado simples sobre proporções)
         chi2 = float(((data['observed'] - data['theoretical']) ** 2 / data['theoretical'].replace(0, 1e-9)).sum())
-        status = "OK" if chi2 <= 0.05 else "Alerta"
+        # Comparar com valor crítico de chi-quadrado apropriado para o tipo de teste
+        critical_value = BENFORD_CRITICAL_VALUES.get(label, 15.507)  # padrão é 1º dígito
+        status = "OK" if chi2 <= critical_value else "Alerta"
         title_with_metric = f"{title} | χ²={chi2:.3f} ({status})"
         fig.add_bar(x=data['digit'], y=data['theoretical'], name='Teórico', marker_color=config.COLORS['info'])
         fig.add_bar(x=data['digit'], y=data['observed'], name='Observado', marker_color=config.COLORS['primary'])
@@ -330,10 +389,16 @@ def get_overview_figures(agg_freq: str = "D"):
     fig_benford_first_two = build_benford_fig(benford_df, 'segundo_digito', 'Benford - 1º e 2º Dígitos', 'Dígito (10-99)')
     fig_benford_second_only = build_benford_fig(benford_df, 'segundo_digito_isolado', 'Benford - 2º Dígito', 'Dígito')
 
+    # Calcular percentuais
+    pct_anomalies = (total_anomalies / total_records * 100) if total_records > 0 else 0
+    pct_value = (anom_val / total_val * 100) if total_val > 0 else 0
+
     return (f"{total_records:,}".replace(",", "."), 
-            f"{total_anomalies:,}".replace(",", "."), 
+            f"{total_anomalies:,}".replace(",", "."),
+            f"({pct_anomalies:.2f}%)",
             format_currency_millions(total_val), 
             format_currency_millions(anom_val),
+            f"({pct_value:.2f}%)",
             str(normal_records),
             str(consensus_counts[5]),
             str(consensus_counts[4]),
@@ -350,8 +415,10 @@ def get_overview_figures(agg_freq: str = "D"):
 @callback(
     [Output("total-records", "children"),
      Output("total-anomalies", "children"),
+     Output("total-anomalies-pct", "children"),
      Output("total-value", "children"),
      Output("anomalous-value", "children"),
+     Output("anomalous-value-pct", "children"),
      Output("normal-records", "children"),
      Output("consensus-5", "children"),
      Output("consensus-4", "children"),
@@ -365,7 +432,9 @@ def get_overview_figures(agg_freq: str = "D"):
      Output("benford-second-digit", "figure"),
      Output("consensus-table", "data")],
     [Input("dummy-input", "children"),
-     Input("anomaly-agg", "value")]
+     Input("anomaly-agg", "value"),
+     Input("hide-sarima-checkbox", "value")]
 )
-def update_overview(_, agg_freq):
-    return get_overview_figures(agg_freq or "D")
+def update_overview(_, agg_freq, hide_sarima):
+    hide_sarima_flag = "hide" in (hide_sarima or [])
+    return get_overview_figures(agg_freq or "D", hide_sarima_flag)

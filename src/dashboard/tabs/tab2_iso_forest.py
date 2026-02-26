@@ -15,13 +15,13 @@ layout = dbc.Container([
     dbc.Row([
         dbc.Col([
             dbc.Card([
-                dbc.CardHeader("Distribuição do Grau de Anomalia"),
+                dbc.CardHeader("Distribuição do Grau de Atipicidade"),
                 dbc.CardBody(dcc.Graph(id='iso-score-dist', style={'height': '400px'}))
             ])
         ], width=6),
         dbc.Col([
             dbc.Card([
-                dbc.CardHeader("Grau de Anomalia vs Valor Financeiro"),
+                dbc.CardHeader("Grau de Atipicidade vs Valor Financeiro"),
                 dbc.CardBody(dcc.Graph(id='iso-score-scatter', style={'height': '400px'}))
             ])
         ], width=6),
@@ -29,7 +29,7 @@ layout = dbc.Container([
 
     dbc.Row([
         dbc.Col([
-            html.H4("Top Anomalias", className="mb-3"),
+            html.H4("Top Atipicidades", className="mb-3"),
             dash_table.DataTable(
                 id='iso-table',
                 columns=[
@@ -40,7 +40,7 @@ layout = dbc.Container([
                     {"name": "Data", "id": "data_lancto"},
                     {"name": "Valor Financeiro", "id": "mont_mi"},
                     {"name": "Tipo Doc", "id": "doc_tipo"},
-                    {"name": "Grau de Anomalia", "id": "anomaly_score"},
+                    {"name": "Grau de Atipicidade", "id": "anomaly_score"},
                 ],
                 style_table={'overflowX': 'auto'},
                 style_cell={'textAlign': 'left', 'fontFamily': 'Arial'},
@@ -67,8 +67,8 @@ def get_iso_forest_figures():
 
     # 1. Score Distribution
     if 'anomaly_score' in df.columns:
-        fig_dist = px.histogram(df, x='anomaly_score', nbins=50, title="Distribuição do Grau de Anomalia", template=config.PLOTLY_TEMPLATE, labels={'anomaly_score': 'Grau de Anomalia', 'count': 'Frequência'})
-        fig_dist.update_layout(height=400, xaxis_title="Grau de Anomalia", yaxis_title="Frequência")
+        fig_dist = px.histogram(df, x='anomaly_score', nbins=50, title="Distribuição do Grau de Atipicidade", template=config.PLOTLY_TEMPLATE, labels={'anomaly_score': 'Grau de Atipicidade', 'count': 'Frequência'})
+        fig_dist.update_layout(height=400, xaxis_title="Grau de Atipicidade", yaxis_title="Frequência")
     else:
         fig_dist = go.Figure()
         fig_dist.update_layout(title="Coluna de score não encontrada", height=400)
@@ -83,13 +83,13 @@ def get_iso_forest_figures():
             x=config.VALUE_COL,
             y='anomaly_score',
             color='anomaly_score_inv',
-            title="Grau de Anomalia vs Valor Financeiro",
+            title="Grau de Atipicidade vs Valor Financeiro",
             template=config.PLOTLY_TEMPLATE,
             hover_data=['id', 'no_doc', 'nome_lotacao'],
             color_continuous_scale='RdYlGn_r',
-            labels={config.VALUE_COL: 'Valor Financeiro', 'anomaly_score': 'Grau de Anomalia', 'anomaly_score_inv': 'Intensidade (invertido)'}
+            labels={config.VALUE_COL: 'Valor Financeiro', 'anomaly_score': 'Grau de Atipicidade', 'anomaly_score_inv': 'Intensidade (invertido)'}
         )
-        fig_scatter.update_layout(height=400, xaxis_title="Valor Financeiro", yaxis_title="Grau de Anomalia")
+        fig_scatter.update_layout(height=400, xaxis_title="Valor Financeiro", yaxis_title="Grau de Atipicidade")
     else:
         fig_scatter = go.Figure()
         fig_scatter.update_layout(title="Dados insuficientes para scatter plot", height=400)

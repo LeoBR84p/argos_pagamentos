@@ -15,13 +15,13 @@ layout = dbc.Container([
     dbc.Row([
         dbc.Col([
             dbc.Card([
-                dbc.CardHeader("Distribuição do Grau de Anomalia"),
+                dbc.CardHeader("Distribuição do Grau de Atipicidade"),
                 dbc.CardBody(dcc.Graph(id='ae-score-dist', style={'height': '400px'}))
             ])
         ], width=6),
         dbc.Col([
             dbc.Card([
-                dbc.CardHeader("Grau de Anomalia vs Valor Financeiro"),
+                dbc.CardHeader("Grau de Atipicidade vs Valor Financeiro"),
                 dbc.CardBody(dcc.Graph(id='ae-score-scatter', style={'height': '400px'}))
             ])
         ], width=6),
@@ -29,7 +29,7 @@ layout = dbc.Container([
 
     dbc.Row([
         dbc.Col([
-            html.H4("Top Anomalias", className="mb-3"),
+            html.H4("Top Atipicidades", className="mb-3"),
             dash_table.DataTable(
                 id='ae-table',
                 columns=[
@@ -39,7 +39,7 @@ layout = dbc.Container([
                     {"name": "Lotação", "id": "nome_lotacao"},
                     {"name": "Data", "id": "data_lancto"},
                     {"name": "Valor Financeiro", "id": "mont_mi"},
-                    {"name": "Grau de Anomalia", "id": "reconstruction_error"},
+                    {"name": "Grau de Atipicidade", "id": "reconstruction_error"},
                 ],
                 style_table={'overflowX': 'auto'},
                 style_cell={'textAlign': 'left', 'fontFamily': 'Arial'},
@@ -97,8 +97,8 @@ def get_autoencoder_figures():
 
     # 1. Score Distribution
     if 'grau_anomalia' in df.columns and df['grau_anomalia'].notna().any():
-        fig_dist = px.histogram(df, x='grau_anomalia', nbins=50, title="Distribuição do Grau de Anomalia", template=config.PLOTLY_TEMPLATE, labels={'grau_anomalia': 'Grau de Anomalia', 'count': 'Frequência'})
-        fig_dist.update_layout(height=400, xaxis_title="Grau de Anomalia", yaxis_title="Frequência")
+        fig_dist = px.histogram(df, x='grau_anomalia', nbins=50, title="Distribuição do Grau de Atipicidade", template=config.PLOTLY_TEMPLATE, labels={'grau_anomalia': 'Grau de Atipicidade', 'count': 'Frequência'})
+        fig_dist.update_layout(height=400, xaxis_title="Grau de Atipicidade", yaxis_title="Frequência")
     else:
         fig_dist = go.Figure()
         fig_dist.update_layout(title="Coluna de erro não encontrada", height=400)
@@ -110,13 +110,13 @@ def get_autoencoder_figures():
             x=config.VALUE_COL,
             y='grau_anomalia', 
             color='grau_anomalia',
-            title="Grau de Anomalia vs Valor Financeiro", 
+            title="Grau de Atipicidade vs Valor Financeiro", 
             template=config.PLOTLY_TEMPLATE,
             hover_data=['id', 'no_doc', 'nome_lotacao'],
             color_continuous_scale='RdYlGn_r',
-            labels={config.VALUE_COL: 'Valor Financeiro', 'grau_anomalia': 'Grau de Anomalia'}
+            labels={config.VALUE_COL: 'Valor Financeiro', 'grau_anomalia': 'Grau de Atipicidade'}
         )
-        fig_scatter.update_layout(height=400, xaxis_title="Valor Financeiro", yaxis_title="Grau de Anomalia")
+        fig_scatter.update_layout(height=400, xaxis_title="Valor Financeiro", yaxis_title="Grau de Atipicidade")
     else:
         fig_scatter = go.Figure()
         fig_scatter.update_layout(title="Dados insuficientes para scatter plot", height=400)

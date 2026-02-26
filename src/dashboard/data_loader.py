@@ -87,7 +87,7 @@ def load_data(force_reload=False):
         return pd.DataFrame() 
         
     try:
-        df = pd.read_csv(config.DATA_PATH, sep=';', decimal=',')
+        df = pd.read_csv(config.DATA_PATH, sep=';')
         if len(df.columns) < 2:
              df = pd.read_csv(config.DATA_PATH)
 
@@ -150,16 +150,14 @@ def load_base_data(force_reload=False):
     try:
         # Load only necessary columns to save memory
         cols = ['data_lancto', 'estorno', 'mont_mi']
-        df = pd.read_csv(base_path, sep=';', decimal=',', usecols=lambda c: c in cols)
+        df = pd.read_csv(base_path, sep=';', usecols=lambda c: c in cols)
         
         if len(df.columns) < 2:
              df = pd.read_csv(base_path, usecols=lambda c: c in cols)
 
-        # Date Filter
+        # Date Filter - Aplicar filtro do período de score
         df['data_lancto'] = pd.to_datetime(df['data_lancto'], dayfirst=True, errors='coerce')
-        
         start_date, end_date = get_dynamic_date_range()
-        
         df = df[(df['data_lancto'] >= start_date) & (df['data_lancto'] <= end_date)]
 
         # Estorno Filter (Keep where estorno is null or empty)
@@ -199,7 +197,7 @@ def get_model_data(model_name):
     if path and os.path.exists(path):
         try:
              # Tenta ler com separator ';' primeiro
-             df = pd.read_csv(path, sep=';', decimal=',', on_bad_lines='skip')
+             df = pd.read_csv(path, sep=';', on_bad_lines='skip')
              if len(df.columns) < 2:
                  # Se falhar, tenta sem delimitadores específicos
                  df = pd.read_csv(path, on_bad_lines='skip')
@@ -267,7 +265,6 @@ def load_drift_data():
         df = pd.read_csv(
             base_path,
             sep=';',
-            decimal=',',
             usecols=lambda c: c in cols,
             low_memory=False,
             dtype={

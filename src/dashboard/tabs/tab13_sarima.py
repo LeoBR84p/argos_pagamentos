@@ -1,4 +1,4 @@
-"""Dashboard Tab para Forecast de Série Temporal - Previsão e Detecção de Anomalias.
+"""Dashboard Tab para Forecast de Série Temporal - Previsão e Detecção de Situações Atípicas.
 
 Apresenta:
 - Previsões mensais por série (unidade x fornecedor) via ARIMA/SARIMA ou TSB
@@ -27,7 +27,7 @@ logger = setup_logger(__name__)
 
 layout = dbc.Container([
     dbc.Row([
-        dbc.Col(html.H2("Forecast de Série Temporal - Previsão e Detecção de Anomalias", className="text-primary"), width=12)
+        dbc.Col(html.H2("Forecast de Série Temporal - Previsão e Detecção de Situações Atípicas", className="text-primary"), width=12)
     ], className="mb-4"),
 
     # Info Alert

@@ -103,7 +103,7 @@ df_base, df_ensemble = load_data()
 
 # --- Layout ---
 layout = dbc.Container([
-    html.H3("Detalhamento de Anomalias (Multimodelo)", className="mb-4"),
+    html.H3("Detalhamento de Atipicidades (Multimodelo)", className="mb-4"),
     
     dbc.Row([
         dbc.Col([
@@ -130,9 +130,9 @@ layout = dbc.Container([
 )
 def update_table(pathname):
     if df_ensemble.empty:
-        return dbc.Alert("Dados de anomalias não encontrados.", color="danger")
+        return dbc.Alert("Dados de atipicidades não encontrados.", color="danger")
     
-    # Calculate model_count from detected_by; exibir apenas anomalias detectadas por >= 3 modelos
+    # Calculate model_count from detected_by; exibir apenas atipicidades detectadas por >= 3 modelos
     if 'detected_by' in df_ensemble.columns:
         def count_models(x):
             if pd.isna(x) or not str(x).strip():
@@ -149,7 +149,7 @@ def update_table(pathname):
         return dbc.Alert("Colunas 'detected_by' ou 'model_count' não encontradas.", color="warning")
 
     if df_filtered.empty:
-        return dbc.Alert("Nenhuma anomalia detectada por múltiplos modelos encontrada.", color="info")
+        return dbc.Alert("Nenhuma atipicidade detectada por múltiplos modelos encontrada.", color="info")
 
     # Sort by: 1) model_count (desc), 2) error column if exists (desc), 3) mont_mi (desc)
     sort_cols = ['model_count']

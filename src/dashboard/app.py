@@ -14,6 +14,27 @@ from src.dashboard.tabs import (
 app = dash.Dash(__name__, external_stylesheets=[config.THEME], suppress_callback_exceptions=True)
 server = app.server
 
+# Configure Favicon
+app.index_string = '''
+<!DOCTYPE html>
+<html>
+    <head>
+        {%metas%}
+        <title>{%title%}</title>
+        <link rel="icon" type="image/png" href="./assets/icon.ico">
+        {%css%}
+    </head>
+    <body>
+        {%app_entry%}
+        <footer>
+            {%config%}
+            {%scripts%}
+            {%renderer%}
+        </footer>
+    </body>
+</html>
+'''
+
 # Sidebar Style (Light)
 SIDEBAR_STYLE = {
     "position": "fixed",
@@ -37,10 +58,12 @@ CONTENT_STYLE = {
 
 sidebar = html.Div(
     [
-        html.H3("Fluxo de Pagamentos", className="display-6"),
+        html.Div([
+            html.Img(src="./assets/name.png", style={"height": "80px", "marginBottom": "0.5rem"})
+        ], style={"textAlign": "center"}),
         html.Hr(),
         html.P(
-            "Detecção de Anomalias", className="lead"
+            "Saídas de Caixa", className="lead", style={"textAlign": "center"}
         ),
         dbc.Nav(
             [
@@ -60,22 +83,6 @@ sidebar = html.Div(
             ],
             vertical=True,
             pills=True,
-        ),
-        html.Hr(),
-        html.Div(
-            [
-                html.H5("Glossário Rápido", className="mb-2"),
-                html.Small([
-                    html.Div([html.Strong("SHAP"), ": contribuição de cada feature no score do modelo."], className="mb-1"),
-                    html.Div([html.Strong("IQR"), ": intervalo interquartil; outliers fora dos limites Q1-1.5×IQR e Q3+1.5×IQR (ajustável)."], className="mb-1"),
-                    html.Div([html.Strong("VIF"), ": fator de inflação de variância; >10 indica colinearidade forte."], className="mb-1"),
-                    html.Div([html.Strong("PCA"), ": redução linear preservando variância."], className="mb-1"),
-                    html.Div([html.Strong("t-SNE"), ": projeção não linear para visualizar proximidade."], className="mb-1"),
-                    html.Div([html.Strong("ensemble_score"), ": média ponderada dos scores dos modelos."], className="mb-1"),
-                    html.Div([html.Strong("anomaly_label"), ": marca se o registro foi classificado como anomalia."], className="mb-1"),
-                ], style={"lineHeight": "1.3"})
-            ],
-            style={"fontSize": "12px", "backgroundColor": "#eef3f7", "padding": "0.75rem", "borderRadius": "8px"}
         ),
     ],
     style=SIDEBAR_STYLE,
