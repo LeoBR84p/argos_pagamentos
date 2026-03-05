@@ -65,10 +65,33 @@ def get_tcn_figures():
 
     # Normalização 0-1 do erro
     if 'reconstruction_error' in df.columns:
-        err_min = df['reconstruction_error'].min()
-        err_max = df['reconstruction_error'].max()
-        denom = (err_max - err_min) if (err_max - err_min) != 0 else 1
-        df['grau_anomalia'] = (df['reconstruction_error'] - err_min) / denom
+        # Convert reconstruction_error from string (possibly Brazilian format) to numeric
+        if df['reconstruction_error'].dtype == 'object':
+            # Check if it's Brazilian format (has comma as decimal)
+            sample_vals = df['reconstruction_error'].dropna().astype(str)
+            if len(sample_vals) > 0 and ',' in sample_vals.iloc[0]:
+                # Brazilian format: remove dot (thousands) and replace comma (decimal) with dot
+                df['reconstruction_error'] = (
+                    df['reconstruction_error']
+                    .astype(str)
+                    .str.replace('.', '', regex=False)
+                    .str.replace(',', '.', regex=False)
+                )
+                df['reconstruction_error'] = pd.to_numeric(df['reconstruction_error'], errors='coerce')
+            else:
+                # English format or numeric: convert directly
+                df['reconstruction_error'] = pd.to_numeric(df['reconstruction_error'], errors='coerce')
+        else:
+            df['reconstruction_error'] = pd.to_numeric(df['reconstruction_error'], errors='coerce')
+        
+        # Only compute grau_anomalia if we have valid numeric values
+        if df['reconstruction_error'].notna().any():
+            err_min = df['reconstruction_error'].min()
+            err_max = df['reconstruction_error'].max()
+            denom = (err_max - err_min) if (err_max - err_min) != 0 else 1
+            df['grau_anomalia'] = (df['reconstruction_error'] - err_min) / denom
+        else:
+            df['grau_anomalia'] = None
     else:
         df['grau_anomalia'] = None
 
@@ -109,9 +132,11 @@ def get_tcn_figures():
          df_anom['data_lancto'] = pd.to_datetime(df_anom['data_lancto'], dayfirst=True, errors='coerce').dt.strftime('%d/%m/%Y')
     
     if 'mont_mi' in df_anom.columns:
-         df_anom['mont_mi'] = df_anom['mont_mi'].apply(lambda x: f"R$ {x:,.2f}".replace(',', 'X').replace('.', ',').replace('X', '.'))
+         df_anom['mont_mi'] = pd.to_numeric(df_anom['mont_mi'], errors='coerce')
+         df_anom['mont_mi'] = df_anom['mont_mi'].apply(lambda x: f"R$ {x:,.2f}".replace(',', 'X').replace('.', ',').replace('X', '.') if pd.notna(x) else 'N/A')
          
     if 'grau_anomalia' in df_anom.columns:
+        df_anom['grau_anomalia'] = pd.to_numeric(df_anom['grau_anomalia'], errors='coerce')
         df_anom['reconstruction_error'] = df_anom['grau_anomalia'].apply(lambda x: f"{x:.4f}" if pd.notna(x) else "N/A")
 
     table_data = df_anom[['id', 'emp', 'no_doc', 'nome_lotacao', 'data_lancto', 'mont_mi', 'reconstruction_error']].to_dict('records')

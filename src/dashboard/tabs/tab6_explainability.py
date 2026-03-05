@@ -74,6 +74,23 @@ def get_explainability_figures(model_name):
         )
         return empty_fig, empty_fig, empty_fig
     
+    # Convert SHAP columns to numeric (handle Brazilian format with comma as decimal)
+    for col in shap_cols:
+        if df[col].dtype == 'object':
+            # Check if it's Brazilian format
+            sample_vals = df[col].dropna().astype(str)
+            if len(sample_vals) > 0 and ',' in sample_vals.iloc[0]:
+                # Brazilian format: remove dot (thousands) and replace comma (decimal) with dot
+                df[col] = (
+                    df[col]
+                    .astype(str)
+                    .str.replace('.', '', regex=False)
+                    .str.replace(',', '.', regex=False)
+                )
+            df[col] = pd.to_numeric(df[col], errors='coerce')
+        else:
+            df[col] = pd.to_numeric(df[col], errors='coerce')
+    
     # Remover linhas com todos os SHAP values NaN
     df_shap = df[shap_cols].dropna(how='all')
     

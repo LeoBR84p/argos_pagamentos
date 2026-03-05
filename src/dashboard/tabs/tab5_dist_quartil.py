@@ -172,12 +172,14 @@ def get_iqr_figures(selected_lotacao: str | None):
     if 'mont_mi' in df_table.columns:
         if df_table['mont_mi'].dtype == 'object':
             df_table['mont_mi'] = df_table['mont_mi'].astype(str).str.replace('.', '', regex=False).str.replace(',', '.', regex=False).astype(float)
-        df_table['mont_mi'] = df_table['mont_mi'].apply(lambda x: f"R$ {x:,.2f}".replace(',', 'X').replace('.', ',').replace('X', '.'))
+        df_table['mont_mi'] = pd.to_numeric(df_table['mont_mi'], errors='coerce')
+        df_table['mont_mi'] = df_table['mont_mi'].apply(lambda x: f"R$ {x:,.2f}".replace(',', 'X').replace('.', ',').replace('X', '.') if pd.notna(x) else 'N/A')
     
     if 'upper_bound' in df_table.columns:
         if df_table['upper_bound'].dtype == 'object':
             df_table['upper_bound'] = df_table['upper_bound'].astype(str).str.replace('.', '', regex=False).str.replace(',', '.', regex=False).astype(float)
-        df_table['upper_bound'] = df_table['upper_bound'].apply(lambda x: f"R$ {x:,.2f}".replace(',', 'X').replace('.', ',').replace('X', '.'))
+        df_table['upper_bound'] = pd.to_numeric(df_table['upper_bound'], errors='coerce')
+        df_table['upper_bound'] = df_table['upper_bound'].apply(lambda x: f"R$ {x:,.2f}".replace(',', 'X').replace('.', ',').replace('X', '.') if pd.notna(x) else 'N/A')
 
     # Select only columns that exist
     desired_cols = ['id', 'emp', 'no_doc', 'nome_lotacao', 'data_lancto', 'mont_mi', 'doc_tipo', 'upper_bound']

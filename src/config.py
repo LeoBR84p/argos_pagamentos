@@ -44,10 +44,10 @@ class BaseDateConfig:
     """Configuração base de datas."""
     
     train_start_date: str = "01/01/2025"
-    train_end_date: str = "30/09/2025"
+    train_end_date: str = "31/12/2025"
     train_start_date_sarima: str = "01/01/2024"  # Período de treino específico do SARIMA
-    score_start_date: str = "01/10/2025"
-    score_end_date: str = "31/12/2025"
+    score_start_date: str = "01/01/2026"
+    score_end_date: str = "28/02/2026"
     val_split_ratio: float = 0.2
 
 
@@ -223,8 +223,8 @@ class BenfordConfig(BasePathsConfig, BaseDateConfig, BaseDataConfig):
     """Configuração para análise da Lei de Benford."""
 
     # Período padrão para análise Benford
-    start_date: str = "01/01/2025"
-    end_date: str = "31/12/2025"
+    start_date: str = "01/01/2025"  #train_start_date
+    end_date: str = "28/02/2026"    #score_end_date
 
     # Output
     output_csv: Optional[Path] = None
@@ -247,13 +247,13 @@ class DistQuartilConfig(BasePathsConfig, BaseDateConfig, BaseDataConfig):
     """Configuração para Distribution Quartil."""
     
     # Parameters
-    iqr_multiplier_upper: float = 2.0
-    iqr_multiplier_lower: float = 2.0
+    iqr_multiplier_upper: float = 3.0
+    iqr_multiplier_lower: float = 3.0
     min_records_per_group: int = 30
     
     # Data - Date Selection
-    date_start: str = "01/10/2025"
-    date_end: str = "31/12/2025"
+    date_start: str = "01/01/2026"      #score_start_date
+    date_end: str = "28/02/2026"        #score_end_date
     
     # Filters
     excluded_groups: List[str] = field(default_factory=lambda: [

@@ -16,9 +16,9 @@ def load_data():
     try:
         # Tentar UTF-8 com BOM, fallback para latin1
         try:
-            df_base = pd.read_csv(base_path, sep=';', encoding='utf-8-sig', on_bad_lines='skip')
+            df_base = pd.read_csv(base_path, sep=';', encoding='utf-8-sig', on_bad_lines='skip', low_memory=False)
         except:
-            df_base = pd.read_csv(base_path, sep=';', encoding='latin1', on_bad_lines='skip')
+            df_base = pd.read_csv(base_path, sep=';', encoding='latin1', on_bad_lines='skip', low_memory=False)
         
         try:
             df_ensemble = pd.read_csv(ensemble_path, sep=';', encoding='utf-8-sig')

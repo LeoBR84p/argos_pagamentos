@@ -101,6 +101,23 @@ def get_features_figures():
         empty_fig.update_layout(title="Insuficientes features para análise", height=600, template=config.PLOTLY_TEMPLATE)
         return dict_table, empty_fig, empty_fig, empty_fig
 
+    # Convert feature columns to numeric (handle Brazilian format with comma as decimal)
+    for col in feature_cols:
+        if df[col].dtype == 'object':
+            # Check if it's Brazilian format
+            sample_vals = df[col].dropna().astype(str)
+            if len(sample_vals) > 0 and ',' in sample_vals.iloc[0]:
+                # Brazilian format: remove dot (thousands) and replace comma (decimal) with dot
+                df[col] = (
+                    df[col]
+                    .astype(str)
+                    .str.replace('.', '', regex=False)
+                    .str.replace(',', '.', regex=False)
+                )
+            df[col] = pd.to_numeric(df[col], errors='coerce')
+        else:
+            df[col] = pd.to_numeric(df[col], errors='coerce')
+
     # Correlation Matrix
     corr = df[feature_cols].corr()
     fig_corr = px.imshow(

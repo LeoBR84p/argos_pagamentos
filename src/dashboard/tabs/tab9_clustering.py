@@ -164,7 +164,8 @@ def get_clustering_figures(algo, param):
     if 'mont_mi' in table_df.columns:
         if table_df['mont_mi'].dtype == 'object':
             table_df['mont_mi'] = table_df['mont_mi'].astype(str).str.replace('.', '', regex=False).str.replace(',', '.', regex=False).astype(float)
-        table_df['mont_mi'] = table_df['mont_mi'].apply(lambda x: f"R$ {x:,.2f}".replace(',', 'X').replace('.', ',').replace('X', '.'))
+        table_df['mont_mi'] = pd.to_numeric(table_df['mont_mi'], errors='coerce')
+        table_df['mont_mi'] = table_df['mont_mi'].apply(lambda x: f"R$ {x:,.2f}".replace(',', 'X').replace('.', ',').replace('X', '.') if pd.notna(x) else 'N/A')
     
     # Selecionar colunas para a tabela
     table_cols = ['Cluster', 'emp', 'no_doc', 'nome_lotacao', 'data_lancto', 'mont_mi', 'doc_tipo', 'detected_by']

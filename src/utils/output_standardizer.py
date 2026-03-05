@@ -10,6 +10,10 @@ from datetime import datetime
 from pathlib import Path
 import os
 
+from src.utils.logger import setup_logger
+
+logger = setup_logger(__name__)
+
 # Colunas obrigatórias em cada output
 REQUIRED_COLUMNS = {
     'id',  # ID único do registro
@@ -130,8 +134,34 @@ class AnomalyOutputStandardizer:
                     result['anomaly_score'] = 0.5
         
         # 4. Converter tipos de dados
+        # IMPORTANTE: Converter mont_mi detectando FORMATO POR LINHA
+        # Formato brasileiro: "1.234.567,89" (ponto=milhar, vírgula=decimal)
+        # Formato inglês: "1234567.89" (ponto=decimal)
+        if 'mont_mi' in result.columns:
+            if result['mont_mi'].dtype == 'object':
+                # Converter linha por linha, detectando o formato
+                def convert_currency(val):
+                    if pd.isna(val):
+                        return np.nan
+                    
+                    val_str = str(val).strip()
+                    
+                    # Detecção: tem vírgula? é brasileiro; não tem vírgula mas tem ponto? é inglês
+                    if ',' in val_str:
+                        # Formato brasileiro: "1.234.567,89"
+                        # Remover ponto (milhar) e trocar vírgula (decimal) por ponto
+                        cleaned = val_str.replace('.', '').replace(',', '.')
+                        return float(cleaned)
+                    else:
+                        # Formato inglês ou sem formatação: "1234567.89" ou "1234567"
+                        return float(val_str)
+                
+                result['mont_mi'] = result['mont_mi'].apply(convert_currency)
+            else:
+                # Se já é numérico (int/float), manter como está
+                result['mont_mi'] = pd.to_numeric(result['mont_mi'], errors='coerce')
+        
         result['data_lancto'] = pd.to_datetime(result['data_lancto'], dayfirst=True, errors='coerce')
-        result['mont_mi'] = pd.to_numeric(result['mont_mi'], errors='coerce')
         result['anomaly_score'] = pd.to_numeric(result['anomaly_score'], errors='coerce')
         result['anomaly_label'] = pd.to_numeric(result['anomaly_label'], errors='coerce').fillna(1).astype(int)
         
@@ -159,18 +189,40 @@ class AnomalyOutputStandardizer:
         """
         export_df = df.copy()
         
-        # Formatar floats (2 casas decimais, vírgula como separator)
+        # IMPORTANTE: Converter mont_mi detectando FORMATO POR LINHA (não globalmente)
+        # Formato brasileiro: "1.234.567,89" (ponto=milhar, vírgula=decimal)
+        # Formato inglês: "1234567.89" (ponto=decimal)
+        if 'mont_mi' in export_df.columns and export_df['mont_mi'].dtype == 'object':
+            # Converter linha por linha
+            def convert_currency(val):
+                if pd.isna(val):
+                    return np.nan
+                
+                val_str = str(val).strip()
+                
+                # Detecção: tem vírgula? é brasileiro; não tem vírgula mas tem ponto? é inglês
+                if ',' in val_str:
+                    # Formato brasileiro: "1.234.567,89"
+                    # Remover ponto (milhar) e trocar vírgula (decimal) por ponto
+                    cleaned = val_str.replace('.', '').replace(',', '.')
+                    return float(cleaned)
+                else:
+                    # Formato inglês ou sem formatação: "1234567.89" ou "1234567"
+                    return float(val_str)
+            
+            export_df['mont_mi'] = export_df['mont_mi'].apply(convert_currency)
+        
+        # Formatar floats numericamente (exceto mont_mi e cols de score)
         float_cols = export_df.select_dtypes(include=['float64', 'float32']).columns
         for col in float_cols:
-            if col == 'mont_mi':
-                # Formato Brasil: separador de milhares com ponto, decimal com vírgula
-                export_df[col] = export_df[col].apply(
-                    lambda x: f"{x:,.2f}".replace(',', '@').replace('.', ',').replace('@', '.') 
-                    if pd.notna(x) else ''
-                )
+            if col in ['mont_mi', 'log_mont_mi'] or 'shap_' in col or 'reconstruction_error' in col or 'anomaly_score' in col or 'ensemble_score' in col:
+                # Manter como float numeric
+                pass
             else:
-                # Outros floats: apenas vírgula como separator decimal
-                export_df[col] = export_df[col].apply(lambda x: f"{x:.2f}".replace('.', ',') if pd.notna(x) else '')
+                # Outros floats: formatar com 2 casas, vírgula como separator decimal
+                export_df[col] = export_df[col].apply(
+                    lambda x: f"{x:.2f}".replace('.', ',') if pd.notna(x) else ''
+                )
         
         # Formatar datas (DD/MM/YYYY)
         date_cols = export_df.select_dtypes(include=['datetime64']).columns
@@ -189,6 +241,7 @@ class AnomalyOutputStandardizer:
         # Export CSV
         if format in ['csv', 'both']:
             csv_path = base_path.with_suffix('.csv')
+            # Salvar com separador ponto-e-vírgula, números em float como estão
             export_df.to_csv(csv_path, index=False, sep=';')
             print(f"[OK] Exported to {csv_path}")
         
@@ -198,8 +251,15 @@ class AnomalyOutputStandardizer:
             db_path = base_path.with_suffix('.duckdb')
             if os.path.exists(db_path):
                 os.remove(db_path)
-            con = duckdb.connect(db_path)
-            con.execute(f"CREATE TABLE anomalies AS SELECT * FROM df")
-            con.close()
-            print(f"[OK] Exported to {db_path}")
+            con = duckdb.connect(str(db_path))
+            try:
+                con.register('df', export_df)
+                con.execute("CREATE TABLE anomalies AS SELECT * FROM df")
+                logger.debug(f"Exportado para DuckDB: {db_path}")
+                print(f"[OK] Exported to {db_path}")
+            except Exception as e:
+                logger.error(f"Erro ao exportar para DuckDB: {e}", exc_info=True)
+                raise
+            finally:
+                con.close()
 

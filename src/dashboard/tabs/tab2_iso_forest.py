@@ -106,10 +106,12 @@ def get_iso_forest_figures():
          df_anom['data_lancto'] = pd.to_datetime(df_anom['data_lancto'], dayfirst=True, errors='coerce').dt.strftime('%d/%m/%Y')
     
     if 'mont_mi' in df_anom.columns:
-         df_anom['mont_mi'] = df_anom['mont_mi'].apply(lambda x: f"R$ {x:,.2f}".replace(',', 'X').replace('.', ',').replace('X', '.'))
+         df_anom['mont_mi'] = pd.to_numeric(df_anom['mont_mi'], errors='coerce')
+         df_anom['mont_mi'] = df_anom['mont_mi'].apply(lambda x: f"R$ {x:,.2f}".replace(',', 'X').replace('.', ',').replace('X', '.') if pd.notna(x) else 'N/A')
          
     if 'anomaly_score' in df_anom.columns:
-        df_anom['anomaly_score'] = df_anom['anomaly_score'].apply(lambda x: f"{x:.4f}")
+        df_anom['anomaly_score'] = pd.to_numeric(df_anom['anomaly_score'], errors='coerce')
+        df_anom['anomaly_score'] = df_anom['anomaly_score'].apply(lambda x: f"{x:.4f}" if pd.notna(x) else 'N/A')
 
     # Select only columns that exist
     desired_cols = ['id', 'emp', 'no_doc', 'nome_lotacao', 'data_lancto', 'mont_mi', 'doc_tipo', 'anomaly_score']

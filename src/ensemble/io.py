@@ -110,7 +110,8 @@ class AnomalyAggregator:
         all_ids: Set[Any] = set()
         for df in [self.df_ae, self.df_dq, self.df_iso, self.df_tcn, self.df_sarima]:
             if not df.empty and 'id' in df.columns:
-                all_ids.update(df['id'].dropna().unique())
+                # Convert id to int to avoid float duplicates
+                all_ids.update(df['id'].dropna().astype(int).unique())
         
         logger.info(f"Total de IDs únicos: {len(all_ids)}")
         
@@ -122,55 +123,89 @@ class AnomalyAggregator:
             detected_by: List[str] = []
             base_record: Dict[str, Any] = {}
             
-            # Check Autoencoder
+            # Convert uid to int for comparison
+            uid_int = int(uid) if isinstance(uid, float) else uid
+            
+            # Check Autoencoder (prefer AE as it has most data)
             if not self.df_ae.empty:
-                ae_records = self.df_ae[self.df_ae['id'] == uid]
+                ae_records = self.df_ae[self.df_ae['id'].astype(int) == uid_int]
                 if len(ae_records) > 0:
                     score += weights['ae']
                     detected_by.append('Autoencoder')
                     base_record = ae_records.iloc[0].to_dict()
             
-            # Check TCN Autoencoder
+            # Check TCN Autoencoder (use ONLY for scores/anomaly detection, not data merge)
             if not self.df_tcn.empty:
-                tcn_records = self.df_tcn[self.df_tcn['id'] == uid]
+                tcn_records = self.df_tcn[self.df_tcn['id'].astype(int) == uid_int]
                 if len(tcn_records) > 0:
                     score += weights['tcn']
                     detected_by.append('TCN_Autoencoder')
                     if not base_record:
                         base_record = tcn_records.iloc[0].to_dict()
+                    else:
+                        # ONLY merge anomaly detection scores, NOT mont_mi or other monetary values
+                        tcn_data = tcn_records.iloc[0].to_dict()
+                        score_cols = [col for col in tcn_data.keys() if 'score' in col.lower() or 'error' in col.lower()]
+                        for col in score_cols:
+                            if col not in base_record and not pd.isna(tcn_data.get(col)):
+                                base_record[col] = tcn_data[col]
             
-            # Check Dist Quartil
+            # Check Dist Quartil (use ONLY for scores/anomaly detection, not data merge)
             if not self.df_dq.empty:
-                dq_records = self.df_dq[self.df_dq['id'] == uid]
+                dq_records = self.df_dq[self.df_dq['id'].astype(int) == uid_int]
                 if len(dq_records) > 0:
                     score += weights['dq']
                     detected_by.append('DistQuartil')
                     if not base_record:
                         base_record = dq_records.iloc[0].to_dict()
+                    else:
+                        # ONLY merge anomaly detection scores, NOT mont_mi or other monetary values
+                        dq_data = dq_records.iloc[0].to_dict()
+                        score_cols = [col for col in dq_data.keys() if 'score' in col.lower() or 'bound' in col.lower() or 'quartil' in col.lower()]
+                        for col in score_cols:
+                            if col not in base_record and not pd.isna(dq_data.get(col)):
+                                base_record[col] = dq_data[col]
             
-            # Check Iso Forest
+            # Check Iso Forest (use ONLY for scores/anomaly detection, not data merge)
             if not self.df_iso.empty:
-                iso_records = self.df_iso[self.df_iso['id'] == uid]
+                iso_records = self.df_iso[self.df_iso['id'].astype(int) == uid_int]
                 if len(iso_records) > 0:
                     score += weights['iso']
                     detected_by.append('IsoForest')
                     if not base_record:
                         base_record = iso_records.iloc[0].to_dict()
+                    else:
+                        # ONLY merge anomaly detection scores, NOT mont_mi or other monetary values
+                        iso_data = iso_records.iloc[0].to_dict()
+                        score_cols = [col for col in iso_data.keys() if 'score' in col.lower()]
+                        for col in score_cols:
+                            if col not in base_record and not pd.isna(iso_data.get(col)):
+                                base_record[col] = iso_data[col]
             
-            # Check SARIMA
+            # Check SARIMA (use ONLY for scores/anomaly detection, not data merge)
             if not self.df_sarima.empty:
-                sarima_records = self.df_sarima[self.df_sarima['id'] == uid]
+                sarima_records = self.df_sarima[self.df_sarima['id'].astype(int) == uid_int]
                 if len(sarima_records) > 0:
                     score += weights['sarima']
                     detected_by.append('SARIMA')
                     if not base_record:
                         base_record = sarima_records.iloc[0].to_dict()
+                    else:
+                        # ONLY merge anomaly detection scores, NOT mont_mi or other monetary values
+                        sarima_data = sarima_records.iloc[0].to_dict()
+                        score_cols = [col for col in sarima_data.keys() if 'score' in col.lower() or 'anomalia' in col.lower() or 'nivel' in col.lower()]
+                        for col in score_cols:
+                            if col not in base_record and not pd.isna(sarima_data.get(col)):
+                                base_record[col] = sarima_data[col]
             
             # Create result record
             if base_record:
                 record = base_record.copy()
             else:
-                record = {'id': uid}
+                record = {'id': uid_int}
+            
+            # Ensure id is int
+            record['id'] = uid_int
             
             record['ensemble_score'] = score
             record['detected_by'] = ", ".join(detected_by)

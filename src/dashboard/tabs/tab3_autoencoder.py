@@ -88,10 +88,33 @@ def get_autoencoder_figures():
 
     # Normalização 0-1 do erro de reconstrução
     if 'reconstruction_error' in df.columns:
-        err_min = df['reconstruction_error'].min()
-        err_max = df['reconstruction_error'].max()
-        denom = (err_max - err_min) if (err_max - err_min) != 0 else 1
-        df['grau_anomalia'] = (df['reconstruction_error'] - err_min) / denom
+        # Convert reconstruction_error from string (possibly Brazilian format) to numeric
+        if df['reconstruction_error'].dtype == 'object':
+            # Check if it's Brazilian format (has comma as decimal)
+            sample_vals = df['reconstruction_error'].dropna().astype(str)
+            if len(sample_vals) > 0 and ',' in sample_vals.iloc[0]:
+                # Brazilian format: remove dot (thousands) and replace comma (decimal) with dot
+                df['reconstruction_error'] = (
+                    df['reconstruction_error']
+                    .astype(str)
+                    .str.replace('.', '', regex=False)
+                    .str.replace(',', '.', regex=False)
+                )
+                df['reconstruction_error'] = pd.to_numeric(df['reconstruction_error'], errors='coerce')
+            else:
+                # English format or numeric: convert directly
+                df['reconstruction_error'] = pd.to_numeric(df['reconstruction_error'], errors='coerce')
+        else:
+            df['reconstruction_error'] = pd.to_numeric(df['reconstruction_error'], errors='coerce')
+        
+        # Only compute grau_anomalia if we have valid numeric values
+        if df['reconstruction_error'].notna().any():
+            err_min = df['reconstruction_error'].min()
+            err_max = df['reconstruction_error'].max()
+            denom = (err_max - err_min) if (err_max - err_min) != 0 else 1
+            df['grau_anomalia'] = (df['reconstruction_error'] - err_min) / denom
+        else:
+            df['grau_anomalia'] = None
     else:
         df['grau_anomalia'] = None
 

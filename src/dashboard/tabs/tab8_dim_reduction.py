@@ -83,6 +83,20 @@ def get_dim_reduction_figures():
         empty_fig.update_layout(title="Insuficientes features para análise", height=500, template=config.PLOTLY_TEMPLATE)
         return empty_fig, empty_fig, empty_fig, empty_fig, empty_fig
 
+    # Convert feature columns to numeric (handle Brazilian format)
+    for col in feature_cols:
+        if df[col].dtype == 'object':
+            sample_vals = df[col].dropna().astype(str)
+            if len(sample_vals) > 0 and ',' in sample_vals.iloc[0]:
+                df[col] = (
+                    df[col].astype(str)
+                    .str.replace('.', '', regex=False)
+                    .str.replace(',', '.', regex=False)
+                )
+            df[col] = pd.to_numeric(df[col], errors='coerce')
+        else:
+            df[col] = pd.to_numeric(df[col], errors='coerce')
+
     # Prepare data
     X = df[feature_cols].fillna(0)
     scaler = StandardScaler()

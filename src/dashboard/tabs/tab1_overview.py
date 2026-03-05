@@ -251,7 +251,8 @@ def get_overview_figures(agg_freq: str = "D", hide_sarima: bool = False):
                      consensus_df['data_lancto'] = pd.to_datetime(consensus_df['data_lancto'], dayfirst=True, errors='coerce').dt.strftime('%d/%m/%Y')
                 
                 if 'mont_mi' in consensus_df.columns:
-                     consensus_df['mont_mi'] = consensus_df['mont_mi'].apply(lambda x: f"R$ {x:,.2f}".replace(',', 'X').replace('.', ',').replace('X', '.'))
+                     consensus_df['mont_mi'] = pd.to_numeric(consensus_df['mont_mi'], errors='coerce')
+                     consensus_df['mont_mi'] = consensus_df['mont_mi'].apply(lambda x: f"R$ {x:,.2f}".replace(',', 'X').replace('.', ',').replace('X', '.') if pd.notna(x) else 'N/A')
 
                 # Select only columns that exist
                 desired_cols = ['emp', 'no_doc', 'nome_lotacao', 'data_lancto', 'mont_mi', 'doc_tipo', 'detected_by']

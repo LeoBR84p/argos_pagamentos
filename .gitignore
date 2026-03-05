@@ -18,6 +18,7 @@
 # Dados - Pastas específicas
 input/*
 output/*
+analise/*
 
 # Dados - Tipos de arquivo (em qualquer pasta)
 *.csv

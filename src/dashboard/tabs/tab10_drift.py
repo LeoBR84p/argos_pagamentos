@@ -168,6 +168,20 @@ def get_drift_figures():
             ae_df = ae_df.copy()
             ae_df[config.DATE_COL] = pd.to_datetime(ae_df[config.DATE_COL], dayfirst=True, errors='coerce')
             ae_df = ae_df.dropna(subset=[config.DATE_COL, 'reconstruction_error'])
+            
+            # Convert reconstruction_error to numeric (handle Brazilian format)
+            if ae_df['reconstruction_error'].dtype == 'object':
+                sample_vals = ae_df['reconstruction_error'].dropna().astype(str)
+                if len(sample_vals) > 0 and ',' in sample_vals.iloc[0]:
+                    ae_df['reconstruction_error'] = (
+                        ae_df['reconstruction_error'].astype(str)
+                        .str.replace('.', '', regex=False)
+                        .str.replace(',', '.', regex=False)
+                    )
+                ae_df['reconstruction_error'] = pd.to_numeric(ae_df['reconstruction_error'], errors='coerce')
+            else:
+                ae_df['reconstruction_error'] = pd.to_numeric(ae_df['reconstruction_error'], errors='coerce')
+            
             ae_df = ae_df.set_index(config.DATE_COL)
             ae_mean = ae_df['reconstruction_error'].resample(freq).mean()
 
