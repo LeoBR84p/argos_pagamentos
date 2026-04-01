@@ -7,7 +7,6 @@ from pathlib import Path
 from typing import Any
 import base64
 import hashlib
-import importlib
 import io
 import json
 import os
@@ -1005,36 +1004,9 @@ def _load_panel(path: Path) -> pd.DataFrame:
 	return table.to_pandas(types_mapper=pd.ArrowDtype)
 
 
-def _register_legacy_main_symbols() -> None:
-	# Backward compatibility for payloads serialized when EIF classes were in __main__.
-	"""Executa register legacy main symbols."""
-	import __main__ as main_mod
-
-	eif_mod = importlib.import_module("models._eif")
-	legacy_symbols = {
-		"EIFTree": getattr(eif_mod, "EIFTree", None),
-		"ExtendedIsolationForest": getattr(eif_mod, "ExtendedIsolationForest", None),
-	}
-	for name, symbol in legacy_symbols.items():
-		if symbol is not None and not hasattr(main_mod, name):
-			setattr(main_mod, name, symbol)
-
-
 def _load_model_payload(path: Path) -> dict[str, Any]:
-	# Workaround for intermittent lz4 finalizer warning on Python 3.14.
 	"""Carrega model payload."""
-	with open(path, "rb") as fp:
-		blob = fp.read()
-	buffer = io.BytesIO(blob)
-	try:
-		return joblib.load(buffer)
-	except AttributeError as exc:
-		# Legacy models may reference custom classes as __main__.ClassName.
-		if "__main__" not in str(exc):
-			raise
-		_register_legacy_main_symbols()
-		buffer.seek(0)
-		return joblib.load(buffer)
+	return joblib.load(path)
 
 
 def _score_group_a(model_name: str, payload: dict[str, Any], score_df: pd.DataFrame | np.ndarray) -> np.ndarray:
@@ -1080,7 +1052,12 @@ def _score_group_a(model_name: str, payload: dict[str, Any], score_df: pd.DataFr
 					raise ValueError(f"Invalid active_mask for {model_name}: no active features after mapping.")
 				X = X[:, np.asarray(selected_idx, dtype=np.int64)]
 
-	scores_raw = model.decision_function(X)
+	if model_name == "gmm" and not hasattr(model, "decision_function"):
+		if not hasattr(model, "score_samples"):
+			raise AttributeError("GMM payload sem metodos de score esperados (decision_function/score_samples).")
+		scores_raw = -np.asarray(model.score_samples(X), dtype=np.float64)
+	else:
+		scores_raw = model.decision_function(X)
 	scores = np.asarray(scores_raw, dtype=np.float64)
 	return scores
 

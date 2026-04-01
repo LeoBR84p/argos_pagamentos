@@ -19,6 +19,7 @@ from botocore.exceptions import ProxyConnectionError
 import proxy as proxy_helper
 from tqdm import tqdm
 
+from config import END_SCORE, START_TRAIN
 from helpers import get_general_logger, log_execution_event
 
 from paths import (
@@ -31,6 +32,7 @@ from paths import (
     DICT_UNIT_AUTOENCODER_PATH,
     DICT_UNIT_IK_PATH,
     DICT_UNIT_TCN_AUTOENCODER_PATH,
+    INPUT_DIR,
     OUTPUT_DIR,
     PANEL_SCORE_PATH,
     RAW_LEDGER_PATH,
@@ -137,6 +139,12 @@ def main() -> None:
 
         bp_subset = _load_base_bp_by_destino(matched["destino"])
         enriched = matched.merge(bp_subset, on="destino", how="left")
+        payment_subset = _load_payment_info_by_doc_keys(matched)
+        enriched = enriched.merge(
+            payment_subset,
+            on=["emp_key", "no_doc_key", "data_lancto_key"],
+            how="left",
+        )
         embedding_context_df = _build_embedding_context_for_rows(enriched)
         enriched = enriched.merge(
             embedding_context_df,
@@ -259,6 +267,10 @@ def main() -> None:
                     "median_fmt": _format_brl(row_s.get("median"), decimals=2),
                     "lower_bound_fmt": _format_brl(row_s.get("lower_bound"), decimals=2),
                     "upper_bound_fmt": _format_brl(row_s.get("upper_bound"), decimals=2),
+                    "txt_hist_completo": _safe_strip(row_s.get("txt_hist_completo")),
+                    "txt_hist_padrao": _safe_strip(row_s.get("txt_hist_padrao")),
+                    "txt_referencia": _safe_strip(row_s.get("txt_referencia")),
+                    "txt_cabecalho": _safe_strip(row_s.get("txt_cabecalho")),
                     "features_context": _extract_feature_context(row_s),
                     "embedding_context": row_s.get("embedding_context"),
                     "motivo_atipicidade": llm.motivo,
@@ -773,8 +785,85 @@ def _load_base_bp_by_destino(destinos: pd.Series) -> pd.DataFrame:
     subset["termo"] = subset["termo"].astype("string").str.strip()
     subset["nome"] = subset["nome"].astype("string").str.strip()
     subset = subset[subset["destino"].isin(destino_values)].copy()
+    # Prioriza por completude para evitar preservar linha vazia quando houver alternativa para o mesmo destino.
+    subset["__fill_score"] = (
+        subset["cpf_cnpj"].astype("string").str.strip().ne("").astype("int64")
+        + subset["termo"].astype("string").str.strip().ne("").astype("int64")
+        + subset["nome"].astype("string").str.strip().ne("").astype("int64")
+    )
+    subset = subset.sort_values(["destino", "__fill_score"], ascending=[True, False], kind="stable")
     subset = subset.drop_duplicates(subset=["destino"], keep="first")
+    subset = subset.drop(columns=["__fill_score"], errors="ignore")
     return subset
+
+
+def _resolve_source_sap_path() -> Path:
+    """Resolve caminho do parquet bruto SAP no padrao configurado do projeto."""
+    return INPUT_DIR / f"sap_fbl1n_{START_TRAIN}_{END_SCORE}.parquet"
+
+
+def _load_payment_info_by_doc_keys(df: pd.DataFrame) -> pd.DataFrame:
+    """Carrega textos de pagamento por chave de documento para enriquecer a saida."""
+    out_cols = [
+        "emp_key",
+        "no_doc_key",
+        "data_lancto_key",
+        "txt_hist_completo",
+        "txt_hist_padrao",
+        "txt_referencia",
+        "txt_cabecalho",
+    ]
+    if df.empty:
+        return pd.DataFrame(columns=out_cols)
+
+    source_path = _resolve_source_sap_path()
+    if not source_path.exists():
+        return pd.DataFrame(columns=out_cols)
+
+    source_df = pd.read_parquet(source_path)
+    if not {"emp", "no_doc", "data_lancto"}.issubset(set(source_df.columns)):
+        return pd.DataFrame(columns=out_cols)
+
+    desired_cols = [
+        "emp",
+        "no_doc",
+        "data_lancto",
+        "txt_hist_completo",
+        "txt_hist_padrao",
+        "txt_referencia",
+        "txt_cabecalho",
+    ]
+    available_cols = [col for col in desired_cols if col in source_df.columns]
+    info = source_df[available_cols].copy()
+    for txt_col in ["txt_hist_completo", "txt_hist_padrao", "txt_referencia", "txt_cabecalho"]:
+        if txt_col not in info.columns:
+            info[txt_col] = ""
+
+    info["emp_key"] = _norm_emp(info["emp"])
+    info["no_doc_key"] = _norm_no_doc(info["no_doc"])
+    info["data_lancto_key"] = _norm_date_any(info["data_lancto"])
+    for txt_col in ["txt_hist_completo", "txt_hist_padrao", "txt_referencia", "txt_cabecalho"]:
+        info[txt_col] = info[txt_col].astype("string").fillna("").str.strip()
+
+    key_df = df[["emp_key", "no_doc_key", "data_lancto_key"]].drop_duplicates().copy()
+    filtered = info.merge(key_df, on=["emp_key", "no_doc_key", "data_lancto_key"], how="inner")
+    if filtered.empty:
+        return pd.DataFrame(columns=out_cols)
+
+    filtered["__fill_score"] = (
+        filtered["txt_hist_completo"].ne("").astype("int64")
+        + filtered["txt_hist_padrao"].ne("").astype("int64")
+        + filtered["txt_referencia"].ne("").astype("int64")
+        + filtered["txt_cabecalho"].ne("").astype("int64")
+    )
+    filtered = filtered.sort_values(
+        ["emp_key", "no_doc_key", "data_lancto_key", "__fill_score"],
+        ascending=[True, True, True, False],
+        kind="stable",
+    )
+    filtered = filtered.drop_duplicates(subset=["emp_key", "no_doc_key", "data_lancto_key"], keep="first")
+    filtered = filtered.drop(columns=["__fill_score", "emp", "no_doc", "data_lancto"], errors="ignore")
+    return filtered[out_cols]
 
 
 def _extract_signaled_models(row: pd.Series) -> list[str]:
@@ -861,6 +950,23 @@ def _safe_float(value: Any) -> float | None:
     if math.isnan(num):
         return None
     return num
+
+
+def _safe_strip(value: Any) -> str:
+    """Converte para string tratada, retornando vazio para nulos."""
+    if value is None:
+        return ""
+    if isinstance(value, float) and math.isnan(value):
+        return ""
+    return str(value).strip()
+
+
+def _display_text_or_blank_base(value: Any) -> str:
+    """Retorna texto ou fallback quando o campo encontra-se vazio na base."""
+    cleaned = _safe_strip(value)
+    if cleaned:
+        return cleaned
+    return "encontra-se em branco na base"
 
 
 def _safe_int(value: Any, *, default: int = 0) -> int:
@@ -998,11 +1104,11 @@ def _models_context_for_prompt() -> str:
         "Modelos detectores (nomes iguais aos enviados em modelos_detectaram):\n"
         "- iqr: desvio por faixa interquartil.\n"
         "- isoforest/eif: isolamento de pontos raros.\n"
-        "- lof/knn: anomalia por vizinhanca e densidade local.\n"
+        "- lof/knn: anomalia por vizinhanca e densidade local (bairros densos).\n"
         "- hbos/ecod/copod/kdeadaptive: baixa densidade, caudas e dependencia incomum.\n"
         "- gmm: baixa verossimilhanca no padrao gaussiano.\n"
         "- autoencoder/tcnautoencoder: erro de reconstrucao (padrao geral e temporal).\n"
-        "- benfordregression: padrao numerico inconsistente com Benford.\n"
+        "- benfordregression: padrao numerico inconsistente com a Lei de Benford para ocorrência de números naturais.\n"
         "- fastabod: geometria local angular atipica.\n"
         "- mcd: distancia robusta de Mahalanobis.\n"
     )
@@ -1015,12 +1121,11 @@ def _features_context_for_prompt() -> str:
         "- emp, no_doc, data_lancto, area_depto, id, destino, cpf_cnpj, termo, nome, mont_mi.\n"
         "- n_modelos_sinalizado, modelos_detectaram.\n"
         "- area_depto_envolvidos, destinos_envolvidos por grupo.\n"
-        "- media, mediana, lower_bound, upper_bound.\n"
+        "- media, mediana, lower_bound (Q1 - 3xIQR), upper_bound (Q3 + 3xIQR).\n"
         "- embedding_context por registro (area_depto e destino para ik/autoencoder/tcnautoencoder: embedding_distance, centroid, embedding_vector, is_oov).\n"
-        "- features_context (somente chaves presentes).\n"
+        "- features_context (somente features dos modelos que sinalizaram anormalidade).\n"
         "Semantica adicional obrigatoria:\n"
         "- area_depto=AUTO: lancamentos automatizados por sistemas.\n"
-        "- tipo_doc_hot: 0=manual, 1=automatico.\n"
         "- tipo_doc_hot: 0= pagamento manual (comandado por uma pessoa), 1= pagamento automatico (gerado por um sistema).\n"
         "Uso de features_context:\n"
         "- use apenas chaves presentes;\n"
@@ -1040,7 +1145,7 @@ def _analysis_heuristics_for_prompt() -> str:
         "2) Recencia incomum:\n"
         "- dias_ultimo alto com shap_dias_ultimo ou shap_tcn_dias_ultimo altos indica longa ausencia de ocorrencia.\n"
         "3) Valor fora do padrao historico:\n"
-        "- mont_mi fora de lower_bound/upper_bound ou distante de media/mediana;\n"
+        "- mont_mi fora de lower_bound/upper_bound ou distante de avg/median;\n"
         "- reforcar com shap_log1p_var_median_3m, shap_mont_mi_z, shap_tcn_log1p_var_median_3m ou shap_tcn_mont_mi_z.\n"
         "4) Novo padrao:\n"
         "- e_primeiro=1 com shap_e_primeiro ou shap_tcn_e_primeiro relevantes indica novo tipo de lancamento.\n"
@@ -1059,9 +1164,10 @@ def prompts_aws(record: dict[str, Any]) -> tuple[str, str]:
     """Executa prompts aws."""
     prompt_system = (
         "Voce e um analista contabil-financeiro experiente, buscando outliers e erros em fluxos financeiros de saída com foco em explicabilidade. "
-        "Voce recebera valores como pagamentos a fornecedor, empregados, despesas gerais, impostos, operacoes bancarias e de tesouraria e desembolso de recursos (empréstimos, financiamentos e investimentos em participações acionárias e fundos). "
+        "Voce recebera informações sobre pagamentos a fornecedor, empregados, despesas gerais, impostos, operacoes bancarias e de tesouraria e desembolso de recursos (empréstimos, financiamentos e investimentos em participações acionárias e fundos). "
         "Seu papel aqui NAO e recalcular sinais e NAO e inventar dados."
         "Utilize linguagem simples em suas análises e fundamente de maneira objetiva e suficiente."
+        "NAO comente sobre campos ou situações sem inconsistencia observada; foque apenas nas inconsistencias detectadas.\n"
         "Use apenas o contexto fornecido e responda em JSON estrito."
     )
 
@@ -1081,7 +1187,8 @@ def prompts_aws(record: dict[str, Any]) -> tuple[str, str]:
         "2) Relate somente o que apresenta inconsistencia; nao descreva o que esta normal.\n"
         "3) Se evidencias forem insuficientes, diga explicitamente isso no motivo.\n"
         "4) Confianca deve ser numero de 0 a 100.\n"
-        "5) Responda SOMENTE JSON no formato:\n"
+        "5) NAO comente sobre campos ou situacoes sem inconsistencia observada; foque apenas nas inconsistencias detectadas.\n"
+        "6) Responda SOMENTE JSON no formato:\n"
         "{\"motivo_atipicidade\": \"...\", \"confianca_ia\": 0}\n\n"
         f"Caso:\n{json.dumps(record, ensure_ascii=False, default=str, indent=2)}"
     )
@@ -1261,7 +1368,14 @@ def _ensure_proxy_configured_for_bedrock(*, non_interactive: bool = False, skip_
 def _make_input_parquet_path(csv_path: Path, explicit_parquet: str | None) -> Path:
     """Cria input parquet path."""
     if explicit_parquet:
-        return Path(explicit_parquet)
+        explicit_path = Path(explicit_parquet)
+        if explicit_path.exists():
+            return explicit_path
+        explicit_in_output = OUTPUT_DIR / explicit_parquet
+        if explicit_in_output.exists():
+            return explicit_in_output
+        return explicit_path
+
     period = _infer_period_from_csv_name(csv_path)
     return OUTPUT_DIR / f"analise_{period}.parquet"
 
@@ -1310,6 +1424,13 @@ def _render_html(rows: list[dict[str, Any]], csv_name: str, parquet_name: str) -
             f"<div class='l1'>[{idx}] emp: {escape(emp)} | no_doc: {escape(no_doc)} | data_lancto: {escape(data_lancto)} | Unidade: {escape(unidade)} | ScoreR: {escape(score_r_text)}</div>"
             "<div class='ctx-title'>Modelos que detectaram</div>"
             f"<div class='l4'>{escape(modelos_text)}</div>"
+            "<div class='ctx-title'>Informacoes do pagamento</div>"
+            "<div class='l4'>"
+            f"<strong>Texto Historico (completo):</strong> {escape(_display_text_or_blank_base(item.get('txt_hist_completo', '')))}<br>"
+            f"<strong>Texto Historico (padrao):</strong> {escape(_display_text_or_blank_base(item.get('txt_hist_padrao', '')))}<br>"
+            f"<strong>Texto Referencia:</strong> {escape(_display_text_or_blank_base(item.get('txt_referencia', '')))}<br>"
+            f"<strong>Texto do Cabecalho:</strong> {escape(_display_text_or_blank_base(item.get('txt_cabecalho', '')))}"
+            "</div>"
             "<table class='tbl'>"
             "<thead><tr><th>id</th><th>destino</th><th>cpf_cnpj</th><th>termo</th><th>nome</th><th>mont_mi</th><th>n modelos</th><th>features</th></tr></thead>"
             "<tbody>"
@@ -1397,6 +1518,10 @@ def _to_export_dataframe(records_out: list[dict[str, Any]]) -> pd.DataFrame:
                 "llm_bruto",
                 "features_context_json",
                 "embedding_context_json",
+                "txt_hist_completo",
+                "txt_hist_padrao",
+                "txt_referencia",
+                "txt_cabecalho",
             ]
         )
 
@@ -1432,6 +1557,10 @@ def _to_export_dataframe(records_out: list[dict[str, Any]]) -> pd.DataFrame:
     out["features_context_json"] = df["features_context"].apply(lambda d: json.dumps(d, ensure_ascii=False, default=str))
     embedding_col = df["embedding_context"] if "embedding_context" in df.columns else pd.Series([{} for _ in range(len(df))])
     out["embedding_context_json"] = embedding_col.apply(lambda d: json.dumps(d, ensure_ascii=False, default=str))
+    out["txt_hist_completo"] = (df["txt_hist_completo"] if "txt_hist_completo" in df.columns else pd.Series(["" for _ in range(len(df))])).astype("string")
+    out["txt_hist_padrao"] = (df["txt_hist_padrao"] if "txt_hist_padrao" in df.columns else pd.Series(["" for _ in range(len(df))])).astype("string")
+    out["txt_referencia"] = (df["txt_referencia"] if "txt_referencia" in df.columns else pd.Series(["" for _ in range(len(df))])).astype("string")
+    out["txt_cabecalho"] = (df["txt_cabecalho"] if "txt_cabecalho" in df.columns else pd.Series(["" for _ in range(len(df))])).astype("string")
     return out
 
 

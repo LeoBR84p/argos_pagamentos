@@ -672,8 +672,11 @@ def _persist_model(
 ) -> None:
 	"""Persiste o modelo treinado e os metadados de execucao."""
 	MODELS_DIR.mkdir(parents=True, exist_ok=True)
+	detector = getattr(model, "detector_", model)
 	payload = {
-		"model": model,
+		"model": detector,
+		"model_kind": "sklearn_bayesian_gaussian_mixture",
+		"threshold_train_model": float(threshold_train_model),
 		"feature_names": feature_names,
 		"scalar_features": SCALAR_FEATURES,
 		"fill_values": {
@@ -787,5 +790,9 @@ def _save_csv_brl(df: pd.DataFrame, path: Path) -> None:
 	for col in columns_to_format:
 		csv_df[col] = _format_brl_series(csv_df[col])
 	csv_df.to_csv(path, sep=";", encoding="utf-8", index=False)
+
+
+if __name__ == "__main__":
+	main()
 
 

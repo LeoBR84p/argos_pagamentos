@@ -100,7 +100,7 @@ python -m pytest --cov=src
         - python src/analyze_contamination.py
 
     > Verificar src/analyze/contamination_elbow_report_DATA_HORA.html
-    Sugestão de usar a mediana dos valores de contamination, excluindo modelos que não convergiram (pode ocorrer com KDE e KNN pode ficar near cap)
+    Sugestão de usar valor central dos valores de contamination, excluindo modelos que não convergiram (pode ocorrer com KDE e KNN pode ficar near cap)
     > Preencher src/analyze/contamination_decisions_template_DATA_HORA.json
         - analyst: seu LOGIN
         - decision_date: data
@@ -148,6 +148,8 @@ python -m pytest --cov=src
 
         - python src/outcome_reader.py --only-prints
         - python src/outcome_reader.py
+
+    > Atualizar corte de modelos votantes em config.py (MIN_MODELS_FOR_ANALYZE_IA)
 
 15. Analise com IA
 

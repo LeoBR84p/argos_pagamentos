@@ -12,6 +12,10 @@ SRC_DIR = _THIS.parents[1]
 if str(SRC_DIR) not in sys.path:
 	sys.path.insert(0, str(SRC_DIR))
 
+if __name__ == "__main__":
+	# Garante identidade de modulo estavel para serializacao do modelo customizado.
+	sys.modules.setdefault("models._eif", sys.modules[__name__])
+
 import joblib
 import numpy as np
 import pandas as pd
@@ -299,6 +303,11 @@ class ExtendedIsolationForest:
 			anomaly_score = np.power(2.0, -mean_lengths / c_max)
 		# Align with sklearn IF sign: lower decision means more anomalous.
 		return (-anomaly_score).astype(np.float32, copy=False)
+
+
+# Mantem caminho de serializacao estavel ao salvar via execucao direta do arquivo.
+EIFTree.__module__ = "models._eif"
+ExtendedIsolationForest.__module__ = "models._eif"
 
 
 def main() -> None:
@@ -999,5 +1008,9 @@ def _save_csv_brl(df: pd.DataFrame, path: Path) -> None:
 	for col in columns_to_format:
 		csv_df[col] = _format_brl_series(csv_df[col])
 	csv_df.to_csv(path, sep=";", encoding="utf-8", index=False)
+
+
+if __name__ == "__main__":
+	main()
 
 

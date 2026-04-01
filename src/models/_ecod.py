@@ -652,3 +652,7 @@ def _save_csv_brl(df: pd.DataFrame, path: Path) -> None:
 	csv_df.to_csv(path, sep=";", encoding="utf-8", index=False)
 
 
+if __name__ == "__main__":
+	main()
+
+
