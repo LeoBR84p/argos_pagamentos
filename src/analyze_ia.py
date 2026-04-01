@@ -899,7 +899,6 @@ def _extract_feature_context(row: pd.Series) -> dict[str, Any]:
         "no_doc_key",
         "data_lancto_key",
         "id",
-        "no_conta_5d",
         "destino",
         "cpf_cnpj",
         "termo",
@@ -907,6 +906,15 @@ def _extract_feature_context(row: pd.Series) -> dict[str, Any]:
         "embedding_context",
         "motivo_atipicidade",
         "confianca_ia",
+        "score_r_pct",
+        "signal",
+        "txt_hist_completo",
+        "txt_hist_padrao",
+        "txt_referencia",
+        "txt_cabecalho",
+        "mont_mi_original",
+        "sin_data",
+        "cos_data",
     }
 
     out: dict[str, Any] = {}
@@ -1121,7 +1129,7 @@ def _features_context_for_prompt() -> str:
         "- emp, no_doc, data_lancto, area_depto, id, destino, cpf_cnpj, termo, nome, mont_mi.\n"
         "- n_modelos_sinalizado, modelos_detectaram.\n"
         "- area_depto_envolvidos, destinos_envolvidos por grupo.\n"
-        "- media, mediana, lower_bound (Q1 - 3xIQR), upper_bound (Q3 + 3xIQR).\n"
+        "- media, mediana, lower_bound (Q1 - 6xIQR), upper_bound (Q3 + 3xIQR).\n"
         "- embedding_context por registro (area_depto e destino para ik/autoencoder/tcnautoencoder: embedding_distance, centroid, embedding_vector, is_oov).\n"
         "- features_context (somente features dos modelos que sinalizaram anormalidade).\n"
         "Semantica adicional obrigatoria:\n"
@@ -1146,6 +1154,7 @@ def _analysis_heuristics_for_prompt() -> str:
         "- dias_ultimo alto com shap_dias_ultimo ou shap_tcn_dias_ultimo altos indica longa ausencia de ocorrencia.\n"
         "3) Valor fora do padrao historico:\n"
         "- mont_mi fora de lower_bound/upper_bound ou distante de avg/median;\n"
+        "- se iqr=0 ou lower_bound==upper_bound, nao usar lower_bound/upper_bound como evidencia principal (limite degenerado);\n"
         "- reforcar com shap_log1p_var_median_3m, shap_mont_mi_z, shap_tcn_log1p_var_median_3m ou shap_tcn_mont_mi_z.\n"
         "4) Novo padrao:\n"
         "- e_primeiro=1 com shap_e_primeiro ou shap_tcn_e_primeiro relevantes indica novo tipo de lancamento.\n"
@@ -1169,6 +1178,7 @@ def prompts_aws(record: dict[str, Any]) -> tuple[str, str]:
         "Utilize linguagem simples em suas análises e fundamente de maneira objetiva e suficiente."
         "NAO comente sobre campos ou situações sem inconsistencia observada; foque apenas nas inconsistencias detectadas.\n"
         "Use apenas o contexto fornecido e responda em JSON estrito."
+        " Nao use markdown e nao use marcadores de negrito com asteriscos duplos."
     )
 
     prompt_user = (
@@ -1189,6 +1199,7 @@ def prompts_aws(record: dict[str, Any]) -> tuple[str, str]:
         "4) Confianca deve ser numero de 0 a 100.\n"
         "5) NAO comente sobre campos ou situacoes sem inconsistencia observada; foque apenas nas inconsistencias detectadas.\n"
         "6) Responda SOMENTE JSON no formato:\n"
+        "7) Nao use markdown e nao use marcadores de negrito com asteriscos duplos.\n"
         "{\"motivo_atipicidade\": \"...\", \"confianca_ia\": 0}\n\n"
         f"Caso:\n{json.dumps(record, ensure_ascii=False, default=str, indent=2)}"
     )
@@ -1240,9 +1251,17 @@ def _parse_llm_json(raw_text: str) -> LLMOutput:
 
 def _format_motivo_for_display(text: str) -> str:
     """Padroniza quebras de linha para melhorar leitura no HTML."""
-    base = " ".join(str(text).replace("\r", "\n").split())
+    base = _strip_markdown_bold(str(text))
+    base = " ".join(base.replace("\r", "\n").split())
     base = re.sub(r"(?<=[\.!\?;:])\s+", "\n", base)
     return base.strip()
+
+
+def _strip_markdown_bold(text: str) -> str:
+    """Remove marcadores de negrito markdown para manter saída limpa no relatório."""
+    cleaned = re.sub(r"\*\*(.*?)\*\*", r"\1", text, flags=re.DOTALL)
+    cleaned = re.sub(r"__(.*?)__", r"\1", cleaned, flags=re.DOTALL)
+    return cleaned
 
 
 def _call_llm_reason(
@@ -1395,6 +1414,56 @@ def _resolve_output_paths(csv_path: Path, output_stem: str | None) -> tuple[Path
 
 def _render_html(rows: list[dict[str, Any]], csv_name: str, parquet_name: str) -> str:
     """Executa render html."""
+    ordered_feature_keys = [
+        "area_depto",
+        "tipo_doc",
+        "tipo_doc_hot",
+        "e_primeiro",
+        "mont_mi",
+        "avg",
+        "median",
+        "upper_bound",
+        "lower_bound",
+        "mont_mi_z",
+        "log1p_var_median_3m",
+    ]
+
+    currency_feature_keys = {"mont_mi", "avg", "median", "upper_bound", "lower_bound"}
+
+    def _ordered_feature_items(features_dict: dict[str, Any]) -> list[tuple[str, Any]]:
+        """Ordena features para exibição consistente no relatório HTML."""
+        keys = list(features_dict.keys())
+        shap_keys = sorted([key for key in keys if str(key).lower().startswith("shap")])
+        ordered: list[str] = []
+        for key in ordered_feature_keys:
+            if key in features_dict:
+                ordered.append(key)
+        ordered.extend(shap_keys)
+        remaining = sorted([key for key in keys if key not in set(ordered)])
+        ordered.extend(remaining)
+        return [(key, features_dict[key]) for key in ordered]
+
+    def _feature_value_for_html(key: str, value: Any) -> str:
+        """Formata valor de feature para visualização amigável no relatório HTML."""
+        if key == "e_primeiro":
+            try:
+                return "sim" if int(float(value)) == 1 else "nao"
+            except (TypeError, ValueError):
+                return "nao"
+        if key == "tipo_doc_hot":
+            try:
+                return "automatico" if int(float(value)) == 1 else "manual"
+            except (TypeError, ValueError):
+                return "manual"
+        if key in currency_feature_keys:
+            formatted = _format_brl(value, decimals=2)
+            return f"R$ {formatted}" if formatted else ""
+
+        parsed = _parse_brl_number(value)
+        if parsed is not None:
+            return _format_brl(parsed, decimals=2)
+        return str(value)
+
     cards: list[str] = []
 
     for idx, item in enumerate(rows, start=1):
@@ -1413,8 +1482,8 @@ def _render_html(rows: list[dict[str, Any]], csv_name: str, parquet_name: str) -
 
         features = item.get("features_context", {}) if isinstance(item.get("features_context", {}), dict) else {}
         features_html = "<br>".join(
-            f"<span class='k'>{escape(str(k))}</span>: <span class='v'>{escape(str(v))}</span>"
-            for k, v in features.items()
+            f"<span class='k'>{escape(str(k))}</span>: <span class='v'>{escape(_feature_value_for_html(str(k), v))}</span>"
+            for k, v in _ordered_feature_items(features)
         )
         if not features_html:
             features_html = "-"

@@ -37,7 +37,7 @@ Ao fim, o script imprime e salva o número mínimo de modelos (`k`) que precisam
 
 | Modelo ensemble | Constante em config.py | Tem contamination? |
 | --- | --- | --- |
-| `iqr` | — | Nao (usa `IQR_MULTIPLIER`) |
+| `iqr` | — | Nao (usa `IQR_MULTIPLIER_UPPER_BOUND` e `IQR_MULTIPLIER_LOWER_BOUND`) |
 | `isoforest` | `ISOFOR_CONTAMINATION` | Sim |
 | `lof` | `LOF_CONTAMINATION` | Sim |
 | `autoencoder` | — | Nao (usa `anomaly_significance_level`) |

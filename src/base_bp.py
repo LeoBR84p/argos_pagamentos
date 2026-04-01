@@ -661,13 +661,14 @@ def _canonical_destino(value: Any) -> str:
 
 
 def build_base_bp_from_parquet(source_path: Path | None = None) -> tuple[Path, int]:
-    """Le parquet SAP consolidado e grava base_bp.parquet com destinos unicos.
+    """Le parquet SAP consolidado e atualiza base_bp.parquet de forma incremental.
 
     Regras:
     - Fonte: input/sap_fbl1n_{START_TRAIN}_{END_SCORE}.parquet
     - Coluna obrigatoria: destino
     - Remove nulos/vazios e normaliza representacao textual
     - Unicidade final por destino
+    - Nao sobrescreve cadastros existentes: adiciona somente destinos novos
     """
     src = _resolve_source_path() if source_path is None else Path(source_path)
     table = pq.read_table(src, columns=["destino"])
@@ -676,12 +677,28 @@ def build_base_bp_from_parquet(source_path: Path | None = None) -> tuple[Path, i
     if "destino" not in df.columns:
         raise KeyError("Coluna obrigatoria ausente no parquet de entrada: destino")
 
-    out = pd.DataFrame({"destino": df["destino"].map(_canonical_destino)})
-    out = out[out["destino"].str.strip() != ""].drop_duplicates().sort_values("destino").reset_index(drop=True)
-    out["nome"] = pd.Series([""] * len(out), dtype="string")
-    out["termo"] = pd.Series([""] * len(out), dtype="string").astype("category")
-    out["cpf_cnpj"] = pd.Series([""] * len(out), dtype="string")
-    out["destino"] = out["destino"].astype("string").astype("category")
+    incoming = pd.DataFrame({"destino": df["destino"].map(_canonical_destino)})
+    incoming = incoming[incoming["destino"].str.strip() != ""].drop_duplicates().sort_values("destino").reset_index(drop=True)
+
+    if BASE_BP_PATH.exists():
+        existing = pq.read_table(BASE_BP_PATH).to_pandas()
+        if "destino" not in existing.columns:
+            raise KeyError("A coluna 'destino' e obrigatoria em base_bp.parquet")
+        existing = _ensure_bp_columns(existing)
+    else:
+        existing = pd.DataFrame(columns=["destino", "nome", "termo", "cpf_cnpj"])
+        existing = _ensure_bp_columns(existing)
+
+    existing_destinos = set(existing["destino"].astype("string").astype(str).tolist())
+    novos_destinos = incoming[~incoming["destino"].isin(existing_destinos)].copy()
+
+    novos_destinos["nome"] = pd.Series([""] * len(novos_destinos), dtype="string")
+    novos_destinos["termo"] = pd.Series([""] * len(novos_destinos), dtype="string")
+    novos_destinos["cpf_cnpj"] = pd.Series([""] * len(novos_destinos), dtype="string")
+
+    out = pd.concat([existing, novos_destinos], ignore_index=True)
+    out = out.drop_duplicates(subset=["destino"], keep="first").sort_values("destino").reset_index(drop=True)
+    out = _ensure_bp_columns(out)
 
     out_path = BASE_BP_PATH
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -691,7 +708,10 @@ def build_base_bp_from_parquet(source_path: Path | None = None) -> tuple[Path, i
         pbar.update(1)
 
     rows_written = int(len(out))
-    print(f"Concluido: {rows_written:,} destinos unicos gravados em {out_path}")
+    print(
+        f"Concluido: {rows_written:,} destinos unicos em {out_path} "
+        f"(novos adicionados: {len(novos_destinos):,})"
+    )
     return out_path, rows_written
 
 

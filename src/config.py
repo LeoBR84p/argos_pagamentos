@@ -3,8 +3,8 @@ from typing import List
 
 # início e fim do período de interesse
 START_TRAIN = "2024-01-01"
-END_TRAIN = "2025-12-31"
-START_SCORE = "2026-01-02"
+END_TRAIN = "2026-01-31"
+START_SCORE = "2026-02-01"
 END_SCORE = "2026-02-28"
 
 # parâmetros SAP
@@ -67,7 +67,8 @@ BENFORD_CRITERIA = {
 }
 
 # distancia interquartil
-IQR_MULTIPLIER = 3.0 # discutido por Tukey, J. W. 1977 - Exploratory Data Analysis, Addison-Wesley. Multiplicador mais alto que o tradicional 1.5 para reduzir falsos positivos em dados financeiros, que podem ter caudas mais pesadas.
+IQR_MULTIPLIER_UPPER_BOUND = 3.0 # discutido por Tukey, J. W. 1977 - Exploratory Data Analysis, Addison-Wesley. Multiplicador mais alto que o tradicional 1.5 para reduzir falsos positivos em dados financeiros, que podem ter caudas mais pesadas.
+IQR_MULTIPLIER_LOWER_BOUND = 3.0 # regra de negocio para reduzir falsos positivos no limite inferior.
 
 # seed canônica do projeto
 RANDOM_SEED = 67
@@ -83,7 +84,7 @@ MIN_MODELS_FOR_ANALYZE_IA = 8
 
 # isolation forest
 ISOFOR_N_ESTIMATORS = 200
-ISOFOR_CONTAMINATION = 0.0086
+ISOFOR_CONTAMINATION = 0.0163
 # Fixed subsample chosen to balance tree diversity and representation of rare accounts under the 1M training cap; avoids the very small sample used by sklearn "auto".
 ISOFOR_MAX_SAMPLES = 100000
 ISOFOR_BOOTSTRAP = False
@@ -133,7 +134,7 @@ IK_TRAIN_EMBEDDING_OVERLAP_MIN = 0.40
 IK_TRAIN_EMBEDDING_KNN_QUALITY_SAMPLE = 2_000
 IK_TRAIN_EMBEDDING_KNN_QUALITY_NEIGHBORS = 10
 EIF_MAX_DEPTH = 8
-EIF_CONTAMINATION = 0.0096
+EIF_CONTAMINATION = 0.0124
 EIF_SCORE_BATCH_SIZE = 250_000
 EIF_TRAINING_ROWS_CAP = 1_000_000
 EIF_RANDOM_STATE = RANDOM_SEED
@@ -141,7 +142,7 @@ EIF_THRESHOLD_STABILITY_ALERT = 0.10
 
 # kNN (k-Nearest Neighbors)
 KNN_N_NEIGHBORS = 20
-KNN_CONTAMINATION = 0.0087
+KNN_CONTAMINATION = 0.0106
 KNN_METHOD = "largest"
 KNN_ALGORITHM = "ball_tree"
 KNN_N_JOBS = -1
@@ -152,7 +153,7 @@ KNN_RANDOM_STATE = RANDOM_SEED
 KNN_THRESHOLD_STABILITY_ALERT = 0.10
 
 # FastABOD (Fast Angle-Based Outlier Detection)
-FABOD_CONTAMINATION = 0.0106
+FABOD_CONTAMINATION = 0.0058
 FABOD_N_NEIGHBORS = 10
 FABOD_METHOD = "fast"
 FABOD_ALGORITHM = "ball_tree"
@@ -165,7 +166,7 @@ FABOD_THRESHOLD_STABILITY_ALERT = 0.10
 # FABOD usa apenas 7 features escalares: o sinal angular degrada no espaco com embeddings.
 
 # MCD (Minimum Covariance Determinant)
-MCD_CONTAMINATION = 0.0012
+MCD_CONTAMINATION = 0.0006
 MCD_SUPPORT_FRACTION = None  # alternativa para maior contaminacao: 0.75 (requer retreino)
 MCD_STORE_PRECISION = True
 MCD_SCORE_BATCH_SIZE = 250_000
@@ -187,7 +188,7 @@ GMM_TOL = 1e-3
 GMM_REG_COVAR = 1e-6
 GMM_MAX_ITER = 100
 GMM_N_INIT = 1
-GMM_CONTAMINATION = 0.0012
+GMM_CONTAMINATION = 0.0131
 GMM_SCORE_BATCH_SIZE = 250_000
 GMM_TRAINING_ROWS_CAP = 100_000
 GMM_RANDOM_STATE = RANDOM_SEED
@@ -197,7 +198,7 @@ GMM_THRESHOLD_STABILITY_ALERT = 0.10
 
 # local outlier factor
 LOF_N_NEIGHBORS = 20
-LOF_CONTAMINATION = 0.0027
+LOF_CONTAMINATION = 0.0024
 LOF_NOVELTY = True
 LOF_METRIC = "minkowski"
 LOF_P = 2
@@ -209,7 +210,7 @@ LOF_SCORE_BATCH_SIZE = 250_000
 LOF_RANDOM_STATE = RANDOM_SEED
 
 # ECOD (Empirical Cumulative Distribution Outlier Detection)
-ECOD_CONTAMINATION = 0.0113
+ECOD_CONTAMINATION = 0.006
 ECOD_N_JOBS = -1
 ECOD_TRAINING_ROWS_CAP = 1_000_000
 ECOD_SCORE_BATCH_SIZE = 250_000
@@ -227,7 +228,7 @@ ECOD_FEATURE_COLUMNS = [
 ]
 
 # HBOS (Histogram-Based Outlier Score)
-HBOS_CONTAMINATION = 0.0068
+HBOS_CONTAMINATION = 0.0091
 HBOS_TRAINING_ROWS_CAP = 1_000_000
 HBOS_SCORE_BATCH_SIZE = 250_000
 HBOS_ZERO_VARIANCE_EPSILON = ECOD_ZERO_VARIANCE_EPSILON
@@ -237,7 +238,7 @@ HBOS_FALLBACK_BINS = 10
 HBOS_RANDOM_STATE = RANDOM_SEED
 
 # COPOD (Copula-Based Outlier Detection)
-COPOD_CONTAMINATION = 0.0085
+COPOD_CONTAMINATION = 0.008
 COPOD_N_JOBS = -1
 COPOD_TRAINING_ROWS_CAP = 1_000_000
 COPOD_ZERO_VARIANCE_EPSILON = ECOD_ZERO_VARIANCE_EPSILON
@@ -247,7 +248,7 @@ COPOD_RANDOM_STATE = RANDOM_SEED
 # scores inconsistentes entre lotes.
 
 # Benford Adaptativo por Regressao
-BENFORDREGRESSION_CONTAMINATION = 0.035
+BENFORDREGRESSION_CONTAMINATION = 0.0363
 BENFORDREGRESSION_MIN_LANCAMENTOS = OOV_CUT
 BENFORDREGRESSION_RIDGE_ALPHA = 1.0
 BENFORDREGRESSION_RF_N_ESTIMATORS = 200
@@ -258,7 +259,7 @@ BENFORDREGRESSION_THRESHOLD_STABILITY_ALERT = 0.10
 # BENFORDREGRESSION_SCORE_BATCH_SIZE: nao aplicavel. Scoring por grupos agregados.
 
 # KDE Adaptativo
-KDEADAPTIVE_CONTAMINATION = 0.0075 # analise por elbow não foi benéfica para definir esse parâmetro; valor escolhido para manter a consistência com o benchmark inicial.
+KDEADAPTIVE_CONTAMINATION = 0.0199 # analise por elbow não foi benéfica para definir esse parâmetro; valor escolhido para manter a consistência com o benchmark inicial.
 KDEADAPTIVE_MIN_LANCAMENTOS = OOV_CUT
 KDEADAPTIVE_TRAIN_CAP_PER_ACCOUNT = 200
 KDEADAPTIVE_GLOBAL_TRAIN_CAP = 10_000

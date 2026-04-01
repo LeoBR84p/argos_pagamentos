@@ -1,6 +1,6 @@
 ﻿# doc_model_iqr.md
 
-Última versão em: 31/03/2026
+Última versão em: 01/04/2026
 
 ## 1. Identificação
 
@@ -19,9 +19,9 @@ O metodo usa intervalo interquartil (IQR), definido por $IQR = Q3 - Q1$, para co
 
 No pipeline, as cercas sao:
 $$
-L = Q1 - k \cdot IQR, \quad U = Q3 + k \cdot IQR
+L = \max(0,\ Q1 - k_{lower} \cdot IQR), \quad U = Q3 + k_{upper} \cdot IQR
 $$
-com $k = IQR\_MULTIPLIER$.
+com $k_{lower} = IQR\_MULTIPLIER\_LOWER\_BOUND$ e $k_{upper} = IQR\_MULTIPLIER\_UPPER\_BOUND$.
 
 Um registro e anomalo se $mont\_mi < L$ ou $mont\_mi > U$.
 
@@ -43,7 +43,7 @@ Passo a passo por grupo:
 3. Definir limites por escala $k$:
 
 $$
-L = Q1 - k\cdot IQR,\qquad U = Q3 + k\cdot IQR
+L = \max(0,\ Q1 - k_{lower}\cdot IQR),\qquad U = Q3 + k_{upper}\cdot IQR
 $$
 
 1. Classificar:
@@ -70,7 +70,8 @@ Intuição pratica: se o grupo tem dispersao pequena, o IQR fica pequeno e o met
 
 | Parametro | Valor atual (config.py) | Observacao |
 | --- | --- | --- |
-| IQR_MULTIPLIER | 3.0 | Multiplicador das fences de Tukey no dicionario IQR. |
+| IQR_MULTIPLIER_UPPER_BOUND | 3.0 | Multiplicador da fence superior de Tukey no dicionario IQR. |
+| IQR_MULTIPLIER_LOWER_BOUND | 6.0 | Multiplicador da fence inferior de Tukey para reduzir falsos positivos. |
 
 ## 7. Dados de entrada
 
@@ -119,7 +120,7 @@ As secoes 8.1+ deste arquivo registram os deltas as-is do modelo sobre esse cont
 | mont_mi | float | Valor monetario | Variavel avaliada |
 | iqr | float | IQR aplicado | Dispersao do grupo |
 | upper_bound | float | Limite superior | Acima disto vira atipico |
-| lower_bound | float | Limite inferior | Abaixo disto vira atipico |
+| lower_bound | float | Limite inferior com piso em 0 | Abaixo disto vira atipico |
 | atipico | int8 | Flag binaria | 1 = fora dos limites |
 | iqr_nivel | str | Nivel de match | par_destino_area_depto / no_match |
 | avg | float | Media de referência | Contextualizacao |
@@ -142,6 +143,10 @@ Regra de classificação binaria:
 $$
 atipico = \mathbb{1}[mont\_mi < lower\_bound \; \lor \; mont\_mi > upper\_bound]
 $$
+
+Regra adicional de negocio:
+
+- `lower_bound` nunca e negativo no artefato final (`lower_bound = max(0, lower_bound)`).
 
 Complexidade aproximada:
 
@@ -177,4 +182,3 @@ Complexidade aproximada:
 2. Comparar threshold e percentis de atipico_degree entre rodadas consecutivas para detectar degradacao.
 3. Monitorar variação de volume de atipicos e drift_stats (quando disponivel) por período.
 4. Revisar casos top degree com apoio de avg/median e campos de explicabilidade (quando houver SHAP).
-

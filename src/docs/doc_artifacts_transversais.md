@@ -1,6 +1,6 @@
 # doc_artifacts_transversais.md
 
-Última versão em: 29/03/2026
+Última versão em: 01/04/2026
 
 ## 1. Objetivo
 
@@ -20,7 +20,8 @@ Campos de topo:
 - feature
 - period.start_train
 - period.end_train
-- iqr_multiplier
+- iqr_multiplier_upper_bound
+- iqr_multiplier_lower_bound
 - rows
 - rows_no_conta_1d
 
@@ -34,6 +35,10 @@ Campos por linha em rows:
 - upper_bound
 - avg
 - median
+
+Regra de negocio vigente:
+
+- `lower_bound` e truncado para piso zero (`max(0, lower_bound)`), evitando limites negativos no dict_iqr.
 
 Campos por linha em rows_no_conta_1d:
 

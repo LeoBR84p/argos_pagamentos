@@ -1,0 +1,149 @@
+from __future__ import annotations
+
+import json
+from typing import Any
+
+import pandas as pd
+
+from dashboard2.app.data_access import parse_embedding_distances, run_query
+
+
+TAB_ID = "tab_qualidade_cadastral"
+
+
+def render(st: Any, px: Any, conn: Any) -> None:
+    """Renderiza completude cadastral e lacunas de relacionamento."""
+    st.subheader("Aba Qualidade Cadastral e Relacionamentos")
+
+    st.markdown("#### qc_completude_campos")
+    comp = run_query(
+        conn,
+        """
+        SELECT
+          SUM(cpf_cnpj_preenchido) AS cpf_ok,
+          SUM(termo_preenchido) AS termo_ok,
+          SUM(nome_preenchido) AS nome_ok,
+          COUNT(*) AS total
+        FROM dim_destino_bp
+        """,
+    )
+    if not comp.empty:
+        row = comp.iloc[0]
+        total = max(float(row["total"]), 1.0)
+        data = {
+            "campo": ["cpf_cnpj", "termo", "nome"],
+            "percentual": [
+                float(row["cpf_ok"]) * 100.0 / total,
+                float(row["termo_ok"]) * 100.0 / total,
+                float(row["nome_ok"]) * 100.0 / total,
+            ],
+        }
+        fig = px.bar(data, x="campo", y="percentual")
+        st.plotly_chart(fig, use_container_width=True)
+
+    st.markdown("#### qc_sem_match")
+    missing = run_query(conn, "SELECT destino, cpf_cnpj, termo, nome FROM dim_destino_bp WHERE completude_total < 3 LIMIT 300")
+    st.dataframe(missing, use_container_width=True)
+
+    st.markdown("#### qc_conflitos")
+    conflicts = run_query(
+        conn,
+        """
+        SELECT destino, COUNT(DISTINCT cpf_cnpj) AS cpf_distintos,
+               COUNT(DISTINCT termo) AS termo_distintos,
+               COUNT(DISTINCT nome) AS nome_distintos
+        FROM dim_destino_bp
+        GROUP BY destino
+        HAVING cpf_distintos > 1 OR termo_distintos > 1 OR nome_distintos > 1
+        LIMIT 300
+        """,
+    )
+    st.dataframe(conflicts, use_container_width=True)
+
+    st.markdown("#### qc_destinos_oov")
+    ia_rows = run_query(conn, "SELECT no_doc, destino, embedding_context_json FROM fact_ia LIMIT 2000")
+    _ = parse_embedding_distances(ia_rows)
+    oov_df = _extract_oov_destinos(ia_rows)
+    st.dataframe(oov_df, use_container_width=True)
+
+    st.markdown("#### qc_grafo_rede")
+    graph_df = run_query(
+        conn,
+        """
+        SELECT no_doc, destino, score_r_pct, cpf_cnpj
+        FROM fact_ensemble
+        LEFT JOIN dim_destino_bp USING (destino)
+        ORDER BY score_r_pct DESC NULLS LAST
+        LIMIT 150
+        """,
+    )
+    st.dataframe(graph_df, use_container_width=True)
+    net = _network_points(graph_df)
+    if not net.empty:
+        fig = px.scatter(
+            net,
+            x="x",
+            y="y",
+            color="tipo",
+            hover_data=["node_id"],
+        )
+        st.plotly_chart(fig, use_container_width=True)
+
+
+def _extract_oov_destinos(df: pd.DataFrame) -> pd.DataFrame:
+    """Extrai destinos OOV com base no embedding_context_json de fact_ia."""
+    if df.empty:
+        return pd.DataFrame(columns=["no_doc", "destino", "modelo", "is_oov"])
+
+    rows: list[dict[str, Any]] = []
+    for _, row in df.iterrows():
+        raw = str(row.get("embedding_context_json", "") or "").strip()
+        if not raw:
+            continue
+        try:
+            payload = json.loads(raw)
+        except Exception:
+            continue
+
+        destino_ctx = payload.get("destino", {})
+        if not isinstance(destino_ctx, dict):
+            continue
+        for model_name, details in destino_ctx.items():
+            is_oov = bool(details.get("is_oov", False)) if isinstance(details, dict) else False
+            if is_oov:
+                rows.append(
+                    {
+                        "no_doc": row.get("no_doc", ""),
+                        "destino": row.get("destino", ""),
+                        "modelo": model_name,
+                        "is_oov": 1,
+                    }
+                )
+
+    return pd.DataFrame(rows)
+
+
+def _network_points(df: pd.DataFrame) -> pd.DataFrame:
+    """Monta coordenadas simples para visual de rede no_doc-destino-entidade."""
+    if df.empty:
+        return pd.DataFrame(columns=["node_id", "tipo", "x", "y"])
+
+    rows: list[dict[str, Any]] = []
+    used: set[str] = set()
+    for i, (_, row) in enumerate(df.reset_index(drop=True).iterrows()):
+        nd = f"no_doc:{row.get('no_doc','')}"
+        ds = f"destino:{row.get('destino','')}"
+        cp = f"cpf_cnpj:{row.get('cpf_cnpj','')}"
+        y = float(i)
+
+        if nd not in used:
+            rows.append({"node_id": nd, "tipo": "no_doc", "x": 0.0, "y": y})
+            used.add(nd)
+        if ds not in used:
+            rows.append({"node_id": ds, "tipo": "destino", "x": 1.0, "y": y})
+            used.add(ds)
+        if cp not in used and str(row.get("cpf_cnpj", "")).strip():
+            rows.append({"node_id": cp, "tipo": "cpf_cnpj", "x": 2.0, "y": y})
+            used.add(cp)
+
+    return pd.DataFrame(rows)

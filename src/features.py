@@ -12,7 +12,8 @@ from config import (
     DOC_AUTO,
     END_SCORE,
     END_TRAIN,
-    IQR_MULTIPLIER,
+    IQR_MULTIPLIER_LOWER_BOUND,
+    IQR_MULTIPLIER_UPPER_BOUND,
     RANDOM_SEED,
     START_SCORE,
     START_TRAIN,
@@ -247,7 +248,12 @@ def _load_standardization_ruler(path: Path) -> dict[str, dict[str, float]]:
     }
 
 
-def _save_iqr_dictionary(path: Path, df: pd.DataFrame, multiplier: float) -> None:
+def _save_iqr_dictionary(
+    path: Path,
+    df: pd.DataFrame,
+    multiplier_upper_bound: float,
+    multiplier_lower_bound: float,
+) -> None:
     """Salva o dicionario IQR por combinacao de destino e area_depto."""
     required = ["area_depto", "destino", "mont_mi_w"]
     missing = [c for c in required if c not in df.columns]
@@ -266,13 +272,31 @@ def _save_iqr_dictionary(path: Path, df: pd.DataFrame, multiplier: float) -> Non
         q3=lambda s: s.quantile(0.75),
         avg="mean",
         median="median",
+        n_obs="count",
+        n_unique_mont_mi="nunique",
     ).reset_index()
     stats_df["iqr"] = stats_df["q3"] - stats_df["q1"]
-    stats_df["lower_bound"] = stats_df["q1"] - (float(multiplier) * stats_df["iqr"])
-    stats_df["upper_bound"] = stats_df["q3"] + (float(multiplier) * stats_df["iqr"])
+    stats_df["lower_bound"] = stats_df["q1"] - (float(multiplier_lower_bound) * stats_df["iqr"])
+    stats_df["lower_bound"] = stats_df["lower_bound"].clip(lower=0.0)
+    stats_df["upper_bound"] = stats_df["q3"] + (float(multiplier_upper_bound) * stats_df["iqr"])
+
+    stats_df["n_obs"] = pd.to_numeric(stats_df["n_obs"], errors="coerce").fillna(0).astype("int64")
+    stats_df["n_unique_mont_mi"] = (
+        pd.to_numeric(stats_df["n_unique_mont_mi"], errors="coerce").fillna(0).astype("int64")
+    )
 
     rows = stats_df[
-        ["area_depto", "destino", "iqr", "lower_bound", "upper_bound", "avg", "median"]
+        [
+            "area_depto",
+            "destino",
+            "iqr",
+            "lower_bound",
+            "upper_bound",
+            "avg",
+            "median",
+            "n_obs",
+            "n_unique_mont_mi",
+        ]
     ].to_dict(orient="records")
 
     payload = {
@@ -281,7 +305,8 @@ def _save_iqr_dictionary(path: Path, df: pd.DataFrame, multiplier: float) -> Non
             "start_train": START_TRAIN,
             "end_train": END_TRAIN,
         },
-        "iqr_multiplier": float(multiplier),
+        "iqr_multiplier_upper_bound": float(multiplier_upper_bound),
+        "iqr_multiplier_lower_bound": float(multiplier_lower_bound),
         "rows": rows,
     }
     with open(path, "w", encoding="utf-8") as fp:
@@ -488,7 +513,12 @@ def build_train(df: pd.DataFrame, dias_lookup: pd.DataFrame, var_3m_lookup: pd.D
     LOGGER.info("Dropna em mont_mi_w: %s linhas removidas", f"{before_dropna - len(train_df):,}")
 
     iqr_ref_df = _fill_area_depto(train_df)
-    _save_iqr_dictionary(DICT_IQR_PATH, iqr_ref_df, multiplier=float(IQR_MULTIPLIER))
+    _save_iqr_dictionary(
+        DICT_IQR_PATH,
+        iqr_ref_df,
+        multiplier_upper_bound=float(IQR_MULTIPLIER_UPPER_BOUND),
+        multiplier_lower_bound=float(IQR_MULTIPLIER_LOWER_BOUND),
+    )
     LOGGER.info("Dicionario IQR salvo em %s", DICT_IQR_PATH)
 
     # Split estratificado por (area_depto, destino).

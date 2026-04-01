@@ -255,6 +255,10 @@ COL_MAP = {
 
 EXPECTED_PIPE_SEGMENTS = 23
 MAX_TRACKED_LINE_SAMPLES = 20
+RESIDUAL_TMP_SKIPPED_FILES = (
+    "_tmp_spool_test_skipped.xlsx",
+    "_tmp_spool_bad_segments_skipped.xlsx",
+)
 
 def ensure_project_dirs() -> None:
     """Garante que os diretórios principais do projeto existam."""
@@ -576,12 +580,37 @@ def _run_fix_mode() -> None:
         print(f"Parquet destino criado: {dst_parquet} com {len(normalized_df):,} linha(s)")
 
 
+def _cleanup_residual_tmp_spool_files() -> None:
+    """Remove arquivos residuais de spool temporario gerados em cenarios de teste."""
+    project_root = Path(__file__).resolve().parents[1]
+    candidate_dirs = {
+        project_root,
+        Path.cwd(),
+        Path(ETL_PATH),
+        Path(INPUT_DIR),
+    }
+
+    for base_dir in candidate_dirs:
+        for filename in RESIDUAL_TMP_SKIPPED_FILES:
+            candidate = base_dir / filename
+            if not candidate.exists():
+                continue
+            try:
+                candidate.unlink()
+                print(f"INFO: arquivo residual removido: {candidate}")
+            except OSError as exc:
+                print(f"ALERTA: falha ao remover residual {candidate}: {exc}")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="ETL SAP FBL1N")
     parser.add_argument("--fix", action="store_true", help="Executa modo interativo de correcao e append em parquet")
     args = parser.parse_args()
 
-    if args.fix:
-        _run_fix_mode()
-    else:
-        main()
+    try:
+        if args.fix:
+            _run_fix_mode()
+        else:
+            main()
+    finally:
+        _cleanup_residual_tmp_spool_files()

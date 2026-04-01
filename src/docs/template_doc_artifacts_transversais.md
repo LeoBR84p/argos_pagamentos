@@ -21,7 +21,8 @@ Régua estatística por grupo para:
 {
   "feature": "mont_mi_w",
   "period": {"start_train": "YYYY-MM-DD", "end_train": "YYYY-MM-DD"},
-  "iqr_multiplier": 3.0,
+  "iqr_multiplier_upper_bound": 3.0,
+  "iqr_multiplier_lower_bound": 6.0,
   "rows": [
     {
       "no_conta_5d": "string",

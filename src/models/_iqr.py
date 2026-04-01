@@ -173,6 +173,11 @@ def _load_iqr_dictionary(path: Path) -> pd.DataFrame:
 	dict_df["area_depto"] = dict_df["area_depto"].astype(str)
 	for col in ["iqr", "lower_bound", "upper_bound", "avg", "median"]:
 		dict_df[col] = pd.to_numeric(dict_df[col], errors="coerce")
+	for col in ["n_obs", "n_unique_mont_mi"]:
+		if col in dict_df.columns:
+			dict_df[col] = pd.to_numeric(dict_df[col], errors="coerce")
+		else:
+			dict_df[col] = pd.Series([pd.NA] * len(dict_df), dtype="Float64")
 
 	if dict_df["median"].isna().all():
 		raise ValueError("Dicionario IQR invalido: coluna 'median' sem valores validos")
@@ -188,6 +193,8 @@ def _build_output(df: pd.DataFrame, dict_df: pd.DataFrame) -> pd.DataFrame:
 		"upper_bound": "upper_bound_pair",
 		"avg": "avg_pair",
 		"median": "median_pair",
+		"n_obs": "n_obs_pair",
+		"n_unique_mont_mi": "n_unique_mont_mi_pair",
 	})
 
 	enriched = df.merge(
@@ -202,12 +209,18 @@ def _build_output(df: pd.DataFrame, dict_df: pd.DataFrame) -> pd.DataFrame:
 	enriched["upper_bound"] = enriched["upper_bound_pair"]
 	enriched["avg"] = enriched["avg_pair"]
 	enriched["median"] = enriched["median_pair"]
+	enriched["n_obs"] = enriched["n_obs_pair"]
+	enriched["n_unique_mont_mi"] = enriched["n_unique_mont_mi_pair"]
 	enriched["iqr_nivel"] = "no_match"
 	enriched.loc[enriched["iqr_pair"].notna(), "iqr_nivel"] = "par_destino_area_depto"
 
+	valid_iqr_mask = pd.to_numeric(enriched["iqr"], errors="coerce").fillna(0.0) > 0.0
 	enriched["atipico"] = (
-		(enriched["mont_mi"] > enriched["upper_bound"])
-		| (enriched["mont_mi"] < enriched["lower_bound"])
+		valid_iqr_mask
+		& (
+			(enriched["mont_mi"] > enriched["upper_bound"])
+			| (enriched["mont_mi"] < enriched["lower_bound"])
+		)
 	).astype("int8")
 	enriched["atipico"] = enriched["atipico"].fillna(0).astype("int8")
 
@@ -227,6 +240,8 @@ def _build_output(df: pd.DataFrame, dict_df: pd.DataFrame) -> pd.DataFrame:
 		"iqr_nivel",
 		"avg",
 		"median",
+		"n_obs",
+		"n_unique_mont_mi",
 	]
 
 	out_df = enriched.loc[enriched["atipico"] == 1, selected_cols].copy()

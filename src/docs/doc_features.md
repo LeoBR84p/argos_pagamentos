@@ -32,28 +32,19 @@ Dependencias anteriores: input/sap_fbl1n_{START_TRAIN}_{END_SCORE}.parquet dispo
 | input/processed/painel_train.parquet | Painel de treino com mont_mi_w/mont_mi_wz e features finais |
 | input/processed/painel_test.parquet | Holdout local estratificado por (area_depto, destino) |
 | input/processed/painel_score.parquet | Painel de score com mont_mi_z e mesmas features de inferencia |
-| model_artifacts/dict_iqr.json | Limites IQR por (area_depto, destino), sem separacao por sinal |
+| model_artifacts/dict_iqr.json | Limites IQR por (area_depto, destino), sem separacao por sinal; `lower_bound` com piso em 0 |
 | model_artifacts/ruler.json | Regua de padronizacao (mean/std do treino winsorizado) |
 
 ## 6. Funcionamento
 
 1. Carrega base parquet de entrada no padrao sap_fbl1n_{START_TRAIN}_{END_SCORE}.parquet.
-2. Deriva area_depto a partir de user2 via input/processed/base_users.parquet:
-
+2. Deriva area_depto a partir de user2 via input/processed/base_users.parquet.
 3. Construi lookup de dias_ultimo/e_primeiro por (area_depto, destino).
 4. Construi lookup log1p_var_median_3m por janela movel de 92 dias no mesmo agrupamento.
-5. Build train/test:
-6. Build train/test:
-   - filtra START_TRAIN..END_TRAIN
-   - aplica winsorizacao de 1% por (area_depto, destino)
-   - salva dict_iqr.json
-   - faz split estratificado por (area_depto, destino) com TEST_TO_TRAIN_RATIO
-   - gera mont_mi_wz e salva ruler.json
-7. Build score:
-   - filtra START_SCORE..END_SCORE
-   - usa mont_mi bruto e padroniza com ruler do treino para gerar mont_mi_z
-8. Aplica features finais (sin_data, cos_data, tipo_doc_hot, area_depto normalizado e destino como categoria) e grava paineis parquet.
-9. Loga cada etapa no pipeline_log.jsonl.
+5. Build train/test: filtra START_TRAIN..END_TRAIN e aplica winsorizacao de 1% por (area_depto, destino).
+6. Salva dict_iqr.json com regra de piso no limite inferior (`lower_bound = max(0, Q1 - k_lower*IQR)`), faz split estratificado por (area_depto, destino) com TEST_TO_TRAIN_RATIO e gera mont_mi_wz com ruler.json.
+7. Build score: filtra START_SCORE..END_SCORE e usa mont_mi bruto padronizado com ruler do treino para gerar mont_mi_z.
+8. Aplica features finais (sin_data, cos_data, tipo_doc_hot, area_depto normalizado e destino como categoria), grava paineis parquet e loga as etapas em pipeline_log.jsonl.
 
 ## 6.1 Otimizacoes de memoria e I/O aplicadas
 
@@ -69,7 +60,8 @@ Dependencias anteriores: input/sap_fbl1n_{START_TRAIN}_{END_SCORE}.parquet dispo
 ## 7. Parâmetros relevantes
 
 - START_TRAIN, END_TRAIN, START_SCORE, END_SCORE.
-- IQR_MULTIPLIER.
+- IQR_MULTIPLIER_UPPER_BOUND.
+- IQR_MULTIPLIER_LOWER_BOUND.
 - DOC_AUTO.
 - TEST_TO_TRAIN_RATIO.
 
