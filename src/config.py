@@ -1,634 +1,353 @@
-"""
-Configurações unificadas e centralizadas para todo o projeto.
-Este arquivo consolida todas as configurações que estavam espalhadas em múltiplos config.py
-
-Uso:
-    from src.config import AutoencoderConfig, IsoForestConfig, etc.
-    
-    ae_cfg = AutoencoderConfig()
-    iso_cfg = IsoForestConfig()
-"""
-
-from typing import Dict, List, Optional, Any
-from pathlib import Path
 from dataclasses import dataclass, field
-from datetime import datetime
-import os
+from typing import List
 
+# início e fim do período de interesse
+START_TRAIN = "2024-01-01"
+END_TRAIN = "2025-12-31"
+START_SCORE = "2026-01-01"
+END_SCORE = "2026-02-28"
 
-# ============================================================================
-# BASE CONFIGURATION
-# ============================================================================
+# parâmetros SAP
+VARIANTE = "DECOIPAG"
+DATA_DE = START_TRAIN
+DATA_ATE = END_SCORE
 
-@dataclass
-class BasePathsConfig:
-    """Configuração base de caminhos."""
-    
-    base_dir: Path = field(default_factory=lambda: Path.cwd())
-    input_dir: Path = field(default_factory=lambda: Path.cwd() / "input")
-    output_dir: Path = field(default_factory=lambda: Path.cwd() / "output")
-    logs_dir: Path = field(default_factory=lambda: Path.cwd() / "logs")
-    models_dir: Path = field(default_factory=lambda: Path.cwd() / "src" / "models")
-    
-    # Data files
-    input_file: Path = field(default_factory=lambda: Path.cwd() / "input" / "basepagamentos.csv")
-    
-    def __post_init__(self) -> None:
-        """Criar diretórios se não existirem."""
-        for path in [self.input_dir, self.output_dir, self.logs_dir, self.models_dir]:
-            path.mkdir(parents=True, exist_ok=True)
+# tipo_doc automatico
 
+DOC_AUTO = [ "00" , "12" , "15" , "16" , "17" , "19" , "1A" , "1C" , "1E" , "1F" , "1G" ,
+         "1M" , "1O" , "1Q" , "1R" , "1S" , "1T" , "1V" , "34" , "35" , "41" , "43" , 
+         "44" , "55" , "64" , "76" , "78" , "79" , "80" , "84" , "89" , "90" , "91" , 
+         "92" , "93" , "94" , "95" , "96" , "97" , "98" , "99" , "9A" , "9C" , "9E" , 
+         "9F" , "9G" , "9H" , "9I" , "9J" , "9K" , "9L" , "9M" , "9O" , "9Q" , "9R" , 
+         "9S" , "9T" , "9V" , "9X" , "9Y" , "9Z" , "AA" , "AB" , "AD" , "AE" , "AF" , 
+         "AG" , "AH" , "AI" , "AJ" , "AN" , "AS" , "AZ" , "BC" , "BT" , "C0" , "C1" , 
+         "C2" , "C3" , "C4" , "C5" , "C6" , "C7" , "C8" , "C9" , "CA" , "CD" , "CG" , 
+         "CH" , "CN" , "CP" , "CT" , "D0" , "D1" , "D2" , "DA" , "DG" , "DR" , "DZ" , 
+         "E1" , "E2" , "EB" , "EC" , "ER" , "ES" , "EU" , "EW" , "EX" , "FM" , "FP" , 
+         "JA" , "JB" , "JC" , "JP" , "JR" , "KA" , "KG" , "KN" , "KP" , "KR" , "KZ" , 
+         "L0" , "L1" , "L2" , "L3" , "L4" , "L5" , "L6" , "L7" , "L8" , "L9" , "LC" , 
+         "LD" , "LE" , "LG" , "LH" , "LI" , "LN" , "LP" , "LQ" , "LS" , "LT" , "LZ" , 
+         "MF" , "ML" , "N2" , "N4" , "N5" , "N6" , "N7" , "N8" , "NE" , "NF" , "NG" , 
+         "NH" , "NL" , "NO" , "NT" , "NX" , "PR" , "R1" , "RA" , "RB" , "RE" , "RJ" , 
+         "RN" , "RP" , "RV" , "S0" , "S2" , "SA" , "SB" , "SK" , "SU" , "T1" , "T2" , 
+         "T3" , "T4" , "T5" , "T6" , "T7" , "TA" , "TB" , "TC" , "TD" , "TE" , "TF" , 
+         "TG" , "TH" , "TI" , "TJ" , "TK" , "TL" , "TM" , "TN" , "TO" , "TP" , "TQ" , 
+         "TR" , "TS" , "TU" , "TV" , "TW" , "TX" , "TY" , "TZ" , "UA" , "UB" , "UE" , 
+         "VC" , "WA" , "WE" , "WI" , "WL" , "WN" , "ZA" , "ZP" , "ZR" , "ZS" , "ZV"]
 
-@dataclass
-class BaseDateConfig:
-    """Configuração base de datas."""
-    
-    train_start_date: str = "01/01/2025"
-    train_end_date: str = "31/12/2025"
-    train_start_date_sarima: str = "01/01/2024"  # Período de treino específico do SARIMA
-    score_start_date: str = "01/01/2026"
-    score_end_date: str = "28/02/2026"
-    val_split_ratio: float = 0.2
+# proporção do conjunto de teste em relação ao treino (para validação local)
+TEST_TO_TRAIN_RATIO = 0.2
 
+# shared tokens and numeric guards
+OOV_TOKEN = "OOV"
+OOV_CUT = 30
+AUTO_TOKEN = "AUTO"
+EMBEDDING_DIM = 10
+FEATURE_ABS_CLIP = 1_000_000.0
 
-@dataclass
-class BaseDataConfig:
-    """Configuração base de filtros de dados."""
-    
-    target_company: str = "BNDE"
-    
-    # Colunas
-    col_id: str = "id"
-    col_amount: str = "mont_mi"
-    col_group: str = "nome_lotacao"
-    col_date: str = "data_lancto"
-    col_estorno: str = "estorno"
-    col_emp: str = "emp"
-    col_doc_tipo: str = "doc_tipo"
-    col_destino: str = "destino"
-    col_user: str = "user"
+# Benford - Critérios de Nigrini https://en.wikipedia.org/wiki/Benford%27s_law#Forensic_accounting_application
+# Baseado em: Nigrini, M. J. (2012). Benford's Law: Applications for Forensic Accounting, Auditing, and Fraud Detection
+BENFORD_MIN = OOV_CUT  # mínimo de lançamentos para aplicar o teste de Benford, alinhado com o OOV_CUT para consistência na definição de "contas raras"
+BENFORD_CRITERIA = {
+    "tipo_teste_1": [  # 1º dígito
+        {"max": 0.006, "resultado": "OK"},  # 0.000 <= MAD <= 0.006
+        {"min": 0.006, "max": 0.012, "resultado": "Aceitável"},  # 0.006 < MAD <= 0.012
+        {"min": 0.012, "max": 0.015, "resultado": "Atenção"},  # 0.012 < MAD <= 0.015
+    ],
+    "tipo_teste_2": [  # 2º dígito
+        {"max": 0.008, "resultado": "OK"},  # 0.000 <= MAD <= 0.008
+        {"min": 0.008, "max": 0.010, "resultado": "Aceitável"},  # 0.008 < MAD <= 0.010
+        {"min": 0.010, "max": 0.012, "resultado": "Atenção"},  # 0.010 < MAD <= 0.012
+    ],
+    "tipo_teste_12": [  # 1º e 2º dígito
+        {"max": 0.012, "resultado": "OK"},  # 0.000 <= MAD <= 0.012
+        {"min": 0.012, "max": 0.018, "resultado": "Aceitável"},  # 0.012 < MAD <= 0.018
+        {"min": 0.018, "max": 0.022, "resultado": "Atenção"},  # 0.018 < MAD <= 0.022
+    ],
+}
 
+# distancia interquartil
+IQR_MULTIPLIER = 3.0 # discutido por Tukey, J. W. 1977 - Exploratory Data Analysis, Addison-Wesley. Multiplicador mais alto que o tradicional 1.5 para reduzir falsos positivos em dados financeiros, que podem ter caudas mais pesadas.
 
-# ============================================================================
-# AUTOENCODER CONFIG
-# ============================================================================
+# seed canônica do projeto
+RANDOM_SEED = 67
 
-@dataclass
-class AutoencoderConfig(BasePathsConfig, BaseDateConfig, BaseDataConfig):
-    """Configuração para Autoencoder."""
-    
-    # Data
-    manual_doc_types: List[str] = field(default_factory=lambda: [
-        'CE', 'CR', 'FB', 'FL', 'GC', 'LF', 'LX', 'N1', 'N3', 'NA', 'NB', 'NC', 'ND',
-        'NM', 'NN', 'NP', 'NQ', 'NR', 'NS', 'NU', 'NV', 'NW', 'NY', 'NZ', 'SD'
-    ])
-    
+# ensemble de modelos
+# 4 de 15 votantes (inclui GMM como 15o detector); elevar somente apos backtest
+ENSEMBLER_MIN_MODELS = 4
+TOTALLY_ATYPICAL = True
+ENSEMBLER_ENABLE_DEGREE_PERCENTILES = True  # camada analitica; nao altera voto binario
+
+# outcome_reader / analyze_ia
+MIN_MODELS_FOR_ANALYZE_IA = 8
+
+# isolation forest
+ISOFOR_N_ESTIMATORS = 200
+ISOFOR_CONTAMINATION = 0.0063
+# Fixed subsample chosen to balance tree diversity and representation of rare accounts under the 1M training cap; avoids the very small sample used by sklearn "auto".
+ISOFOR_MAX_SAMPLES = 100000
+ISOFOR_BOOTSTRAP = False
+ISOFOR_RANDOM_STATE = RANDOM_SEED
+ISOFOR_N_JOBS = -1
+ISOFOR_TRAINING_ROWS_CAP = 1000000
+ISOFOR_SCORE_BATCH_SIZE = 250000
+
+ISOFOR_FEATURE_COLUMNS = [
+    "mont_mi_z",
+    "tipo_doc_hot",
+    "sin_data",
+    "cos_data",
+    "dias_ultimo",
+    "e_primeiro",
+    "log1p_var_median_3m",
+    "no_conta_5d",
+    "area_depto",
+]
+
+# EIF (Extended Isolation Forest)
+EIF_N_ESTIMATORS = 200
+EIF_MAX_SAMPLES = 256
+
+# Isolation Kernel Embeddings (IK) - Configuração
+IK_EMBEDDING_DIM = 12  # valor default, será atualizado pelo pipeline
+IK_N_ESTIMATORS = 200
+IK_PSI = 0.5
+IK_RANDOM_STATE = RANDOM_SEED
+IK_MIN_LANCAMENTOS = OOV_CUT
+IK_ANALYZE_EMBEDDING_KNN_SAMPLE_SIZE = 2_000
+IK_ANALYZE_EMBEDDING_KNN_NEIGHBORS = 10
+IK_ANALYZE_EMBEDDING_K_CANDIDATES = [3, 5, 7, 10, 12, 15, 20, 25, 30]
+IK_ANALYZE_EMBEDDING_SCALAR_FEATURES = [
+    "mont_mi_z",
+    "tipo_doc_hot",
+    "sin_data",
+    "cos_data",
+    "dias_ultimo",
+    "e_primeiro",
+    "log1p_var_median_3m",
+]
+IK_SET_EMBEDDING_MIN_DIM = 5
+IK_SET_EMBEDDING_MAX_DIM = 50
+IK_TRAIN_EMBEDDING_CUMVAR_MIN = 0.55
+IK_TRAIN_EMBEDDING_OVERLAP_MIN = 0.40
+IK_TRAIN_EMBEDDING_KNN_QUALITY_SAMPLE = 2_000
+IK_TRAIN_EMBEDDING_KNN_QUALITY_NEIGHBORS = 10
+EIF_MAX_DEPTH = 8
+EIF_CONTAMINATION = 0.0089
+EIF_SCORE_BATCH_SIZE = 250_000
+EIF_TRAINING_ROWS_CAP = 1_000_000
+EIF_RANDOM_STATE = RANDOM_SEED
+EIF_THRESHOLD_STABILITY_ALERT = 0.10
+
+# kNN (k-Nearest Neighbors)
+KNN_N_NEIGHBORS = 20
+KNN_CONTAMINATION = 0.0108
+KNN_METHOD = "largest"
+KNN_ALGORITHM = "ball_tree"
+KNN_N_JOBS = -1
+KNN_LEAF_SIZE = OOV_CUT
+KNN_SCORE_BATCH_SIZE = 250_000
+KNN_TRAINING_ROWS_CAP = 200_000
+KNN_RANDOM_STATE = RANDOM_SEED
+KNN_THRESHOLD_STABILITY_ALERT = 0.10
+
+# FastABOD (Fast Angle-Based Outlier Detection)
+FABOD_CONTAMINATION = 0.0105
+FABOD_N_NEIGHBORS = 10
+FABOD_METHOD = "fast"
+FABOD_ALGORITHM = "ball_tree"
+FABOD_N_JOBS = -1
+FABOD_LEAF_SIZE = OOV_CUT
+FABOD_SCORE_BATCH_SIZE = 250_000
+FABOD_TRAINING_ROWS_CAP = 20_000
+FABOD_RANDOM_STATE = RANDOM_SEED
+FABOD_THRESHOLD_STABILITY_ALERT = 0.10
+# FABOD usa apenas 7 features escalares: o sinal angular degrada no espaco com embeddings.
+
+# MCD (Minimum Covariance Determinant)
+MCD_CONTAMINATION = 0.0012
+MCD_SUPPORT_FRACTION = None  # alternativa para maior contaminacao: 0.75 (requer retreino)
+MCD_STORE_PRECISION = True
+MCD_SCORE_BATCH_SIZE = 250_000
+MCD_TRAINING_ROWS_CAP = 100_000
+MCD_RANDOM_STATE = RANDOM_SEED
+MCD_THRESHOLD_STABILITY_ALERT = 0.10
+# MCD usa apenas 7 features escalares (sem embeddings): queda de SNR em alta dimensao
+# e violacao da premissa gaussiana multivariada para embeddings densos.
+
+# GMM (Gaussian Mixture Model)
+# Variational Bayesian GMM: o numero efetivo de componentes e podado automaticamente
+# pelos pesos a posteriori, evitando grid search manual de n_components.
+GMM_N_COMPONENTS = 1
+GMM_MAX_COMPONENTS = 10
+GMM_WEIGHT_CONCENTRATION_PRIOR_TYPE = "dirichlet_process"
+GMM_WEIGHT_CONCENTRATION_PRIOR = None
+GMM_COVARIANCE_TYPE = "full"
+GMM_TOL = 1e-3
+GMM_REG_COVAR = 1e-6
+GMM_MAX_ITER = 100
+GMM_N_INIT = 1
+GMM_CONTAMINATION = 0.009
+GMM_SCORE_BATCH_SIZE = 250_000
+GMM_TRAINING_ROWS_CAP = 100_000
+GMM_RANDOM_STATE = RANDOM_SEED
+GMM_THRESHOLD_STABILITY_ALERT = 0.10
+# GMM usa apenas 7 features escalares (sem embeddings): mesma justificativa do MCD.
+# BIC/AIC sao persistidos no meta para calibrao futura de k apos backtest.
+
+# local outlier factor
+LOF_N_NEIGHBORS = 20
+LOF_CONTAMINATION = 0.0026
+LOF_NOVELTY = True
+LOF_METRIC = "minkowski"
+LOF_P = 2
+LOF_ALGORITHM = 2  # 1=auto, 2=ball_tree, 3=brute
+LOF_N_JOBS = -1
+LOF_LEAF_SIZE = 50
+LOF_TRAINING_ROWS_CAP = 1_000_000
+LOF_SCORE_BATCH_SIZE = 250_000
+LOF_RANDOM_STATE = RANDOM_SEED
+
+# ECOD (Empirical Cumulative Distribution Outlier Detection)
+ECOD_CONTAMINATION = 0.012
+ECOD_N_JOBS = -1
+ECOD_TRAINING_ROWS_CAP = 1_000_000
+ECOD_SCORE_BATCH_SIZE = 250_000
+ECOD_RANDOM_STATE = RANDOM_SEED
+ECOD_ZERO_VARIANCE_EPSILON = 1e-12
+
+ECOD_FEATURE_COLUMNS = [
+    "mont_mi_z",
+    "tipo_doc_hot",
+    "sin_data",
+    "cos_data",
+    "dias_ultimo",
+    "e_primeiro",
+    "log1p_var_median_3m",
+]
+
+# HBOS (Histogram-Based Outlier Score)
+HBOS_CONTAMINATION = 0.0067
+HBOS_TRAINING_ROWS_CAP = 1_000_000
+HBOS_SCORE_BATCH_SIZE = 250_000
+HBOS_ZERO_VARIANCE_EPSILON = ECOD_ZERO_VARIANCE_EPSILON
+HBOS_MIN_BINS = 5
+HBOS_MAX_BINS = 100
+HBOS_FALLBACK_BINS = 10
+HBOS_RANDOM_STATE = RANDOM_SEED
+
+# COPOD (Copula-Based Outlier Detection)
+COPOD_CONTAMINATION = 0.0085
+COPOD_N_JOBS = -1
+COPOD_TRAINING_ROWS_CAP = 1_000_000
+COPOD_ZERO_VARIANCE_EPSILON = ECOD_ZERO_VARIANCE_EPSILON
+COPOD_RANDOM_STATE = RANDOM_SEED
+# COPOD_SCORE_BATCH_SIZE: nao aplicavel. O COPOD requer score completo em uma chamada,
+# pois decision_function recalcula ECDF sobre os dados passados e batches geram
+# scores inconsistentes entre lotes.
+
+# Benford Adaptativo por Regressao
+BENFORDREGRESSION_CONTAMINATION = 0.036
+BENFORDREGRESSION_MIN_LANCAMENTOS = OOV_CUT
+BENFORDREGRESSION_RIDGE_ALPHA = 1.0
+BENFORDREGRESSION_RF_N_ESTIMATORS = 200
+BENFORDREGRESSION_RF_MAX_DEPTH = 8
+BENFORDREGRESSION_RF_MIN_SAMPLES_LEAF = 5
+BENFORDREGRESSION_RANDOM_STATE = RANDOM_SEED
+BENFORDREGRESSION_THRESHOLD_STABILITY_ALERT = 0.10
+# BENFORDREGRESSION_SCORE_BATCH_SIZE: nao aplicavel. Scoring por grupos agregados.
+
+# KDE Adaptativo
+KDEADAPTIVE_CONTAMINATION = 0.0102 # analise por elbow não foi benéfica para definir esse parâmetro; valor escolhido para manter a consistência com o benchmark inicial.
+KDEADAPTIVE_MIN_LANCAMENTOS = OOV_CUT
+KDEADAPTIVE_TRAIN_CAP_PER_ACCOUNT = 200
+KDEADAPTIVE_GLOBAL_TRAIN_CAP = 10_000
+KDEADAPTIVE_ALPHA = 0.5
+KDEADAPTIVE_H_CLIP_MIN = 0.1
+KDEADAPTIVE_H_CLIP_MAX = 10.0
+KDEADAPTIVE_H_GLOBAL_MIN = 1e-3
+KDEADAPTIVE_SCALE_EPSILON = 1e-12
+KDEADAPTIVE_SCORE_CHUNK_SIZE = 2048
+KDEADAPTIVE_RANDOM_STATE = RANDOM_SEED
+KDEADAPTIVE_THRESHOLD_STABILITY_ALERT = 0.10
+KDEADAPTIVE_SIZE_BUCKETS_ENABLED = True
+KDEADAPTIVE_SIZE_BUCKET_Q1 = 1.0 / 3.0
+KDEADAPTIVE_SIZE_BUCKET_Q2 = 2.0 / 3.0
+KDEADAPTIVE_SIZE_BUCKET_MIN_GROUPS = 20
+# KDEADAPTIVE_SCORE_BATCH_SIZE: nao aplicavel. Scoring por grupos agregados.
+
+@dataclass(frozen=True)
+class AutoencoderConfig:
+    # Runtime
+    device: str = "cpu"
+    random_state: int = 67
+    score_batch_size: int = 32768
+    shap_sample: int = 200
+    train_num_workers: int = 4
+    batch_progress: bool = False
+    log_epoch_metrics: bool = True
+
+    # Warm start
+    warm_start: bool = True
+    strict_warm_start: bool = False
+
     # Training
-    batch_size: int = 32
+    batch_size: int = 4096
     noise_std: float = 0.05
-    dropout_rate: float = 0.15
+    noise_fraction_train: float = 0.1
+    noise_resample_each_epoch: bool = True
+    dropout_rate: float = 0.20
     learning_rate: float = 1e-3
-    weight_decay: float = 1e-4
-    scheduler_factor: float = 0.05
+    weight_decay: float = 5e-4
+    scheduler_factor: float = 0.3
     scheduler_patience: int = 7
     early_stopping_patience: int = 10
-    epochs: int = 100
-    
-    # Architecture: 32 → 16 → 8 → 4 ← 8 ← 16 ← 32
-    layer_dims: List[int] = field(default_factory=lambda: [32, 16, 8])
-    bottleneck_dim: int = 4
-    
+    epochs: int = 200
+
+    # Architecture: derived input -> 16 -> 8 -> 6 <- 8 <- 16 <- derived input
+    # Derived input is computed at runtime as scalar_dim + 2 * EMBEDDING_DIM.
+    layer_dims: List[int] = field(default_factory=lambda: [16, 8])
+    bottleneck_dim: int = 6
+
     # Output
     anomaly_significance_level: float = 0.005
-    output_csv: Optional[Path] = None
-    output_duckdb: Optional[Path] = None
-    
-    def __post_init__(self) -> None:
-        """Inicializar caminhos de saída."""
-        super().__post_init__()
-        if self.output_csv is None:
-            # Prefer new naming; fallback to old if needed
-            new_csv = self.output_dir / "ae_pagamentos_anomalias.csv"
-            old_csv = self.output_dir / "ae_pag_anomalias.csv"
-            self.output_csv = new_csv if new_csv.exists() or not old_csv.exists() else old_csv
-        if self.output_duckdb is None:
-            new_db = self.output_dir / "ae_pagamentos_anomalias.duckdb"
-            old_db = self.output_dir / "ae_pag_anomalias.duckdb"
-            self.output_duckdb = new_db if new_db.exists() or not old_db.exists() else old_db
 
 
-# ============================================================================
-# ISOLATION FOREST CONFIG
-# ============================================================================
-
-@dataclass
-class IsoForestConfig(BasePathsConfig, BaseDateConfig, BaseDataConfig):
-    """Configuração para Isolation Forest."""
-    
-    # Exceptions
-    exceptional_cases: List[tuple] = field(default_factory=lambda: [
-        ("AJI/JUCAD", "08/08/2025")
-    ])
-    
-    # Model Parameters
-    n_estimators: int = 200
-    contamination: float = 0.0025
-    max_samples: float = 0.5
-    bootstrap: bool = True
-    random_state: int = 42
-    n_jobs: int = -1
-    
-    # Output
-    output_csv: Optional[Path] = None
-    output_duckdb: Optional[Path] = None
-    
-    def __post_init__(self) -> None:
-        """Inicializar caminhos de saída."""
-        super().__post_init__()
-        if self.output_csv is None:
-            new_csv = self.output_dir / "iso_pagamentos_anomalias.csv"
-            old_csv = self.output_dir / "iso_pag_anomalias.csv"
-            self.output_csv = new_csv if new_csv.exists() or not old_csv.exists() else old_csv
-        if self.output_duckdb is None:
-            new_db = self.output_dir / "iso_pagamentos_anomalias.duckdb"
-            old_db = self.output_dir / "iso_pag_anomalias.duckdb"
-            self.output_duckdb = new_db if new_db.exists() or not old_db.exists() else old_db
-    
-    def get_model_params(self) -> Dict[str, Any]:
-        """Obter parâmetros do modelo."""
-        return {
-            'n_estimators': self.n_estimators,
-            'contamination': self.contamination,
-            'max_samples': self.max_samples,
-            'bootstrap': self.bootstrap,
-            'random_state': self.random_state,
-            'n_jobs': self.n_jobs,
-        }
+AUTOENCODER_CONFIG = AutoencoderConfig()
 
 
-# ============================================================================
-# TCN AUTOENCODER CONFIG
-# ============================================================================
+@dataclass(frozen=True)
+class TcnAutoencoderConfig:
+    # Runtime
+    device: str = AUTOENCODER_CONFIG.device
+    random_state: int = AUTOENCODER_CONFIG.random_state
+    score_batch_size: int = AUTOENCODER_CONFIG.score_batch_size
+    shap_sample: int = AUTOENCODER_CONFIG.shap_sample
+    train_num_workers: int = 4
+    batch_progress: bool = AUTOENCODER_CONFIG.batch_progress
+    log_epoch_metrics: bool = AUTOENCODER_CONFIG.log_epoch_metrics
 
-@dataclass
-class TcnAutoencoderConfig(BasePathsConfig, BaseDateConfig, BaseDataConfig):
-    """Configuração para TCN Autoencoder."""
-    
-    model_dir: Path = field(default_factory=lambda: Path.cwd() / "src" / "models" / "tcn")
-    model_path: Path = field(default_factory=lambda: Path.cwd() / "src" / "models" / "tcn" / "model.pth")
-    
-    # Exceptions
-    exceptions: List[tuple] = field(default_factory=lambda: [
-        ("AJI/JUCAD", "08/08/2025")
-    ])
-    
-    # TCN Parameters (v2 Otimizado)
-    sequence_length: int = 30
-    bottleneck_channels: int = 16  # Canais latentes
-    bottleneck_time: int = 5  # Timesteps latentes (30 → 10 → 5)
-    dropout: float = 0.10  # Reduzido para melhor estabilidade
-    kernel_size: int = 3  # Tamanho fixo dos kernels
-    
+    # TCN Parameters
+    sequence_length: int = 7 # muda o número de dias da janela de avaliação do TCN (menor valor - investiga mudança abrupta de comportamento | maior valor - investiga padrões estruturais.)
+    bottleneck_channels: int = 12
+    bottleneck_time: int = 2
+    dropout: float = 0.10
+    kernel_size: int = 3
+    temporal_strategy: str = "dia_agregado"  # opcoes: lancamento, dia_agregado, dia_set
+    set_pooling: str = "mean"  # opcoes: mean, attention
+
     # Training
-    batch_size: int = 32
-    epochs: int = 150
-    learning_rate: float = 5e-4  # Ajustado para v2 (mais estável)
-    patience: int = 15
-    weight_decay: float = 0  # Mantém 0 para estabilidade
-    gradient_clip: float = 0.0  # Desabilitado (v2 é nativo estável)
-    
-    # Output
-    output_csv: Optional[Path] = None
-    output_duckdb: Optional[Path] = None
-    
-    def __post_init__(self) -> None:
-        """Inicializar caminhos."""
-        super().__post_init__()
-        if self.output_csv is None:
-            new_csv = self.output_dir / "tcn_pagamentos_anomalias.csv"
-            old_csv = self.output_dir / "tcn_pag_anomalias.csv"
-            self.output_csv = new_csv if new_csv.exists() or not old_csv.exists() else old_csv
-        if self.output_duckdb is None:
-            new_db = self.output_dir / "tcn_pagamentos_anomalias.duckdb"
-            old_db = self.output_dir / "tcn_pag_anomalias.duckdb"
-            self.output_duckdb = new_db if new_db.exists() or not old_db.exists() else old_db
-
-
-# ============================================================================
-# BENFORD CONFIG
-# ============================================================================
-
-@dataclass
-class BenfordConfig(BasePathsConfig, BaseDateConfig, BaseDataConfig):
-    """Configuração para análise da Lei de Benford."""
-
-    # Período padrão para análise Benford
-    start_date: str = "01/01/2025"  #train_start_date
-    end_date: str = "28/02/2026"    #score_end_date
+    batch_size: int = 3072
+    epochs: int = 200
+    learning_rate: float = 7e-4
+    scheduler_factor: float = AUTOENCODER_CONFIG.scheduler_factor
+    scheduler_patience: int = 4
+    patience: int = 10
+    weight_decay: float = 1e-4
+    gradient_clip: float = 1.0
 
     # Output
-    output_csv: Optional[Path] = None
-
-    def __post_init__(self) -> None:
-        """Inicializar caminhos da análise Benford."""
-        super().__post_init__()
-        if self.output_csv is None:
-            new_csv = self.output_dir / "ben_pagamentos_anomalias.csv"
-            old_csv = self.output_dir / "ben_pag_anomalias.csv"
-            self.output_csv = new_csv if new_csv.exists() or not old_csv.exists() else old_csv
+    anomaly_significance_level: float = AUTOENCODER_CONFIG.anomaly_significance_level
 
 
-# ============================================================================
-# DISTRIBUTION QUARTIL CONFIG
-# ============================================================================
-
-@dataclass
-class DistQuartilConfig(BasePathsConfig, BaseDateConfig, BaseDataConfig):
-    """Configuração para Distribution Quartil."""
-    
-    # Parameters
-    iqr_multiplier_upper: float = 3.0
-    iqr_multiplier_lower: float = 3.0
-    min_records_per_group: int = 30
-    
-    # Data - Date Selection
-    date_start: str = "01/01/2026"      #score_start_date
-    date_end: str = "28/02/2026"        #score_end_date
-    
-    # Filters
-    excluded_groups: List[str] = field(default_factory=lambda: [
-        'AF/DEFIN',
-        'ASN/DECAT'
-    ])
-    
-    manual_doc_types: List[str] = field(default_factory=lambda: [
-        'CE', 'CR', 'FB', 'FL', 'GC', 'LF', 'LX', 'N1', 'N3', 'NA', 'NB', 'NC', 'ND',
-        'NM', 'NN', 'NP', 'NQ', 'NR', 'NS', 'NU', 'NV', 'NW', 'NY', 'NZ', 'SD'
-    ])
-    
-    exceptional_cases: List[tuple] = field(default_factory=lambda: [
-        ("AJI/JUCAD", "08/08/2025")
-    ])
-    
-    # Visualization
-    distributions_to_test: List[str] = field(default_factory=lambda: [
-        'norm', 'lognorm', 'expon', 'gamma', 'weibull_min'
-    ])
-    
-    # Output
-    output_csv: Optional[Path] = None
-    output_duckdb: Optional[Path] = None
-    
-    def __post_init__(self) -> None:
-        """Inicializar caminhos."""
-        super().__post_init__()
-        if self.output_csv is None:
-            new_csv = self.output_dir / "dq_pagamentos_anomalias.csv"
-            old_csv = self.output_dir / "dq_pag_anomalias.csv"
-            self.output_csv = new_csv if new_csv.exists() or not old_csv.exists() else old_csv
-        if self.output_duckdb is None:
-            new_db = self.output_dir / "dq_pagamentos_anomalias.duckdb"
-            old_db = self.output_dir / "dq_pag_anomalias.duckdb"
-            self.output_duckdb = new_db if new_db.exists() or not old_db.exists() else old_db
-
-
-# ============================================================================
-# ENSEMBLE CONFIG
-# ============================================================================
-
-@dataclass
-class EnsembleConfig(BasePathsConfig):
-    """Configuração para Ensemble."""
-    
-    # Input Files (Results from models)
-    autoencoder_results: Optional[Path] = None
-    dist_quartil_results: Optional[Path] = None
-    iso_forest_results: Optional[Path] = None
-    tcn_autoencoder_results: Optional[Path] = None
-    
-    # Output
-    ensemble_csv: Optional[Path] = None
-    ensemble_db: Optional[Path] = None
-    
-    # Weights
-    weight_autoencoder: float = 0.30
-    weight_tcn_autoencoder: float = 0.30
-    weight_iso_forest: float = 0.15
-    weight_sarima: float = 0.10
-    weight_dist_quartil: float = 0.15
-    
-    # Control
-    retrain: bool = False
-    
-    # Columns
-    col_id: str = "id"
-    col_score: str = "ensemble_score"
-    
-    def __post_init__(self) -> None:
-        """Inicializar caminhos de saída."""
-        super().__post_init__()
-        if self.autoencoder_results is None:
-            ae_new = self.output_dir / "ae_pagamentos_anomalias.csv"
-            ae_old = self.output_dir / "ae_pag_anomalias.csv"
-            self.autoencoder_results = ae_new if ae_new.exists() or not ae_old.exists() else ae_old
-        if self.dist_quartil_results is None:
-            dq_new = self.output_dir / "dq_pagamentos_anomalias.csv"
-            dq_old = self.output_dir / "dq_pag_anomalias.csv"
-            self.dist_quartil_results = dq_new if dq_new.exists() or not dq_old.exists() else dq_old
-        if self.iso_forest_results is None:
-            iso_new = self.output_dir / "iso_pagamentos_anomalias.csv"
-            iso_old = self.output_dir / "iso_pag_anomalias.csv"
-            self.iso_forest_results = iso_new if iso_new.exists() or not iso_old.exists() else iso_old
-        if self.tcn_autoencoder_results is None:
-            tcn_new = self.output_dir / "tcn_pagamentos_anomalias.csv"
-            tcn_old = self.output_dir / "tcn_pag_anomalias.csv"
-            self.tcn_autoencoder_results = tcn_new if tcn_new.exists() or not tcn_old.exists() else tcn_old
-        if self.ensemble_csv is None:
-            ens_new = self.output_dir / "ensemble_pagamentos_anomalias.csv"
-            ens_old = self.output_dir / "ensemble_pag_anomalias.csv"
-            self.ensemble_csv = ens_new if ens_new.exists() or not ens_old.exists() else ens_old
-        if self.ensemble_db is None:
-            ens_db_new = self.output_dir / "ensemble_pagamentos_anomalias.duckdb"
-            ens_db_old = self.output_dir / "ensemble_pag_anomalias.duckdb"
-            self.ensemble_db = ens_db_new if ens_db_new.exists() or not ens_db_old.exists() else ens_db_old
-    
-    def get_weights(self) -> Dict[str, float]:
-        """Obter pesos normalizados."""
-        weights = {
-            'ae': self.weight_autoencoder,
-            'tcn': self.weight_tcn_autoencoder,
-            'iso': self.weight_iso_forest,
-            'sarima': self.weight_sarima,
-            'dq': self.weight_dist_quartil,
-        }
-        total = sum(weights.values())
-        return {k: v / total for k, v in weights.items()}
-
-
-# ============================================================================
-# ORCHESTRATOR CONFIG
-# ============================================================================
-
-@dataclass
-class OrchestratorConfig(BasePathsConfig):
-    """Configuração para Orquestrador."""
-    
-    # Models to execute (order)
-    models: List[str] = field(default_factory=lambda: [
-        'autoencoder',
-        'dist_quartil',
-        'iso_forest',
-        'tcn_autoencoder',
-        'ensemble'
-    ])
-    
-    # Model descriptions
-    model_descriptions: Dict[str, str] = field(default_factory=lambda: {
-        'autoencoder': 'Autoencoder (Rede Neural Profunda)',
-        'dist_quartil': 'Distribuição Quartil (Método Estatístico)',
-        'iso_forest': 'Isolation Forest (Algoritmo Baseado em Árvore)',
-        'tcn_autoencoder': 'TCN Autoencoder (Padrões Temporais)',
-        'ensemble': 'Ensemble (Agregador de Modelos)'
-    })
-    
-    # Logging
-    log_level: str = "INFO"
-    
-    # Timeouts (segundos)
-    autoencoder_timeout: int = 3600  # 1 hora
-    dist_quartil_timeout: int = 300   # 5 minutos
-    iso_forest_timeout: int = 600     # 10 minutos
-    tcn_timeout: int = 3600           # 1 hora
-    ensemble_timeout: int = 300       # 5 minutos
-    
-    def get_timeouts(self) -> Dict[str, int]:
-        """Obter timeouts por modelo."""
-        return {
-            'autoencoder': self.autoencoder_timeout,
-            'dist_quartil': self.dist_quartil_timeout,
-            'iso_forest': self.iso_forest_timeout,
-            'tcn_autoencoder': self.tcn_timeout,
-            'ensemble': self.ensemble_timeout,
-        }
-
-
-# ============================================================================
-# SARIMA FORECAST CONFIG
-# ============================================================================
-
-@dataclass
-class SarimaConfig(BasePathsConfig, BaseDateConfig, BaseDataConfig):
-    """Configuração para SARIMA Forecast."""
-    
-    # Model Parameters
-    sarima_min_months: int = 18  # Mínimo de meses para usar SARIMA sazonal
-    arima_short_threshold: int = 6  # Mínimo de meses para ARIMA simples
-    
-    # ARIMA/SARIMA Search Parameters
-    p_range: List[int] = field(default_factory=lambda: [0, 1, 2])
-    d_range: List[int] = field(default_factory=lambda: [0, 1])
-    q_range: List[int] = field(default_factory=lambda: [0, 1, 2])
-    P_range: List[int] = field(default_factory=lambda: [0, 1])
-    D_range: List[int] = field(default_factory=lambda: [0, 1])
-    Q_range: List[int] = field(default_factory=lambda: [0, 1])
-    seasonal_period: int = 12  # Período sazonal (mensal)
-    
-    # Fallback orders
-    fallback_arima: tuple = (0, 1, 1)
-    fallback_sarima: tuple = ((0, 1, 1), (0, 1, 1, 12))
-    
-    # Scoring Parameters
-    eps: float = 1e-6  # Mínimo para denominador no err_rel
-    
-    # Thresholds para classificação
-    z_score_normal_threshold: float = 1.0  # |z| < 1: normal
-    z_score_atencao_threshold: float = 2.0  # 1 <= |z| < 2: atenção
-    # |z| >= 2: anomalia
-    
-    # === OTIMIZAÇÕES E VALIDAÇÕES ===
-    # Validação de dados
-    min_months_required: int = 2  # Mínimo de meses com dados
-    zero_threshold_pct: float = 0.80  # Se % zeros > 80%, usar mediana
-    last_n_months_check: int = 6  # Verificar últimos 6 meses
-    
-    # Estratégia de fitting
-    use_simple_fallback_first: bool = True  # Tentar (0,1,1) e (0,1,1)(1,1,1,12) primeiro
-    fallback_aic_threshold: float = 10.0  # AIC fixo deve ser no máx 10 pts pior que baseline
-    max_fitting_time: float = 30.0  # Timeout em segundos para fitting
-    
-    # Detecção de problemas em resíduos
-    residual_variance_threshold: float = 2.0  # Variância excessiva
-    residual_mean_threshold: float = 0.1  # Média não nula
-    residual_acf_lag1_threshold: float = 0.7  # Autocorrelação lag1 forte
-    
-    # TSB (Temporal Simple Baseline) para séries intermitentes
-    tsb_alpha: float = 0.2  # Taxa de aprendizado para probabilidade
-    tsb_beta: float = 0.2  # Taxa de aprendizado para valor
-    tsb_min_nonzero: int = 6  # Mínimo de meses não-zero para não usar TSB
-    tsb_max_gap: int = 4  # Gap máximo permitido sem usar TSB
-    tsb_min_ratio: float = 0.5  # Razão mínima de não-zeros para não usar TSB
-    
-    # Paralelização
-    n_jobs: int = 4  # Número de workers
-    chunk_size: int = 500  # Séries por chunk
-    
-    # Cache/Serialização
-    use_aggregated_cache: bool = True  # Usar cache Parquet
-    aggregated_cache_file: Optional[Path] = None  # Arquivo de cache
-    
-    # Artifacts
-    models_dir: Path = field(default_factory=lambda: Path.cwd() / "src" / "models" / "sarima")
-    
-    # Output Files
-    output_forecast_csv: Optional[Path] = None
-    output_forecast_duckdb: Optional[Path] = None
-    output_aggregated_csv: Optional[Path] = None
-    output_aggregated_duckdb: Optional[Path] = None
-    output_score_csv: Optional[Path] = None
-    output_score_duckdb: Optional[Path] = None
-    
-    def __post_init__(self) -> None:
-        """Inicializar caminhos."""
-        super().__post_init__()
-        self.models_dir.mkdir(parents=True, exist_ok=True)
-        
-        if self.output_forecast_csv is None:
-            self.output_forecast_csv = self.output_dir / "sarima_pagamentos_anomalias_forecast.csv"
-        if self.output_forecast_duckdb is None:
-            self.output_forecast_duckdb = self.output_dir / "sarima_pagamentos_anomalias_forecast.duckdb"
-        if self.output_aggregated_csv is None:
-            self.output_aggregated_csv = self.output_dir / "sarima_pagamentos_anomalias_agregados.csv"
-        if self.output_aggregated_duckdb is None:
-            self.output_aggregated_duckdb = self.output_dir / "sarima_pagamentos_anomalias_agregados.duckdb"
-        if self.output_score_csv is None:
-            self.output_score_csv = self.output_dir / "sarima_pagamentos_anomalias.csv"
-        if self.output_score_duckdb is None:
-            self.output_score_duckdb = self.output_dir / "sarima_pagamentos_anomalias.duckdb"
-        if self.aggregated_cache_file is None:
-            self.aggregated_cache_file = self.output_dir / "sarima_aggregated_cache.parquet"
-
-
-# ============================================================================
-# DASHBOARD CONFIG
-# ============================================================================
-
-@dataclass
-class DashboardConfig(BasePathsConfig):
-    """Configuração para Dashboard."""
-    
-    # Theme
-    theme: str = "FLATLY"
-    
-    # Colors
-    colors: Dict[str, str] = field(default_factory=lambda: {
-        'background': '#FFFFFF',
-        'text': '#2C3E50',
-        'primary': '#00A8E8',
-        'secondary': '#F25F5C',
-        'success': '#00CC66',
-        'warning': '#FFD166',
-        'danger': '#EF476F',
-        'info': '#118AB2',
-        'light': '#F8F9FA',
-        'dark': '#343A40',
-        'anomalia': '#FF0055',
-        'normal': '#00CC99',
-        'grid': '#E0E0E0'
-    })
-    
-    # Plotly
-    plotly_template: str = "plotly_white"
-    
-    # Data
-    date_col: str = "data_lancto"
-    value_col: str = "mont_mi"
-    log_value_col: str = "log_mont_mi"
-    score_col: str = "ensemble_score"
-    anomaly_label_col: str = "anomaly_label"
-    
-    # Data paths
-    ensemble_csv: Optional[Path] = None
-    autoencoder_path: Optional[Path] = None
-    tcn_path: Optional[Path] = None
-    iso_forest_path: Optional[Path] = None
-    dist_quartil_path: Optional[Path] = None
-    
-    def __post_init__(self) -> None:
-        """Inicializar caminhos de dados."""
-        super().__post_init__()
-        ensemble = EnsembleConfig()
-        if self.ensemble_csv is None:
-            self.ensemble_csv = ensemble.ensemble_csv
-        if self.autoencoder_path is None:
-            self.autoencoder_path = ensemble.autoencoder_results
-        if self.tcn_path is None:
-            self.tcn_path = ensemble.tcn_autoencoder_results
-        if self.iso_forest_path is None:
-            self.iso_forest_path = ensemble.iso_forest_results
-        if self.dist_quartil_path is None:
-            self.dist_quartil_path = ensemble.dist_quartil_results
-
-
-# ============================================================================
-# FACTORY FUNCTIONS
-# ============================================================================
-
-def get_autoencoder_config() -> AutoencoderConfig:
-    """Obter configuração do Autoencoder."""
-    return AutoencoderConfig()
-
-
-def get_iso_forest_config() -> IsoForestConfig:
-    """Obter configuração do Isolation Forest."""
-    return IsoForestConfig()
-
-
-def get_tcn_config() -> TcnAutoencoderConfig:
-    """Obter configuração do TCN Autoencoder."""
-    return TcnAutoencoderConfig()
-
-
-def get_benford_config() -> BenfordConfig:
-    """Obter configuração da análise Benford."""
-    return BenfordConfig()
-
-
-def get_dist_quartil_config() -> DistQuartilConfig:
-    """Obter configuração do Distribution Quartil."""
-    return DistQuartilConfig()
-
-
-def get_ensemble_config() -> EnsembleConfig:
-    """Obter configuração do Ensemble."""
-    return EnsembleConfig()
-
-
-def get_sarima_config() -> SarimaConfig:
-    """Obter configuração do SARIMA Forecast."""
-    return SarimaConfig()
-
-
-def get_orchestrator_config() -> OrchestratorConfig:
-    """Obter configuração do Orquestrador."""
-    return OrchestratorConfig()
-
-
-def get_dashboard_config() -> DashboardConfig:
-    """Obter configuração do Dashboard."""
-    return DashboardConfig()
-
-
-# ============================================================================
-# GLOBAL INSTANCES
-# ============================================================================
-
-# Instâncias globais para acesso rápido
-AUTOENCODER_CFG = AutoencoderConfig()
-ISO_FOREST_CFG = IsoForestConfig()
-TCN_CFG = TcnAutoencoderConfig()
-DIST_QUARTIL_CFG = DistQuartilConfig()
-ENSEMBLE_CFG = EnsembleConfig()
-SARIMA_CFG = SarimaConfig()
-ORCHESTRATOR_CFG = OrchestratorConfig()
-DASHBOARD_CFG = DashboardConfig()
-BENFORD_CFG = BenfordConfig()
+TCN_AUTOENCODER_CONFIG = TcnAutoencoderConfig()

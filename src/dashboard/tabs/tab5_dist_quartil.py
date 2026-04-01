@@ -76,6 +76,7 @@ def _build_lotacao_options(df_anomalies: pd.DataFrame) -> list:
 
 
 def get_iqr_figures(selected_lotacao: str | None):
+    """Obtem iqr figures."""
     df_anomalies = data_loader.get_model_data(MODEL_NAME)
     lotacao_options = _build_lotacao_options(df_anomalies)
 
@@ -197,4 +198,5 @@ def get_iqr_figures(selected_lotacao: str | None):
      Input("iqr-lotacoes-dropdown", "value")]
 )
 def update_iqr_view(_, selected_lotacao):
+    """Atualiza iqr view."""
     return get_iqr_figures(selected_lotacao)

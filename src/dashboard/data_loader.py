@@ -28,6 +28,7 @@ _BASE_DATA_CACHE = None
 _BENFORD_CACHE = None
 
 def parse_date(date_str):
+    """Interpreta date."""
     try:
         return datetime.strptime(date_str, '%d/%m/%Y')
     except (ValueError, TypeError, AttributeError) as e:

@@ -57,6 +57,7 @@ layout = dbc.Container([
 
 
 def get_iso_forest_figures():
+    """Obtem iso forest figures."""
     df = data_loader.get_model_data(MODEL_NAME)
     
     if df.empty:
@@ -127,4 +128,5 @@ def get_iso_forest_figures():
     [Input("iso-dummy", "children")]
 )
 def update_iso_view(_):
+    """Atualiza iso view."""
     return get_iso_forest_figures()

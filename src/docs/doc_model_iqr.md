@@ -1,0 +1,180 @@
+﻿# doc_model_iqr.md
+
+Última versão em: 31/03/2026
+
+## 1. Identificação
+
+- **Arquivo:** src/models/_iqr.py
+- **Tipo:** Detector de anomalia estatístico (fences por IQR)
+- **Posicao no ensemble:** votante 1 de 15 elegiveis (catálogo com 16 modelos; Benford padrão e check estrutural)
+- **Execução típica:** 1 min - calculado pelo log/pipeline_log.jsonl da ultima execução completa (inicio da etapa 1/6 ate fim da etapa 6/6) - AMD Ryzen 5 5600U (6 nucleos e 12 threads), 16 GB de memoria RAM DDR4 de 3200 MHz, placa de video integrada AMD Radeon Graphics e SSD de 238 GB, rodando sistema operacional de 64 bits
+
+## 2. Objetivo
+
+Detectar lancamentos com mont_mi fora dos limites estatisticos esperados por destino/area_depto, usando limites aprendidos no treino e aplicados no score.
+
+## 3. Fundamentação teórica
+
+O metodo usa intervalo interquartil (IQR), definido por $IQR = Q3 - Q1$, para construir cercas inferiores e superiores.
+
+No pipeline, as cercas sao:
+$$
+L = Q1 - k \cdot IQR, \quad U = Q3 + k \cdot IQR
+$$
+com $k = IQR\_MULTIPLIER$.
+
+Um registro e anomalo se $mont\_mi < L$ ou $mont\_mi > U$.
+
+Quando existe par especifico (destino, area_depto), os limites sao aplicados diretamente sem fallback legado de no_conta.
+
+**Referências (ABNT):**
+
+- HYNDMAN, Rob J. et al. Boxplots. In: WEIRD Data. Disponivel em: <https://otexts.com/weird/05-boxplots.html>. Acesso em: 15 mar. 2026.
+- TUKEY, John W. Exploratory Data Analysis. Reading, MA: Addison-Wesley, 1977.
+
+### 3.1 Intuição e Modelo Matemático (Didático)
+
+A ideia central do IQR e separar o que e variação normal do que e valor extremo usando quartis, que sao robustos a outliers. Em vez de media e desvio-padrão (sensitivos a caudas), usamos a regiao central da amostra.
+
+Passo a passo por grupo:
+
+1. Ordenar os valores e obter $Q1$ (25%) e $Q3$ (75%).
+2. Calcular $IQR = Q3 - Q1$.
+3. Definir limites por escala $k$:
+
+$$
+L = Q1 - k\cdot IQR,\qquad U = Q3 + k\cdot IQR
+$$
+
+1. Classificar:
+
+$$
+atipico(x)=\mathbb{1}[x<L\ \text{ou}\ x>U]
+$$
+
+Intuição pratica: se o grupo tem dispersao pequena, o IQR fica pequeno e o metodo fica mais sensivel; se o grupo e naturalmente volatil, o IQR cresce e os limites abrem, reduzindo falsos positivos.
+
+## 4. Adaptações para o contexto BNDES
+
+1. Segmentacao por (destino, area_depto) no dicionario IQR.
+2. Enriquecimento de saída com avg/median do mesmo nivel de referência usado no limite.
+3. Output final contem apenas atipicos (atipico == 1).
+
+## 5. Premissas adotadas
+
+1. Distribuições por destino/area_depto possuem quartis informativos.
+2. Dict de treino (dict_iqr.json) representa comportamento normal do período.
+3. A coluna median deve estar presente no dict_iqr e no output final para suporte analitico.
+
+## 6. Parametros configurados
+
+| Parametro | Valor atual (config.py) | Observacao |
+| --- | --- | --- |
+| IQR_MULTIPLIER | 3.0 | Multiplicador das fences de Tukey no dicionario IQR. |
+
+## 7. Dados de entrada
+
+| Dataset | Colunas utilizadas | Motivo |
+| --- | --- | --- |
+| painel_score.parquet | id, emp, no_doc, tipo_doc, destino, area_depto, data_lancto, mont_mi | Chaves de identificacao + valor para teste de limite |
+| dict_iqr.json | rows com iqr, lower_bound, upper_bound, avg, median por (destino, area_depto) | Limites de referência por par |
+
+## 8. Saídas produzidas
+
+### 8.0 Referência de contrato de artefatos
+
+Este documento segue o contrato base de artefatos definido em:
+
+- src/docs/template_spec_doc_artifacts.md (governança geral)
+- src/docs/template_doc_artifacts_schemas_operacionais.md (schema base de output/joblib-meta)
+- src/docs/template_doc_artifacts_transversais.md (dict_iqr, ruler, embeddings, benford, ik_meta)
+- src/docs/template_doc_artifacts_checklist.md (critérios de revisao)
+
+As secoes 8.1+ deste arquivo registram os deltas as-is do modelo sobre esse contrato base.
+
+### 8.1 Arquivos gerados
+
+| Arquivo | Formato | Conteúdo |
+| --- | --- | --- |
+| output/iqr.parquet | Parquet snappy | Registros anomalos e limites usados |
+| output/iqr.csv | CSV BRL | Mesmo conteúdo para leitura operacional |
+
+**Padroes de serializacao aplicados:**
+
+- Parquet: compressão snappy.
+- CSV: codificacao utf-8, separador ;, data em padrão brasileiro (dd/mm/aaaa) e números no padrão brasileiro (milhar com ponto e decimal com virgula).
+- joblib: nao aplicavel neste modelo.
+
+### 8.2 Campos de output
+
+| Campo | Tipo | Descricao | Como interpretar |
+| --- | --- | --- | --- |
+| id | str | Identificador do lancamento | Chave técnica |
+| emp | str | Empresa | Contexto |
+| no_doc | str | Documento | Contexto |
+| tipo_doc | str | Tipo documental | Contexto |
+| destino | str | Fornecedor/destino | Segmentacao |
+| area_depto | str | Area/depto | Segmentacao |
+| data_lancto | date | Data do lancamento | Contexto temporal |
+| mont_mi | float | Valor monetario | Variavel avaliada |
+| iqr | float | IQR aplicado | Dispersao do grupo |
+| upper_bound | float | Limite superior | Acima disto vira atipico |
+| lower_bound | float | Limite inferior | Abaixo disto vira atipico |
+| atipico | int8 | Flag binaria | 1 = fora dos limites |
+| iqr_nivel | str | Nivel de match | par_destino_area_depto / no_match |
+| avg | float | Media de referência | Contextualizacao |
+| median | float | Mediana de referência | Contextualizacao robusta |
+
+## 9. Especificacao técnica
+
+### 9.1 Pipeline
+
+1. Carrega painel_score.
+2. Valida colunas obrigatorias.
+3. Prepara chave destino.
+4. Carrega dict_iqr por par (destino, area_depto).
+5. Faz merge com referências e aplica regra de limite.
+6. Filtra atipicos e salva parquet/csv.
+
+### 9.2 Formula de score/regra
+
+Regra de classificação binaria:
+$$
+atipico = \mathbb{1}[mont\_mi < lower\_bound \; \lor \; mont\_mi > upper\_bound]
+$$
+
+Complexidade aproximada:
+
+- Score: $O(n)$ apos joins (desconsiderando custo de merge hash).
+
+### 9.3 Sinal do score
+
+- **Direção:** binario (nao ha score continuo nativo no arquivo do modelo)
+- **Regra:** atipico = 1 quando fora dos limites.
+
+## 10. Stack tecnologico
+
+| Componente | Biblioteca | Observacao |
+| --- | --- | --- |
+| IO parquet | pyarrow | escrita snappy |
+| Dados tabulares | pandas | merges e filtros |
+| Progresso | tqdm | barra de etapas |
+
+## 11. Logging e drift
+
+- log_execution_event em 6 etapas no pipeline_log.jsonl.
+- Nao ha log_drift_event dedicado neste modelo.
+
+## 12. Testes disponiveis
+
+| Arquivo de teste | Número de testes | O que cobre |
+| --- | --- | --- |
+| tests/test_iqr.py | 15 | validacao de colunas, preparo com destino, carga de dicionario, garantia de median, deteccao e persistencia |
+
+### 12.1 Como monitorar o desempenho do modelo
+
+1. Executar os testes unitarios do modulo antes de promover nova versão de artefato.
+2. Comparar threshold e percentis de atipico_degree entre rodadas consecutivas para detectar degradacao.
+3. Monitorar variação de volume de atipicos e drift_stats (quando disponivel) por período.
+4. Revisar casos top degree com apoio de avg/median e campos de explicabilidade (quando houver SHAP).
+

@@ -1,0 +1,1284 @@
+﻿from __future__ import annotations
+
+from datetime import datetime
+from decimal import Decimal, InvalidOperation
+from pathlib import Path
+from typing import Any
+import json
+import sys
+
+_THIS = Path(__file__).resolve()
+SRC_DIR = _THIS.parents[1]
+if str(SRC_DIR) not in sys.path:
+	sys.path.insert(0, str(SRC_DIR))
+
+import joblib
+import numpy as np
+import pandas as pd
+import pyarrow as pa
+import pyarrow.parquet as pq
+from sklearn.ensemble import RandomForestRegressor
+from sklearn.linear_model import Ridge
+from sklearn.metrics import r2_score
+from tqdm import tqdm
+
+from config import (
+	BENFORDREGRESSION_CONTAMINATION,
+	BENFORDREGRESSION_MIN_LANCAMENTOS,
+	BENFORDREGRESSION_RANDOM_STATE,
+	BENFORDREGRESSION_RF_MAX_DEPTH,
+	BENFORDREGRESSION_RF_MIN_SAMPLES_LEAF,
+	BENFORDREGRESSION_RF_N_ESTIMATORS,
+	BENFORDREGRESSION_RIDGE_ALPHA,
+	BENFORDREGRESSION_THRESHOLD_STABILITY_ALERT,
+)
+from helpers import get_drift_logger, get_general_logger, log_drift_event, log_execution_event, _format_brl_series
+from paths import (
+	BENFORDREGRESSION_META_PATH,
+	BENFORDREGRESSION_MODEL_PATH,
+	BENFORDREGRESSION_OUTPUT_CSV_PATH,
+	BENFORDREGRESSION_OUTPUT_PARQUET_PATH,
+	DICT_IQR_PATH,
+	MODELS_DIR,
+	OUTPUT_DIR,
+	PANEL_SCORE_PATH,
+	PANEL_TEST_PATH,
+	PANEL_TRAIN_PATH,
+)
+
+
+TRAIN_PATH = PANEL_TRAIN_PATH
+TEST_PATH = PANEL_TEST_PATH
+SCORE_PATH = PANEL_SCORE_PATH
+MODEL_PATH = BENFORDREGRESSION_MODEL_PATH
+MODEL_META_PATH = BENFORDREGRESSION_META_PATH
+OUTPUT_CSV_PATH = BENFORDREGRESSION_OUTPUT_CSV_PATH
+OUTPUT_PARQUET_PATH = BENFORDREGRESSION_OUTPUT_PARQUET_PATH
+
+OOV_ENCODER_VALUE = -1
+UNIFORM_1D = np.full(9, 1.0 / 9.0, dtype=np.float64)
+UNIFORM_2D = np.full(10, 1.0 / 10.0, dtype=np.float64)
+BENFORD_UNIVERSAL_1D = np.array([np.log10(1.0 + (1.0 / float(d))) for d in range(1, 10)], dtype=np.float64)
+BENFORD_UNIVERSAL_2D = np.array(
+	[
+		sum(np.log10(1.0 + (1.0 / float((10 * d1) + d2))) for d1 in range(1, 10))
+		for d2 in range(0, 10)
+	],
+	dtype=np.float64,
+)
+
+FEATURE_NAMES = [
+	"log_n_lancamentos",
+	"pct_tipo_doc_auto",
+	"media_mont_mi_z",
+	"sin_mes",
+	"cos_mes",
+	"destino_1d_enc",
+	"area_depto_enc",
+	"n_periodos_historico",
+]
+
+KEY_COLUMNS = [
+	"destino",
+	"area_depto",
+	"ano_mes",
+	"destino_1d",
+	"total_validos",
+]
+
+OUTPUT_COLUMNS = [
+	"id",
+	"emp",
+	"no_doc",
+	"tipo_doc",
+	"destino",
+	"area_depto",
+	"data_lancto",
+	"mont_mi",
+	"mont_mi_z",
+	"atipico",
+	"atipico_degree",
+	"is_new_account",
+	"avg",
+	"median",
+]
+LOAD_COLUMNS = sorted(
+	set(
+		OUTPUT_COLUMNS
+		+ [
+			"tipo_doc_hot",
+			"mont_mi_w",
+			"mont_mi_wz",
+		]
+	)
+)
+
+
+def main() -> None:
+	"""Executa o fluxo principal deste modulo."""
+	logger = get_general_logger(__file__)
+	drift_logger = get_drift_logger()
+	total_steps = 10
+
+	def _log_step(step_idx: int, step_name: str, step_start: datetime, result: str) -> None:
+		"""Executa a rotina log step da etapa."""
+		log_execution_event(
+			logger,
+			executed_file=__file__,
+			process_step=f"{step_idx}/{total_steps} - {step_name}",
+			start_time=step_start,
+			end_time=datetime.now(),
+			result=result,
+		)
+
+	with tqdm(total=total_steps, desc="Pipeline BenfordRegression", unit="etapa") as pbar:
+		step_start = datetime.now()
+		train_df, test_df, score_df = _load_panels()
+		_log_step(1, "carregar paineis", step_start, f"train={len(train_df)}; test={len(test_df)}; score={len(score_df)}")
+		pbar.update(1)
+
+		step_start = datetime.now()
+		_validate_required_columns(train_df, "painel_train")
+		_validate_required_columns(test_df, "painel_test")
+		_validate_required_columns(score_df, "painel_score")
+		_log_step(2, "validar colunas obrigatorias", step_start, "validacao_ok")
+		pbar.update(1)
+
+		step_start = datetime.now()
+		train_df = _prepare_reference_keys(train_df)
+		test_df = _prepare_reference_keys(test_df)
+		score_df = _prepare_reference_keys(score_df)
+		train_rows_total = int(len(train_df) + len(test_df))
+		_log_step(3, "preparar chaves de referencia", step_start, f"train_rows_total={train_rows_total}")
+		pbar.update(1)
+
+		step_start = datetime.now()
+		train_full = pd.concat([train_df, test_df], axis=0, ignore_index=True)
+		area_encoder, destino_1d_map = _build_label_encoders(train_full)
+		periods_map = _build_periods_history_map(train_full)
+
+		train_dataset = _build_regression_dataset(
+			train_full,
+			area_encoder=area_encoder,
+			destino_1d_map=destino_1d_map,
+			periods_map=periods_map,
+			min_lancamentos=int(BENFORDREGRESSION_MIN_LANCAMENTOS),
+			aggregate_monthly=True,
+		)
+		test_dataset = _build_regression_dataset(
+			test_df,
+			area_encoder=area_encoder,
+			destino_1d_map=destino_1d_map,
+			periods_map=periods_map,
+			min_lancamentos=int(BENFORDREGRESSION_MIN_LANCAMENTOS),
+			aggregate_monthly=True,
+		)
+
+		if len(train_dataset["X_df"]) == 0:
+			raise ValueError("Dataset de regressao de treino vazio apos filtro de min_lancamentos.")
+
+		fallback_dict = _build_fallback_dict(train_dataset["keys_df"], train_dataset["y_1d"], train_dataset["y_2d"])
+		_log_step(
+			4,
+			"construir datasets de regressao",
+			step_start,
+			(
+				f"train_groups={len(train_dataset['X_df'])}; test_groups={len(test_dataset['X_df'])}; "
+				f"train_accounts_deptos={train_dataset['keys_df'][['destino', 'area_depto']].drop_duplicates().shape[0]}; "
+				f"test_accounts_deptos={test_dataset['keys_df'][['destino', 'area_depto']].drop_duplicates().shape[0]}"
+			),
+		)
+		pbar.update(1)
+
+		step_start = datetime.now()
+		X_train = train_dataset["X_df"][FEATURE_NAMES].to_numpy(dtype=np.float64, copy=False)
+		y_train_1d = train_dataset["y_1d"]
+		y_train_2d = train_dataset["y_2d"]
+
+		X_test = test_dataset["X_df"][FEATURE_NAMES].to_numpy(dtype=np.float64, copy=False)
+		y_test_1d = test_dataset["y_1d"]
+		y_test_2d = test_dataset["y_2d"]
+
+		model_1d, model_1d_name, r2_1d_ridge, r2_1d_rf = _train_and_select(X_train, y_train_1d, X_test, y_test_1d)
+		model_2d, model_2d_name, r2_2d_ridge, r2_2d_rf = _train_and_select(X_train, y_train_2d, X_test, y_test_2d)
+
+		mad_train_1d = _compute_residual_mad(
+			model=model_1d,
+			model_name=model_1d_name,
+			X=X_train,
+			y_true=y_train_1d,
+			keys_df=train_dataset["keys_df"],
+			fallback_dict=fallback_dict,
+			test_name="1d",
+		)
+		mad_train_2d = _compute_residual_mad(
+			model=model_2d,
+			model_name=model_2d_name,
+			X=X_train,
+			y_true=y_train_2d,
+			keys_df=train_dataset["keys_df"],
+			fallback_dict=fallback_dict,
+			test_name="2d",
+		)
+
+		threshold_1d = _quantile_threshold(mad_train_1d, BENFORDREGRESSION_CONTAMINATION)
+		threshold_2d = _quantile_threshold(mad_train_2d, BENFORDREGRESSION_CONTAMINATION)
+		_log_step(
+			5,
+			"treinar modelos 1d e 2d",
+			step_start,
+			(
+				f"model_1d={model_1d_name}; model_2d={model_2d_name}; "
+				f"r2_1d_ridge={r2_1d_ridge:.6f}; r2_1d_rf={r2_1d_rf:.6f}; "
+				f"r2_2d_ridge={r2_2d_ridge:.6f}; r2_2d_rf={r2_2d_rf:.6f}; "
+				f"threshold_1d={threshold_1d:.6f}; threshold_2d={threshold_2d:.6f}"
+			),
+		)
+		pbar.update(1)
+
+		step_start = datetime.now()
+		mad_test_1d = _compute_residual_mad(
+			model=model_1d,
+			model_name=model_1d_name,
+			X=X_test,
+			y_true=y_test_1d,
+			keys_df=test_dataset["keys_df"],
+			fallback_dict=fallback_dict,
+			test_name="1d",
+		)
+		mad_test_2d = _compute_residual_mad(
+			model=model_2d,
+			model_name=model_2d_name,
+			X=X_test,
+			y_true=y_test_2d,
+			keys_df=test_dataset["keys_df"],
+			fallback_dict=fallback_dict,
+			test_name="2d",
+		)
+
+		threshold_test_calibrated_1d = _quantile_threshold(mad_test_1d, BENFORDREGRESSION_CONTAMINATION)
+		threshold_test_calibrated_2d = _quantile_threshold(mad_test_2d, BENFORDREGRESSION_CONTAMINATION)
+		threshold_delta_abs_1d = abs(threshold_1d - threshold_test_calibrated_1d)
+		threshold_delta_abs_2d = abs(threshold_2d - threshold_test_calibrated_2d)
+		threshold_delta_rel_1d = threshold_delta_abs_1d / threshold_1d if abs(threshold_1d) > 0.0 else 0.0
+		threshold_delta_rel_2d = threshold_delta_abs_2d / threshold_2d if abs(threshold_2d) > 0.0 else 0.0
+		threshold_stability_warning = bool(
+			threshold_delta_rel_1d > float(BENFORDREGRESSION_THRESHOLD_STABILITY_ALERT)
+			or threshold_delta_rel_2d > float(BENFORDREGRESSION_THRESHOLD_STABILITY_ALERT)
+		)
+		threshold_1d_train = float(threshold_1d)
+		threshold_2d_train = float(threshold_2d)
+		threshold_1d = float(threshold_test_calibrated_1d)
+		threshold_2d = float(threshold_test_calibrated_2d)
+		if threshold_stability_warning:
+			logger.warning(
+				"BenfordRegression threshold instability: "
+				"train_1d=%.6f test_1d=%.6f delta_rel_1d=%.6f | "
+				"train_2d=%.6f test_2d=%.6f delta_rel_2d=%.6f | alert=%.4f",
+				threshold_1d_train, threshold_test_calibrated_1d, threshold_delta_rel_1d,
+				threshold_2d_train, threshold_test_calibrated_2d, threshold_delta_rel_2d,
+				float(BENFORDREGRESSION_THRESHOLD_STABILITY_ALERT),
+			)
+		_log_step(
+			6,
+			"calibrar thresholds",
+			step_start,
+			(
+				f"threshold_test_calibrated_1d={threshold_test_calibrated_1d:.6f}; "
+				f"threshold_test_calibrated_2d={threshold_test_calibrated_2d:.6f}; "
+				f"delta_rel_1d={threshold_delta_rel_1d:.6f}; delta_rel_2d={threshold_delta_rel_2d:.6f}; "
+				f"threshold_stability_warning={threshold_stability_warning}"
+			),
+		)
+		pbar.update(1)
+
+		step_start = datetime.now()
+		score_groups_dataset = _build_regression_dataset(
+			score_df,
+			area_encoder=area_encoder,
+			destino_1d_map=destino_1d_map,
+			periods_map=periods_map,
+			min_lancamentos=0,
+			aggregate_monthly=False,
+		)
+		score_groups_df = _score_groups(
+			score_groups_dataset=score_groups_dataset,
+			model_1d=model_1d,
+			model_1d_name=model_1d_name,
+			model_2d=model_2d,
+			model_2d_name=model_2d_name,
+			threshold_1d=threshold_1d,
+			threshold_2d=threshold_2d,
+			fallback_dict=fallback_dict,
+		)
+		score_groups_fallback = int(score_groups_df["is_fallback"].sum()) if len(score_groups_df) > 0 else 0
+		score_groups_zero_validos = (
+			int((score_groups_dataset["keys_df"]["total_validos"] == 0).sum())
+			if len(score_groups_dataset["keys_df"]) > 0
+			else 0
+		)
+		exceedance_rate_1d = float((score_groups_df["mad_1d_norm"] > 1.0).mean()) if len(score_groups_df) > 0 else 0.0
+		exceedance_rate_2d = float((score_groups_df["mad_2d_norm"] > 1.0).mean()) if len(score_groups_df) > 0 else 0.0
+		stats_groups = _compute_degree_stats(score_groups_df["atipico_degree"].to_numpy(dtype=np.float64, copy=False))
+		_log_step(
+			7,
+			"construir dataset de score e calcular MAD",
+			step_start,
+			(
+				f"score_groups={len(score_groups_df)}; score_groups_fallback={score_groups_fallback}; "
+				f"score_groups_zero_validos={score_groups_zero_validos}; "
+				f"atipico_degree_p95={stats_groups['p95']:.6f}; atipico_degree_p99={stats_groups['p99']:.6f}"
+			),
+		)
+		pbar.update(1)
+
+		step_start = datetime.now()
+		result_df = _score_lancamentos_by_digit(
+			score_df=score_df,
+			score_groups_df=score_groups_df,
+			score_groups_dataset=score_groups_dataset,
+			model_1d=model_1d,
+			model_1d_name=model_1d_name,
+			model_2d=model_2d,
+			model_2d_name=model_2d_name,
+			threshold_1d=threshold_1d,
+			threshold_2d=threshold_2d,
+			fallback_dict=fallback_dict,
+		)
+		result_df = result_df.merge(
+			score_groups_df[["destino", "area_depto", "is_fallback", "is_new_account"]],
+			on=["destino", "area_depto"],
+			how="left",
+			validate="many_to_one",
+		)
+		score_rows_after_merge = int(len(result_df))
+		if score_rows_after_merge != int(len(score_df)):
+			raise ValueError(
+				"Integridade violada no merge de score por grupo: "
+				f"score_rows={len(score_df)}; score_rows_after_merge={score_rows_after_merge}"
+			)
+
+		result_df["atipico"] = pd.to_numeric(result_df["atipico"], errors="coerce").fillna(0).astype(np.int8)
+		result_df["atipico_degree"] = pd.to_numeric(result_df["atipico_degree"], errors="coerce").fillna(0.0)
+		result_df["is_fallback"] = result_df["is_fallback"].fillna(True).astype(bool)
+		result_df["is_new_account"] = result_df["is_new_account"].fillna(False).astype(bool)
+		_log_step(
+			8,
+			"propagar scores para lancamentos",
+			step_start,
+			f"score_rows_after_merge={score_rows_after_merge}; atipicos_antes_enriquecimento={int(result_df['atipico'].sum())}",
+		)
+		pbar.update(1)
+
+		step_start = datetime.now()
+		dict_pair_df = _load_iqr_dictionary(DICT_IQR_PATH)
+		result_df = _enrich_with_reference_stats(
+			result_df,
+			dict_pair_df,
+		)
+		anomaly_rows_before_filter = int((result_df["atipico"] == 1).sum())
+		anomaly_groups = int(score_groups_df.loc[score_groups_df["atipico"] == 1, ["destino", "area_depto"]].drop_duplicates().shape[0])
+		result_df = result_df.loc[result_df["atipico"] == 1, OUTPUT_COLUMNS].copy()
+		_log_step(9, "enriquecer referencias e filtrar", step_start, f"saida_parquet={len(result_df)}")
+		pbar.update(1)
+
+		step_start = datetime.now()
+		all_stats = _compute_degree_stats(pd.to_numeric(score_groups_df["atipico_degree"], errors="coerce").to_numpy(dtype=np.float64, copy=False))
+		anomaly_stats = _compute_degree_stats(
+			score_groups_df.loc[score_groups_df["atipico"] == 1, "atipico_degree"].to_numpy(dtype=np.float64, copy=False)
+		)
+
+		log_drift_event(
+			drift_logger,
+			executed_file=__file__,
+			model_name="benfordregression",
+			stage="score",
+			stats_all=all_stats,
+			stats_anomalies=anomaly_stats,
+			extra={
+				"threshold_1d": threshold_1d,
+				"threshold_2d": threshold_2d,
+				"score_rows": int(len(score_df)),
+				"anomaly_rows": anomaly_rows_before_filter,
+				"score_groups": int(len(score_groups_df)),
+				"score_groups_fallback": score_groups_fallback,
+			},
+		)
+
+		_persist_model(
+			model_1d=model_1d,
+			model_2d=model_2d,
+			model_1d_selected=model_1d_name,
+			model_2d_selected=model_2d_name,
+			r2_1d_ridge=r2_1d_ridge,
+			r2_1d_rf=r2_1d_rf,
+			r2_2d_ridge=r2_2d_ridge,
+			r2_2d_rf=r2_2d_rf,
+			threshold_1d=threshold_1d,
+			threshold_2d=threshold_2d,
+			threshold_test_calibrated_1d=threshold_test_calibrated_1d,
+			threshold_test_calibrated_2d=threshold_test_calibrated_2d,
+			threshold_delta_abs_1d=threshold_delta_abs_1d,
+			threshold_delta_rel_1d=threshold_delta_rel_1d,
+			threshold_delta_abs_2d=threshold_delta_abs_2d,
+			threshold_delta_rel_2d=threshold_delta_rel_2d,
+			threshold_stability_warning=threshold_stability_warning,
+			train_groups=int(len(train_dataset["X_df"])),
+			test_groups=int(len(test_dataset["X_df"])),
+			score_groups=int(len(score_groups_df)),
+			score_groups_fallback=score_groups_fallback,
+			score_groups_zero_validos=score_groups_zero_validos,
+			score_rows=int(len(score_df)),
+			score_rows_after_merge=score_rows_after_merge,
+			anomaly_rows=anomaly_rows_before_filter,
+			anomaly_groups=anomaly_groups,
+			train_rows_total=train_rows_total,
+			drift_stats_all=all_stats,
+			drift_stats_anomalies=anomaly_stats,
+			feature_names=FEATURE_NAMES,
+			area_encoder=area_encoder,
+			destino_1d_map=destino_1d_map,
+			periods_map=periods_map,
+			fallback_dict=fallback_dict,
+			exceedance_rate_1d=exceedance_rate_1d,
+			exceedance_rate_2d=exceedance_rate_2d,
+		)
+		_save_outputs(result_df)
+		_log_step(10, "persistir modelo e saidas", step_start, f"modelo={MODEL_PATH.name}; meta={MODEL_META_PATH.name}; parquet_registros={len(result_df)}")
+		pbar.update(1)
+
+	print(f"CSV salvo: {OUTPUT_CSV_PATH}")
+	print(f"Parquet salvo: {OUTPUT_PARQUET_PATH}")
+	print(f"Modelo salvo: {MODEL_PATH}")
+	print(f"Metadados salvos: {MODEL_META_PATH}")
+	print(f"Total de registros atipicos: {len(result_df):,}")
+
+
+def _load_panels() -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+	"""Carrega os paineis de treino, teste e score a partir dos caminhos configurados."""
+	for path in [TRAIN_PATH, TEST_PATH, SCORE_PATH, DICT_IQR_PATH]:
+		if not path.exists():
+			raise FileNotFoundError(f"Arquivo nao encontrado: {path}")
+	return _read_panel(TRAIN_PATH), _read_panel(TEST_PATH), _read_panel(SCORE_PATH)
+
+
+def _read_panel(path: Path) -> pd.DataFrame:
+	"""Le um painel em parquet selecionando apenas as colunas necessarias."""
+	available_columns = set(pq.ParquetFile(path).schema_arrow.names)
+	selected_columns = [column for column in LOAD_COLUMNS if column in available_columns]
+	return pd.read_parquet(path, columns=selected_columns)
+
+
+def _validate_required_columns(df: pd.DataFrame, label: str) -> None:
+	"""Valida a presenca das colunas obrigatorias no painel informado."""
+	required = ["id", "emp", "no_doc", "tipo_doc", "destino", "area_depto", "data_lancto", "tipo_doc_hot"]
+	missing = [col for col in required if col not in df.columns]
+	if missing:
+		raise KeyError(f"Colunas obrigatorias ausentes em {label}: {missing}")
+	if "mont_mi" not in df.columns and "mont_mi_w" not in df.columns:
+		raise KeyError(f"Coluna obrigatoria ausente em {label}: esperado 'mont_mi' ou 'mont_mi_w'")
+	if "mont_mi_z" not in df.columns and "mont_mi_wz" not in df.columns:
+		raise KeyError(f"Coluna obrigatoria ausente em {label}: esperado 'mont_mi_z' ou 'mont_mi_wz'")
+
+
+def _prepare_reference_keys(df: pd.DataFrame) -> pd.DataFrame:
+	"""Normaliza chaves e colunas de referencia para uso consistente no pipeline."""
+	work = df.copy()
+	work["destino"] = work["destino"].astype(str)
+	work["destino_1d"] = work["destino"].str[0]
+	work["area_depto"] = work["area_depto"].fillna("AUTO").astype(str).str.strip().replace("", "AUTO")
+	base_col = "mont_mi" if "mont_mi" in work.columns else "mont_mi_w"
+	if base_col not in work.columns:
+		raise KeyError("Coluna obrigatoria ausente para calculo monetario: mont_mi ou mont_mi_w")
+	work["mont_mi"] = pd.to_numeric(work[base_col], errors="coerce")
+	if "mont_mi_z" not in work.columns and "mont_mi_wz" in work.columns:
+		work["mont_mi_z"] = pd.to_numeric(work["mont_mi_wz"], errors="coerce")
+	if "mont_mi_z" in work.columns:
+		work["mont_mi_z"] = pd.to_numeric(work["mont_mi_z"], errors="coerce")
+	work["data_lancto"] = pd.to_datetime(work["data_lancto"], errors="coerce")
+	return work
+
+
+def _build_label_encoders(train_df: pd.DataFrame) -> tuple[dict[str, int], dict[str, int]]:
+	"""Executa a rotina build label encoders da etapa."""
+	areas = sorted(train_df["area_depto"].dropna().astype(str).unique().tolist())
+	area_encoder = {area: idx for idx, area in enumerate(areas)}
+	destino_1d_map = {str(d): (d - 1) for d in range(1, 10)}
+	return area_encoder, destino_1d_map
+
+
+def _build_periods_history_map(df: pd.DataFrame) -> dict[tuple[str, str], int]:
+	"""Executa a rotina build periods history map da etapa."""
+	work = df.loc[df["data_lancto"].notna(), ["destino", "area_depto", "data_lancto"]].copy()
+	work["ano_mes"] = work["data_lancto"].dt.to_period("M").astype(str)
+	grouped = work.groupby(["destino", "area_depto"], as_index=False, dropna=False).agg(
+		ano_mes=("ano_mes", "nunique")
+	)
+	return {
+		(str(row["destino"]), str(row["area_depto"])): int(row["ano_mes"])
+		for _, row in grouped.iterrows()
+	}
+
+
+def _extract_digits(value: float) -> tuple[int | None, int | None]:
+	"""Extrai digits."""
+	if pd.isna(value):
+		return None, None
+	try:
+		dec = Decimal(str(value))
+	except (InvalidOperation, ValueError):
+		return None, None
+	if not dec.is_finite() or dec == 0:
+		return None, None
+	if dec < 0:
+		dec = -dec
+	text = format(dec, "f")
+	text = text.replace("-", "").replace(".", "").lstrip("0")
+	if len(text) == 0:
+		return None, None
+	first = int(text[0])
+	second = int(text[1]) if len(text) > 1 else 0
+	return first, second
+
+
+def _extract_digit_frequencies(values: np.ndarray, digit_position: int) -> tuple[np.ndarray, int]:
+	"""Extrai digit frequencies."""
+	if digit_position == 1:
+		bins = np.zeros(9, dtype=np.float64)
+		for value in values:
+			d1, _ = _extract_digits(value)
+			if d1 is None:
+				continue
+			if 1 <= d1 <= 9:
+				bins[d1 - 1] += 1.0
+	elif digit_position == 2:
+		bins = np.zeros(10, dtype=np.float64)
+		for value in values:
+			_, d2 = _extract_digits(value)
+			if d2 is None:
+				continue
+			if 0 <= d2 <= 9:
+				bins[d2] += 1.0
+	else:
+		raise ValueError("digit_position deve ser 1 ou 2")
+
+	total = int(bins.sum())
+	if total <= 0:
+		return bins * 0.0, 0
+	return (bins / float(total)).astype(np.float64), total
+
+
+def _postprocess_freq(pred: np.ndarray, expected_dim: int) -> np.ndarray:
+	"""Executa a rotina postprocess freq da etapa."""
+	arr = np.asarray(pred, dtype=np.float64)
+	if arr.ndim == 1:
+		arr = arr.reshape(1, -1)
+	if arr.shape[1] != int(expected_dim):
+		raise ValueError(f"Predicao com dimensao invalida: esperado {expected_dim}, recebido {arr.shape[1]}")
+
+	arr = np.clip(arr, 0.0, 1.0)
+	row_sums = arr.sum(axis=1, keepdims=True)
+	uniform = UNIFORM_1D if expected_dim == 9 else UNIFORM_2D
+	for idx in range(arr.shape[0]):
+		if row_sums[idx, 0] <= 0.0 or not np.isfinite(row_sums[idx, 0]):
+			arr[idx, :] = uniform
+		else:
+			arr[idx, :] = arr[idx, :] / row_sums[idx, 0]
+	return arr
+
+
+def _build_regression_dataset(
+	df: pd.DataFrame,
+	*,
+	area_encoder: dict[str, int],
+	destino_1d_map: dict[str, int],
+	periods_map: dict[tuple[str, str], int],
+	min_lancamentos: int,
+	aggregate_monthly: bool,
+) -> dict[str, Any]:
+	"""Executa a rotina build regression dataset da etapa."""
+	work = df.copy()
+	work = work.loc[work["destino"].notna() & work["area_depto"].notna()]
+
+	if aggregate_monthly:
+		work = work.loc[work["data_lancto"].notna()].copy()
+		work["ano_mes"] = work["data_lancto"].dt.to_period("M").astype(str)
+		group_cols = ["destino", "area_depto", "ano_mes"]
+	else:
+		work["ano_mes"] = "score_full"
+		group_cols = ["destino", "area_depto"]
+
+	feature_rows: list[dict[str, Any]] = []
+	y_1d_list: list[np.ndarray] = []
+	y_2d_list: list[np.ndarray] = []
+	keys_rows: list[dict[str, Any]] = []
+
+	for group_key, grp in work.groupby(group_cols, sort=False):
+		if aggregate_monthly:
+			destino, area_depto, ano_mes = group_key
+		else:
+			destino, area_depto = group_key
+			ano_mes = "score_full"
+
+		mont_values = pd.to_numeric(grp["mont_mi"], errors="coerce").to_numpy(dtype=np.float64, copy=False)
+		freq_1d, total_valid_1d = _extract_digit_frequencies(mont_values, digit_position=1)
+		freq_2d, total_valid_2d = _extract_digit_frequencies(mont_values, digit_position=2)
+		total_validos = min(total_valid_1d, total_valid_2d)
+
+		if aggregate_monthly and int(min_lancamentos) > 0 and total_validos < int(min_lancamentos):
+			continue
+
+		if aggregate_monthly and total_validos == 0:
+			continue
+
+		if aggregate_monthly:
+			month_num = int(str(ano_mes).split("-")[1])
+		else:
+			month_series = grp["data_lancto"].dt.month.dropna().to_numpy(dtype=np.int64, copy=False)
+			month_num = int(np.median(month_series)) if month_series.size > 0 else 1
+
+		destino_1d = str(destino)[0] if len(str(destino)) > 0 else "0"
+		period_key = (str(destino), str(area_depto))
+
+		tipo_doc_hot_series = (
+			pd.to_numeric(grp["tipo_doc_hot"], errors="coerce")
+			if "tipo_doc_hot" in grp.columns
+			else pd.Series(0.0, index=grp.index, dtype=np.float64)
+		)
+		mont_mi_z_series = (
+			pd.to_numeric(grp["mont_mi_z"], errors="coerce")
+			if "mont_mi_z" in grp.columns
+			else pd.Series(0.0, index=grp.index, dtype=np.float64)
+		)
+
+		feature_rows.append(
+			{
+				"log_n_lancamentos": float(np.log1p(len(grp))),
+				"pct_tipo_doc_auto": float(tipo_doc_hot_series.fillna(0.0).mean()),
+				"media_mont_mi_z": float(mont_mi_z_series.fillna(0.0).mean()),
+				"sin_mes": float(np.sin((2.0 * np.pi * float(month_num)) / 12.0)),
+				"cos_mes": float(np.cos((2.0 * np.pi * float(month_num)) / 12.0)),
+				"destino_1d_enc": float(destino_1d_map.get(destino_1d, OOV_ENCODER_VALUE)),
+				"area_depto_enc": float(area_encoder.get(str(area_depto), OOV_ENCODER_VALUE)),
+				"n_periodos_historico": float(periods_map.get(period_key, 0)),
+			}
+		)
+		y_1d_list.append(freq_1d.astype(np.float64, copy=False))
+		y_2d_list.append(freq_2d.astype(np.float64, copy=False))
+		keys_rows.append(
+			{
+				"destino": str(destino),
+				"area_depto": str(area_depto),
+				"ano_mes": str(ano_mes),
+				"destino_1d": str(destino_1d),
+				"total_validos": int(total_validos),
+			}
+		)
+
+	X_df = pd.DataFrame(feature_rows, columns=FEATURE_NAMES)
+	keys_df = pd.DataFrame(keys_rows, columns=KEY_COLUMNS)
+	y_1d = np.vstack(y_1d_list).astype(np.float64, copy=False) if y_1d_list else np.empty((0, 9), dtype=np.float64)
+	y_2d = np.vstack(y_2d_list).astype(np.float64, copy=False) if y_2d_list else np.empty((0, 10), dtype=np.float64)
+	return {
+		"X_df": X_df,
+		"y_1d": y_1d,
+		"y_2d": y_2d,
+		"keys_df": keys_df,
+	}
+
+
+def _train_and_select(
+	X_train: np.ndarray,
+	y_train: np.ndarray,
+	X_test: np.ndarray,
+	y_test: np.ndarray,
+) -> tuple[Ridge | RandomForestRegressor | None, str, float, float]:
+	"""Treina and select."""
+	ridge = Ridge(alpha=float(BENFORDREGRESSION_RIDGE_ALPHA), fit_intercept=True)
+	rf = RandomForestRegressor(
+		n_estimators=int(BENFORDREGRESSION_RF_N_ESTIMATORS),
+		max_depth=int(BENFORDREGRESSION_RF_MAX_DEPTH),
+		min_samples_leaf=int(BENFORDREGRESSION_RF_MIN_SAMPLES_LEAF),
+		random_state=int(BENFORDREGRESSION_RANDOM_STATE),
+		n_jobs=-1,
+	)
+
+	ridge.fit(X_train, y_train)
+	rf.fit(X_train, y_train)
+
+	if X_test.shape[0] == 0 or y_test.shape[0] == 0:
+		r2_ridge = -1.0
+		r2_rf = -1.0
+	else:
+		pred_ridge = _postprocess_freq(ridge.predict(X_test), expected_dim=y_train.shape[1])
+		pred_rf = _postprocess_freq(rf.predict(X_test), expected_dim=y_train.shape[1])
+		r2_ridge = float(r2_score(y_test, pred_ridge, multioutput="uniform_average"))
+		r2_rf = float(r2_score(y_test, pred_rf, multioutput="uniform_average"))
+
+	if r2_rf >= r2_ridge and r2_rf >= 0.0:
+		return rf, "random_forest", r2_ridge, r2_rf
+	if r2_ridge > r2_rf and r2_ridge >= 0.0:
+		return ridge, "ridge", r2_ridge, r2_rf
+	return None, "fallback_mean", r2_ridge, r2_rf
+
+
+def _predict_fallback_freq(
+	*,
+	destino: str,
+	area_depto: str,
+	destino_1d: str,
+	fallback_dict: dict[str, Any],
+	test_name: str,
+) -> np.ndarray:
+	"""Gera frequencias de fallback para grupos sem regressao aplicavel."""
+	key = f"{destino}|{area_depto}"
+	if key in fallback_dict["account_dept"]:
+		return np.asarray(fallback_dict["account_dept"][key][test_name], dtype=np.float64)
+	if destino_1d in fallback_dict["destino_1d"]:
+		return np.asarray(fallback_dict["destino_1d"][destino_1d][test_name], dtype=np.float64)
+	return np.asarray(fallback_dict["global"][test_name], dtype=np.float64)
+
+
+def _compute_residual_mad(
+	*,
+	model: Ridge | RandomForestRegressor | None,
+	model_name: str,
+	X: np.ndarray,
+	y_true: np.ndarray,
+	keys_df: pd.DataFrame,
+	fallback_dict: dict[str, Any],
+	test_name: str,
+) -> np.ndarray:
+	"""Executa a rotina compute residual mad da etapa."""
+	if y_true.shape[0] == 0:
+		return np.empty((0,), dtype=np.float64)
+
+	if model is not None and model_name in {"ridge", "random_forest"}:
+		y_pred = _postprocess_freq(model.predict(X), expected_dim=y_true.shape[1])
+	else:
+		pred_rows = []
+		for _, row in keys_df.iterrows():
+			pred_rows.append(
+				_predict_fallback_freq(
+					destino=str(row["destino"]),
+					area_depto=str(row["area_depto"]),
+					destino_1d=str(row["destino_1d"]),
+					fallback_dict=fallback_dict,
+					test_name=test_name,
+				)
+			)
+		y_pred = np.vstack(pred_rows).astype(np.float64, copy=False) if pred_rows else np.empty_like(y_true)
+
+	return np.mean(np.abs(y_true - y_pred), axis=1).astype(np.float64, copy=False)
+
+
+def _quantile_threshold(values: np.ndarray, contamination: float) -> float:
+	"""Calcula o limiar pelo quantil informado sobre os scores validos."""
+	arr = np.asarray(values, dtype=np.float64)
+	arr = arr[np.isfinite(arr)]
+	if arr.size == 0:
+		return 0.0
+	q = min(max(1.0 - float(contamination), 0.0), 1.0)
+	return float(np.quantile(arr, q=q))
+
+
+def _build_fallback_dict(keys_df: pd.DataFrame, y_1d: np.ndarray, y_2d: np.ndarray) -> dict[str, Any]:
+	"""Constroi o dicionario de fallback para grupos sem historico suficiente."""
+	work = keys_df.copy()
+	work["freq_1d"] = pd.Series(
+		[y_1d[idx, :].astype(np.float64, copy=False) for idx in range(len(work))],
+		index=work.index,
+		dtype=object,
+	)
+	work["freq_2d"] = pd.Series(
+		[y_2d[idx, :].astype(np.float64, copy=False) for idx in range(len(work))],
+		index=work.index,
+		dtype=object,
+	)
+
+	account_dept: dict[str, dict[str, list[float]]] = {}
+	for (destino, area_depto), grp in work.groupby(["destino", "area_depto"], sort=False):
+		freq_1d_mean = np.mean(np.vstack(grp["freq_1d"].tolist()), axis=0)
+		freq_2d_mean = np.mean(np.vstack(grp["freq_2d"].tolist()), axis=0)
+		freq_1d_mean = _postprocess_freq(freq_1d_mean.reshape(1, -1), expected_dim=9)[0]
+		freq_2d_mean = _postprocess_freq(freq_2d_mean.reshape(1, -1), expected_dim=10)[0]
+		account_dept[f"{destino}|{area_depto}"] = {
+			"1d": freq_1d_mean.astype(np.float64).tolist(),
+			"2d": freq_2d_mean.astype(np.float64).tolist(),
+		}
+
+	destino_1d_dict: dict[str, dict[str, list[float]]] = {}
+	for destino_1d, grp in work.groupby("destino_1d", sort=False):
+		freq_1d_mean = np.mean(np.vstack(grp["freq_1d"].tolist()), axis=0)
+		freq_2d_mean = np.mean(np.vstack(grp["freq_2d"].tolist()), axis=0)
+		freq_1d_mean = _postprocess_freq(freq_1d_mean.reshape(1, -1), expected_dim=9)[0]
+		freq_2d_mean = _postprocess_freq(freq_2d_mean.reshape(1, -1), expected_dim=10)[0]
+		destino_1d_dict[str(destino_1d)] = {
+			"1d": freq_1d_mean.astype(np.float64).tolist(),
+			"2d": freq_2d_mean.astype(np.float64).tolist(),
+		}
+
+	return {
+		"account_dept": account_dept,
+		"destino_1d": destino_1d_dict,
+		"global": {
+			"1d": BENFORD_UNIVERSAL_1D.astype(np.float64).tolist(),
+			"2d": BENFORD_UNIVERSAL_2D.astype(np.float64).tolist(),
+		},
+	}
+
+
+def _score_groups(
+	*,
+	score_groups_dataset: dict[str, Any],
+	model_1d: Any | None,
+	model_1d_name: str,
+	model_2d: Any | None,
+	model_2d_name: str,
+	threshold_1d: float,
+	threshold_2d: float,
+	fallback_dict: dict[str, Any],
+) -> pd.DataFrame:
+	"""Pontua groups."""
+	if len(score_groups_dataset["X_df"]) == 0:
+		return pd.DataFrame(
+			columns=[
+				"destino",
+				"area_depto",
+				"atipico",
+				"atipico_degree",
+				"mad_1d",
+				"mad_2d",
+				"mad_1d_norm",
+				"mad_2d_norm",
+				"is_fallback",
+				"is_new_account",
+			]
+		)
+
+	X_score = score_groups_dataset["X_df"][FEATURE_NAMES].to_numpy(dtype=np.float64, copy=False)
+	keys_df = score_groups_dataset["keys_df"].reset_index(drop=True)
+	y_obs_1d = score_groups_dataset["y_1d"]
+	y_obs_2d = score_groups_dataset["y_2d"]
+
+	pred_1d_model = None
+	if model_1d is not None and model_1d_name in {"ridge", "random_forest"}:
+		pred_1d_model = _postprocess_freq(model_1d.predict(X_score), expected_dim=9)
+
+	pred_2d_model = None
+	if model_2d is not None and model_2d_name in {"ridge", "random_forest"}:
+		pred_2d_model = _postprocess_freq(model_2d.predict(X_score), expected_dim=10)
+
+	rows: list[dict[str, Any]] = []
+	for idx in range(len(keys_df)):
+		row = keys_df.iloc[idx]
+		destino = str(row["destino"])
+		area_depto = str(row["area_depto"])
+		destino_1d = str(row["destino_1d"])
+		total_validos = int(row["total_validos"])
+		fallback_available_for_key = f"{destino}|{area_depto}" in fallback_dict["account_dept"]
+		is_new_account = bool(not fallback_available_for_key)
+
+		if total_validos == 0:
+			rows.append(
+				{
+					"destino": destino,
+					"area_depto": area_depto,
+					"atipico": 0,
+					"atipico_degree": 0.0,
+					"mad_1d": 0.0,
+					"mad_2d": 0.0,
+					"mad_1d_norm": 0.0,
+					"mad_2d_norm": 0.0,
+					"is_fallback": True,
+					"is_new_account": is_new_account,
+				}
+			)
+			continue
+
+		use_fallback_1d = pred_1d_model is None
+		use_fallback_2d = pred_2d_model is None
+
+		if use_fallback_1d:
+			pred_1d = _predict_fallback_freq(
+				destino=destino,
+				area_depto=area_depto,
+				destino_1d=destino_1d,
+				fallback_dict=fallback_dict,
+				test_name="1d",
+			)
+		else:
+			pred_1d = pred_1d_model[idx, :]
+
+		if use_fallback_2d:
+			pred_2d = _predict_fallback_freq(
+				destino=destino,
+				area_depto=area_depto,
+				destino_1d=destino_1d,
+				fallback_dict=fallback_dict,
+				test_name="2d",
+			)
+		else:
+			pred_2d = pred_2d_model[idx, :]
+
+		obs_1d = y_obs_1d[idx, :]
+		obs_2d = y_obs_2d[idx, :]
+		mad_1d = float(np.mean(np.abs(obs_1d - pred_1d)))
+		mad_2d = float(np.mean(np.abs(obs_2d - pred_2d)))
+		mad_1d_norm = mad_1d / max(float(threshold_1d), 1e-12)
+		mad_2d_norm = mad_2d / max(float(threshold_2d), 1e-12)
+		atipico_degree = (mad_1d_norm + mad_2d_norm) / 2.0
+		atipico = int(atipico_degree > 1.0)
+
+		rows.append(
+			{
+				"destino": destino,
+				"area_depto": area_depto,
+				"atipico": atipico,
+				"atipico_degree": float(atipico_degree),
+				"mad_1d": mad_1d,
+				"mad_2d": mad_2d,
+				"mad_1d_norm": float(mad_1d_norm),
+				"mad_2d_norm": float(mad_2d_norm),
+				"is_fallback": bool(use_fallback_1d or use_fallback_2d),
+				"is_new_account": is_new_account,
+			}
+		)
+
+	return pd.DataFrame(rows)
+
+
+def _identify_excess_bins(
+	obs: np.ndarray,
+	pred: np.ndarray,
+) -> set[int]:
+	"""Retorna os índices das bins onde a frequência observada excede a prevista."""
+	return {int(i) for i in range(len(obs)) if obs[i] > pred[i]}
+
+
+def _score_lancamentos_by_digit(
+	*,
+	score_df: pd.DataFrame,
+	score_groups_df: pd.DataFrame,
+	score_groups_dataset: dict[str, Any],
+	model_1d: Any | None,
+	model_1d_name: str,
+	model_2d: Any | None,
+	model_2d_name: str,
+	threshold_1d: float,
+	threshold_2d: float,
+	fallback_dict: dict[str, Any],
+) -> pd.DataFrame:
+	"""Marca atipico=1 apenas em lançamentos cujo dígito cai em bin com excesso."""
+	work = score_df.copy()
+	work["atipico"] = np.zeros(len(work), dtype=np.int8)
+	work["atipico_degree"] = np.zeros(len(work), dtype=np.float64)
+
+	if len(score_groups_df) == 0 or len(score_groups_dataset.get("keys_df", [])) == 0:
+		return work
+
+	keys_df = score_groups_dataset["keys_df"].reset_index(drop=True)
+	X_df = score_groups_dataset["X_df"]
+	y_obs_1d = score_groups_dataset["y_1d"]
+	y_obs_2d = score_groups_dataset["y_2d"]
+	X_score = X_df[FEATURE_NAMES].to_numpy(dtype=np.float64, copy=False) if len(X_df) > 0 else np.empty((0, len(FEATURE_NAMES)), dtype=np.float64)
+
+	pred_1d_model = None
+	if model_1d is not None and model_1d_name in {"ridge", "random_forest"} and X_score.shape[0] > 0:
+		pred_1d_model = _postprocess_freq(model_1d.predict(X_score), expected_dim=9)
+
+	pred_2d_model = None
+	if model_2d is not None and model_2d_name in {"ridge", "random_forest"} and X_score.shape[0] > 0:
+		pred_2d_model = _postprocess_freq(model_2d.predict(X_score), expected_dim=10)
+
+	atypical_groups = score_groups_df.loc[
+		pd.to_numeric(score_groups_df["atipico_degree"], errors="coerce").fillna(0.0) > 1.0,
+		["destino", "area_depto", "atipico_degree"],
+	].copy()
+	if atypical_groups.empty:
+		return work
+
+	for _, grp_row in atypical_groups.iterrows():
+		destino = str(grp_row["destino"])
+		area_depto = str(grp_row["area_depto"])
+		group_degree = float(grp_row["atipico_degree"])
+
+		key_match = keys_df.index[(keys_df["destino"].astype(str) == destino) & (keys_df["area_depto"].astype(str) == area_depto)]
+		if key_match.empty:
+			continue
+		idx = int(key_match[0])
+
+		destino_1d = str(keys_df.iloc[idx]["destino_1d"])
+		obs_1d = np.asarray(y_obs_1d[idx, :], dtype=np.float64)
+		obs_2d = np.asarray(y_obs_2d[idx, :], dtype=np.float64)
+
+		if pred_1d_model is None:
+			pred_1d = _predict_fallback_freq(
+				destino=destino,
+				area_depto=area_depto,
+				destino_1d=destino_1d,
+				fallback_dict=fallback_dict,
+				test_name="1d",
+			)
+		else:
+			pred_1d = np.asarray(pred_1d_model[idx, :], dtype=np.float64)
+
+		if pred_2d_model is None:
+			pred_2d = _predict_fallback_freq(
+				destino=destino,
+				area_depto=area_depto,
+				destino_1d=destino_1d,
+				fallback_dict=fallback_dict,
+				test_name="2d",
+			)
+		else:
+			pred_2d = np.asarray(pred_2d_model[idx, :], dtype=np.float64)
+
+		excess_bins_1d = _identify_excess_bins(obs_1d, pred_1d)
+		excess_bins_2d = _identify_excess_bins(obs_2d, pred_2d)
+
+		grp_mask = (work["destino"].astype(str) == destino) & (work["area_depto"].astype(str) == area_depto)
+		grp_idx = work.index[grp_mask]
+		if len(grp_idx) == 0:
+			continue
+
+		for row_idx in grp_idx:
+			value = pd.to_numeric(work.at[row_idx, "mont_mi"], errors="coerce")
+			d1, d2 = _extract_digits(value)
+			in_excess_1d = d1 is not None and (int(d1) - 1) in excess_bins_1d
+			in_excess_2d = d2 is not None and int(d2) in excess_bins_2d
+			if in_excess_1d or in_excess_2d:
+				work.at[row_idx, "atipico"] = np.int8(1)
+				work.at[row_idx, "atipico_degree"] = float(group_degree)
+
+	return work
+
+
+def _compute_degree_stats(values: np.ndarray) -> dict[str, float]:
+	"""Calcula estatisticas descritivas dos scores de anomalia."""
+	arr = np.asarray(values, dtype=np.float64)
+	arr = arr[np.isfinite(arr)]
+	if arr.size == 0:
+		return {
+			"count": 0.0,
+			"mean": 0.0,
+			"std": 0.0,
+			"p50": 0.0,
+			"p90": 0.0,
+			"p95": 0.0,
+			"p99": 0.0,
+			"max": 0.0,
+		}
+	percentiles = np.percentile(arr, [50, 90, 95, 99])
+	return {
+		"count": float(arr.size),
+		"mean": float(arr.mean()),
+		"std": float(arr.std(ddof=0)),
+		"p50": float(percentiles[0]),
+		"p90": float(percentiles[1]),
+		"p95": float(percentiles[2]),
+		"p99": float(percentiles[3]),
+		"max": float(arr.max()),
+	}
+
+
+def _load_iqr_dictionary(path: Path) -> pd.DataFrame:
+	"""Carrega e valida o dicionario IQR usado para enriquecimento de referencia."""
+	with open(path, "r", encoding="utf-8-sig") as fp:
+		payload = json.load(fp)
+
+	dict_pair_df = pd.DataFrame(payload.get("rows", []))
+
+	required_pair = ["destino", "area_depto", "avg", "median"]
+	missing_pair = [col for col in required_pair if col not in dict_pair_df.columns]
+	if missing_pair:
+		raise KeyError(f"Colunas obrigatorias ausentes no dict_iqr nivel par: {missing_pair}")
+
+	dict_pair_df = dict_pair_df[["destino", "area_depto", "avg", "median"]].copy()
+	dict_pair_df["destino"] = dict_pair_df["destino"].astype(str)
+	dict_pair_df["area_depto"] = dict_pair_df["area_depto"].astype(str)
+	for col in ["avg", "median"]:
+		dict_pair_df[col] = pd.to_numeric(dict_pair_df[col], errors="coerce")
+	if dict_pair_df["median"].isna().all():
+		raise ValueError("Dicionario IQR invalido: coluna 'median' sem valores validos")
+	return dict_pair_df
+
+
+def _enrich_with_reference_stats(
+	result_df: pd.DataFrame,
+	dict_pair_df: pd.DataFrame,
+) -> pd.DataFrame:
+	"""Enriquece os resultados com estatisticas de referencia por destino e area_depto."""
+	pair_stats = dict_pair_df.rename(columns={"avg": "avg_pair", "median": "median_pair"})
+
+	enriched = result_df.merge(
+		pair_stats,
+		on=["destino", "area_depto"],
+		how="left",
+		validate="many_to_one",
+	)
+	enriched["avg"] = enriched["avg_pair"]
+	enriched["median"] = enriched["median_pair"]
+	return enriched
+
+
+def _persist_model(
+	*,
+	model_1d: Ridge | RandomForestRegressor | None,
+	model_2d: Ridge | RandomForestRegressor | None,
+	model_1d_selected: str,
+	model_2d_selected: str,
+	r2_1d_ridge: float,
+	r2_1d_rf: float,
+	r2_2d_ridge: float,
+	r2_2d_rf: float,
+	threshold_1d: float,
+	threshold_2d: float,
+	threshold_test_calibrated_1d: float,
+	threshold_test_calibrated_2d: float,
+	threshold_delta_abs_1d: float,
+	threshold_delta_rel_1d: float,
+	threshold_delta_abs_2d: float,
+	threshold_delta_rel_2d: float,
+	threshold_stability_warning: bool,
+	train_groups: int,
+	test_groups: int,
+	score_groups: int,
+	score_groups_fallback: int,
+	score_groups_zero_validos: int,
+	score_rows: int,
+	score_rows_after_merge: int,
+	anomaly_rows: int,
+	anomaly_groups: int,
+	train_rows_total: int,
+	drift_stats_all: dict[str, float],
+	drift_stats_anomalies: dict[str, float],
+	feature_names: list[str],
+	area_encoder: dict[str, int],
+	destino_1d_map: dict[str, int],
+	periods_map: dict[tuple[str, str], int],
+	fallback_dict: dict[str, Any],
+	exceedance_rate_1d: float,
+	exceedance_rate_2d: float,
+) -> None:
+	"""Persiste o modelo treinado e os metadados de execucao."""
+	MODELS_DIR.mkdir(parents=True, exist_ok=True)
+	payload = {
+		"model_1d": model_1d,
+		"model_2d": model_2d,
+		"model_1d_selected": model_1d_selected,
+		"model_2d_selected": model_2d_selected,
+		"threshold_1d": threshold_1d,
+		"threshold_2d": threshold_2d,
+		"threshold_combined": 1.0,
+		"feature_names": feature_names,
+		"area_encoder": area_encoder,
+		"destino_1d_map": destino_1d_map,
+		"periods_map": {f"{k[0]}|{k[1]}": int(v) for k, v in periods_map.items()},
+		"fallback_dict": fallback_dict,
+		"benford_universal_1d": BENFORD_UNIVERSAL_1D.astype(np.float64).tolist(),
+		"benford_universal_2d": BENFORD_UNIVERSAL_2D.astype(np.float64).tolist(),
+	}
+	joblib.dump(payload, MODEL_PATH, compress="lz4")  # type: ignore[arg-type]
+
+	meta = {
+		"model_type": "BenfordRegression",
+		"created_at": datetime.now().isoformat(timespec="seconds"),
+		"input_files": {
+			"train": str(TRAIN_PATH),
+			"test": str(TEST_PATH),
+			"score": str(SCORE_PATH),
+			"dict_iqr": str(DICT_IQR_PATH),
+		},
+		"output_files": {
+			"model": str(MODEL_PATH),
+			"meta": str(MODEL_META_PATH),
+			"csv": str(OUTPUT_CSV_PATH),
+			"parquet": str(OUTPUT_PARQUET_PATH),
+		},
+		"parameters": {
+			"contamination": BENFORDREGRESSION_CONTAMINATION,
+			"min_lancamentos": BENFORDREGRESSION_MIN_LANCAMENTOS,
+			"ridge_alpha": BENFORDREGRESSION_RIDGE_ALPHA,
+			"rf_n_estimators": BENFORDREGRESSION_RF_N_ESTIMATORS,
+			"rf_max_depth": BENFORDREGRESSION_RF_MAX_DEPTH,
+			"rf_min_samples_leaf": BENFORDREGRESSION_RF_MIN_SAMPLES_LEAF,
+		},
+		"model_1d_selected": model_1d_selected,
+		"model_2d_selected": model_2d_selected,
+		"r2_1d_ridge": r2_1d_ridge,
+		"r2_1d_rf": r2_1d_rf,
+		"r2_2d_ridge": r2_2d_ridge,
+		"r2_2d_rf": r2_2d_rf,
+		"threshold_1d": threshold_1d,
+		"threshold_2d": threshold_2d,
+		"threshold_test_calibrated_1d": threshold_test_calibrated_1d,
+		"threshold_test_calibrated_2d": threshold_test_calibrated_2d,
+		"threshold_delta_abs_1d": threshold_delta_abs_1d,
+		"threshold_delta_rel_1d": threshold_delta_rel_1d,
+		"threshold_delta_abs_2d": threshold_delta_abs_2d,
+		"threshold_delta_rel_2d": threshold_delta_rel_2d,
+		"threshold_stability_warning": bool(threshold_stability_warning),
+		"train_groups": int(train_groups),
+		"test_groups": int(test_groups),
+		"score_groups": int(score_groups),
+		"score_groups_fallback": int(score_groups_fallback),
+		"score_groups_zero_validos": int(score_groups_zero_validos),
+		"score_rows": int(score_rows),
+		"score_rows_after_merge": int(score_rows_after_merge),
+		"anomaly_rows": int(anomaly_rows),
+		"anomaly_groups": int(anomaly_groups),
+		"train_rows_total": int(train_rows_total),
+		"drift_stats_all": drift_stats_all,
+		"drift_stats_anomalies": drift_stats_anomalies,
+		"scoring_granularity": "por_lancamento_digito_em_bin_excesso",
+		"score_combination": "mean(mad_1d_norm, mad_2d_norm)",
+		"freq_postprocessing": "clip[0,1]_renormalize_row_uniform_on_non_positive_or_non_finite_sum",
+		"threshold_combined": 1.0,
+		"feature_names": feature_names,
+		"benford_universal_1d": BENFORD_UNIVERSAL_1D.astype(np.float64).tolist(),
+		"benford_universal_2d": BENFORD_UNIVERSAL_2D.astype(np.float64).tolist(),
+		"exceedance_rate_1d": float(exceedance_rate_1d),
+		"exceedance_rate_2d": float(exceedance_rate_2d),
+		"exceedance_note": (
+			"Se exceedance_rate_1d >> exceedance_rate_2d, pode indicar splitting de valores "
+			"mais do que ruido geral de distribuicao"
+		),
+		"scoring_note": "atipico=1 apenas para lancamentos cujo 1o ou 2o digito cai em bin com frequencia observada > prevista dentro de grupo atipico",
+	}
+
+	with open(MODEL_META_PATH, "w", encoding="utf-8") as fp:
+		json.dump(meta, fp, ensure_ascii=True, indent=2)
+
+
+def _save_outputs(df: pd.DataFrame) -> None:
+	"""Salva os resultados finais em parquet e csv."""
+	OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+	_save_parquet(df, OUTPUT_PARQUET_PATH)
+	_save_csv_brl(df, OUTPUT_CSV_PATH)
+
+
+def _save_parquet(df: pd.DataFrame, path: Path) -> None:
+	"""Salva o dataframe em arquivo parquet com compressao."""
+	table = pa.Table.from_pandas(df, preserve_index=False)
+	pq.write_table(table, path, compression="snappy")
+
+
+def _save_csv_brl(df: pd.DataFrame, path: Path) -> None:
+	"""Salva o dataframe em CSV no padrao brasileiro."""
+	csv_df = df.copy()
+	csv_df["data_lancto"] = pd.to_datetime(csv_df["data_lancto"], errors="coerce").dt.strftime("%d/%m/%Y")
+	fixed_format_columns = {"mont_mi", "mont_mi_z", "atipico_degree", "avg", "median"}
+	shap_columns = [col for col in csv_df.columns if col.lower().startswith("shap")]
+	columns_to_format = [
+		col for col in csv_df.columns if col in fixed_format_columns or col in shap_columns
+	]
+	for col in columns_to_format:
+		csv_df[col] = _format_brl_series(csv_df[col])
+	csv_df.to_csv(path, sep=";", encoding="utf-8", index=False)
+
+
+if __name__ == "__main__":
+	main()
+
+

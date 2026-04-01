@@ -166,6 +166,7 @@ layout = dbc.Container([
 
 def get_overview_figures(agg_freq: str = "D", hide_sarima: bool = False):
     # Load Base Data for Total Records and Total Value
+    """Obtem overview figures."""
     df_base = data_loader.load_base_data()
     
     if df_base.empty:
@@ -201,6 +202,7 @@ def get_overview_figures(agg_freq: str = "D", hide_sarima: bool = False):
         # Recalculate model_count BEFORE using the data
         if 'detected_by' in df_ensemble.columns:
             def count_models(x):
+                """Executa count models."""
                 if pd.isna(x) or not str(x).strip(): return 0
                 return len([m.strip() for m in str(x).split(',') if m.strip()])
             df_ensemble['model_count'] = df_ensemble['detected_by'].apply(count_models)
@@ -260,6 +262,7 @@ def get_overview_figures(agg_freq: str = "D", hide_sarima: bool = False):
                 table_data = consensus_df[available_cols].to_dict('records') if available_cols else []
 
     def format_currency_millions(val):
+        """Formata currency millions."""
         val_mi = val / 1_000_000
         return f"R$ {val_mi:,.2f} Mi".replace(",", "X").replace(".", ",").replace("X", ".")
 
@@ -290,6 +293,7 @@ def get_overview_figures(agg_freq: str = "D", hide_sarima: bool = False):
 
     # Graph 2: Time Series (From Ensemble)
     def build_time_series(freq: str):
+        """Constroi time series."""
         if anomalies.empty:
             fig_empty = go.Figure()
             fig_empty.update_layout(title="Sem dados temporais de anomalias", template=config.PLOTLY_TEMPLATE, title_font_size=16, height=360)
@@ -358,6 +362,7 @@ def get_overview_figures(agg_freq: str = "D", hide_sarima: bool = False):
     }
 
     def build_benford_fig(df_benford, label, title, x_title):
+        """Constroi benford fig."""
         fig = go.Figure()
         data = df_benford[df_benford['label'] == label]
         if data.empty:
@@ -437,5 +442,6 @@ def get_overview_figures(agg_freq: str = "D", hide_sarima: bool = False):
      Input("hide-sarima-checkbox", "value")]
 )
 def update_overview(_, agg_freq, hide_sarima):
+    """Atualiza overview."""
     hide_sarima_flag = "hide" in (hide_sarima or [])
     return get_overview_figures(agg_freq or "D", hide_sarima_flag)

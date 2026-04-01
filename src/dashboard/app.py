@@ -94,6 +94,7 @@ app.layout = html.Div([dcc.Location(id="url"), sidebar, content])
 
 @app.callback(Output("page-content", "children"), [Input("url", "pathname")])
 def render_page_content(pathname):
+    """Executa render page content."""
     if pathname == "/":
         return tab1_overview.layout
     elif pathname == "/iso_forest":

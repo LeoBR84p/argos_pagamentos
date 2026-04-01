@@ -56,6 +56,7 @@ layout = dbc.Container([
 
 
 def get_tcn_figures():
+    """Obtem tcn figures."""
     df = data_loader.get_model_data(MODEL_NAME)
     
     if df.empty:
@@ -150,4 +151,5 @@ def get_tcn_figures():
     [Input("tcn-dummy", "children")]
 )
 def update_tcn_view(_):
+    """Atualiza tcn view."""
     return get_tcn_figures()

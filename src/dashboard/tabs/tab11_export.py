@@ -1,6 +1,7 @@
 ﻿from dash import dcc, html, callback, Input, Output, State, no_update
 import dash_bootstrap_components as dbc
 import pandas as pd
+from helpers import _format_brl_series
 import os
 import tempfile
 import base64
@@ -58,8 +59,22 @@ def export_csv(n_clicks):
     df = data_loader.load_data()
     if df.empty:
         return None
-        
-    return dcc.send_data_frame(df.to_csv, "anomalias_export.csv", index=False, sep=';', decimal=',')
+
+    csv_df = _to_brazilian_csv_frame(df)
+    return dcc.send_data_frame(csv_df.to_csv, "anomalias_export.csv", index=False, sep=';')
+
+
+def _to_brazilian_csv_frame(df: pd.DataFrame) -> pd.DataFrame:
+    """Aplica formatação brasileira nas colunas numéricas-alvo para exportação CSV."""
+    out = df.copy()
+    fixed_format_columns = {"mont_mi", "avg", "median", "atipico_degree"}
+    shap_columns = [col for col in out.columns if col.lower().startswith("shap")]
+    columns_to_format = [
+        col for col in out.columns if col in fixed_format_columns or col in shap_columns
+    ]
+    for col in columns_to_format:
+        out[col] = _format_brl_series(out[col])
+    return out
 
 def generate_pdf_thread():
     global pdf_progress
@@ -232,3 +247,4 @@ def update_progress(n):
         
     else:
         return percent, f"{percent}%", message, None, False, True, {"display": "block"}
+

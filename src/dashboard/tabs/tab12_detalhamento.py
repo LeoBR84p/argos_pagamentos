@@ -7,6 +7,7 @@ import json
 
 # --- Data Loading ---
 def load_data():
+    """Carrega data."""
     base_path = 'input/basepagamentos.csv'
     ensemble_path = 'output/ensemble_pagamentos_anomalias.csv'
     
@@ -129,12 +130,14 @@ layout = dbc.Container([
     Input('url', 'pathname') # Trigger on page load/nav
 )
 def update_table(pathname):
+    """Atualiza table."""
     if df_ensemble.empty:
         return dbc.Alert("Dados de atipicidades não encontrados.", color="danger")
     
     # Calculate model_count from detected_by; exibir apenas atipicidades detectadas por >= 3 modelos
     if 'detected_by' in df_ensemble.columns:
         def count_models(x):
+            """Executa count models."""
             if pd.isna(x) or not str(x).strip():
                 return 0
             return len([m.strip() for m in str(x).split(',') if m.strip()])
@@ -243,6 +246,7 @@ def update_table(pathname):
     prevent_initial_call=True
 )
 def toggle_modal(n_clicks_detalhes, n_clicks_close, is_open):
+    """Executa toggle modal."""
     ctx = dash.callback_context
     if not ctx.triggered:
         return is_open, dash.no_update

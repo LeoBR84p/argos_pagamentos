@@ -1,0 +1,162 @@
+﻿# doc_model_hbos.md
+
+Última versão em: 29/03/2026
+
+## 1. Identificação
+
+- **Arquivo:** src/models/_hbos.py
+- **Tipo:** Detector de anomalia por histograma univariado (HBOS)
+- **Posicao no ensemble:** votante 7 de 15 elegiveis (catálogo com 16 modelos; Benford padrão e check estrutural)
+- **Execução típica:** 3 min - calculado pelo log/pipeline_log.jsonl da ultima execução completa (inicio da etapa 1/10 ate fim da etapa 10/10) - AMD Ryzen 5 5600U (6 nucleos e 12 threads), 16 GB de memoria RAM DDR4 de 3200 MHz, placa de video integrada AMD Radeon Graphics e SSD de 238 GB, rodando sistema operacional de 64 bits
+
+## 2. Objetivo
+
+Detectar outliers por baixa densidade marginal em features escalares selecionadas, com alta eficiencia computacional.
+
+## 3. Fundamentação teórica
+
+HBOS constroi histogramas por feature e combina scores de raridade marginal. No pipeline, a saída usa decision_function e threshold do modelo.
+
+- atipico_degree = decision_function(x)
+- atipico = 1 quando atipico_degree > threshold_train_model
+
+**Referências (ABNT):**
+
+- PYOD DEVELOPERS. pyod.models.hbos.HBOS. PyOD Documentation, 2025. Disponivel em: <https://pyod.readthedocs.io/en/latest/pyod.models.html#pyod.models.hbos.HBOS>. Acesso em: 15 mar. 2026.
+- GOLDSTEIN, Markus; DENGEL, Andreas. Histogram-based Outlier Score (HBOS): A fast unsupervised anomaly detection algorithm. 2012.
+
+### 3.1 Intuição e Modelo Matemático (Didático)
+
+HBOS aproxima densidade total assumindo independencia entre features. Ele transforma cada variavel em um histograma e interpreta bins pouco povoados como raros.
+
+Para cada feature $j$, estima-se uma densidade por bin $\hat{f}_j(x_j)$. O score de anomalia combina os termos marginais, tipicamente em escala logaritmica:
+$$
+score(x)\propto -\sum_j \log\big(\hat{f}_j(x_j)+\epsilon\big)
+$$
+Logo, quanto menor a densidade marginal observada, maior o score final.
+
+Intuição: e um modelo simples e muito rápido. Funciona bem quando a raridade de cada variavel, isoladamente, ja explica parte relevante da anomalia.
+
+## 4. Adaptações para o contexto BNDES
+
+1. Usa 4 features escalares dedicadas ao HBOS (sem embeddings).
+2. Exclui sin_data/cos_data/e_primeiro por racional documentado no código.
+3. Controle de bins efetivos e warning de faixa fora de [HBOS_MIN_BINS, HBOS_MAX_BINS].
+4. Enriquecimento final com avg/median via dict_iqr.
+
+## 5. Premissas adotadas
+
+1. Distribuições marginais das 4 features retidas carregam sinal de anomalia.
+2. contamination inicial de 0,25% (0.0025).
+3. score por histograma e robusto para alto volume.
+
+## 6. Parametros configurados
+
+| Parametro | Valor atual (config.py) | Observacao |
+| --- | --- | --- |
+| HBOS_CONTAMINATION | 0.0067 | Taxa alvo de anomalias. |
+| HBOS_TRAINING_ROWS_CAP | 1000000 | Teto de linhas no treino. |
+| HBOS_SCORE_BATCH_SIZE | 250000 | Lote de scoring. |
+| HBOS_ZERO_VARIANCE_EPSILON | ECOD_ZERO_VARIANCE_EPSILON (1e-12) | Corte de variancia quase nula. |
+| HBOS_MIN_BINS | 5 | Limite inferior de bins. |
+| HBOS_MAX_BINS | 100 | Limite superior de bins. |
+| HBOS_FALLBACK_BINS | 10 | Fallback de bins fixos. |
+| HBOS_RANDOM_STATE | RANDOM_SEED (67) | Reprodutibilidade. |
+
+## 7. Dados de entrada
+
+| Dataset | Colunas utilizadas | Motivo |
+| --- | --- | --- |
+| painel_train.parquet + painel_test.parquet | mont_mi_z/mont_mi_wz, log1p_var_median_3m, dias_ultimo, tipo_doc_hot | Treino |
+| painel_score.parquet | mesmas + campos base | Inferencia |
+| dict_iqr.json | avg/median por par destino-area_depto | Enriquecimento |
+
+## 8. Saídas produzidas
+
+### 8.0 Referência de contrato de artefatos
+
+Este documento segue o contrato base de artefatos definido em:
+
+- src/docs/template_spec_doc_artifacts.md (governança geral)
+- src/docs/template_doc_artifacts_schemas_operacionais.md (schema base de output/joblib-meta)
+- src/docs/template_doc_artifacts_transversais.md (dict_iqr, ruler, embeddings, benford, ik_meta)
+- src/docs/template_doc_artifacts_checklist.md (critérios de revisao)
+
+As secoes 8.1+ deste arquivo registram os deltas as-is do modelo sobre esse contrato base.
+
+### 8.1 Arquivos gerados
+
+| Arquivo | Formato | Conteúdo |
+| --- | --- | --- |
+| output/hbos.parquet | Parquet snappy | Registros atipicos com degree |
+| output/hbos.csv | CSV BRL | Saída operacional |
+| model_artifacts/hbos.joblib | joblib lz4 | Modelo + bins + features ativas |
+| model_artifacts/hbos_meta.json | JSON | Parametros, thresholds, bins e drift |
+
+### 8.2 Campos de output
+
+| Campo | Tipo | Descricao | Como interpretar |
+| --- | --- | --- | --- |
+| id | str | Identificador | Chave técnica |
+| emp | str | Empresa | Contexto |
+| no_doc | str | Documento | Contexto |
+| tipo_doc | str | Tipo documental | Contexto |
+| destino | str | Destino contabil | Segmentacao |
+| area_depto | str | Area/depto | Segmentacao |
+| data_lancto | date | Data | Contexto temporal |
+| mont_mi | float | Valor monetario | Montante observado |
+| mont_mi_z | float | Valor padronizado | Magnitude relativa |
+| atipico | int8 | Flag | 1 = anomalo |
+| atipico_degree | float32 | Score HBOS | Maior = mais anomalo |
+| avg | float | Media referência | Contexto |
+| median | float | Mediana referência | Contexto robusto |
+
+### 8.3 Contribuição ao ensemble
+
+- **Campo de voto:** atipico_hbos
+- **Campo de grau:** atipico_degree_hbos
+- **Direção:** maior atipico_degree = maior anomalia.
+
+## 9. Especificacao técnica
+
+### 9.1 Pipeline
+
+1. Carrega paineis e valida colunas.
+2. Prepara base e cap de treino.
+3. Monta matriz de 4 features e remove variância zero.
+4. Treina HBOS (auto ou fallback_int).
+5. Calibra threshold no painel_test.
+6. Pontua painel_score em lotes.
+7. Loga drift + estatísticas de bins.
+8. Enriquece com dict_iqr por par (destino, area_depto), filtra atipicos e persiste artefatos.
+
+### 9.2 Sinal e threshold
+
+- atipico_degree = decision_function(x)
+- atipico = 1 quando atipico_degree > threshold_train_model
+- threshold_train_model pode ser negativo (escala do HBOS no PyOD).
+
+### 9.3 Features utilizadas
+
+- mont_mi_z/mont_mi_wz, log1p_var_median_3m, dias_ultimo, tipo_doc_hot.
+- Sem embeddings.
+- Exclusoes intencionais: sin_data, cos_data, e_primeiro.
+
+## 10. Logging e drift
+
+- execution log em 10 etapas.
+- drift log com threshold_train_model, threshold_test_calibrated, contamination, score_rows, anomaly_rows e contagem de features ativas/excluidas.
+
+## 11. Testes disponiveis
+
+| Arquivo de teste | Número de testes | O que cobre |
+| --- | --- | --- |
+| tests/test_hbos.py | 8 | matriz 4 features, clipping, bins, fallback, calibração, score em lote e metadados obrigatorios |
+
+### 11.1 Como monitorar o desempenho do modelo
+
+1. Executar os testes unitarios do modulo antes de promover nova versão de artefato.
+2. Comparar threshold e percentis de atipico_degree entre rodadas consecutivas para detectar degradacao.
+3. Monitorar variação de volume de atipicos e drift_stats (quando disponivel) por período.
+4. Revisar casos top degree com apoio de avg/median e campos de explicabilidade (quando houver SHAP).
+

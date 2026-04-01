@@ -63,6 +63,7 @@ layout = dbc.Container([
     prevent_initial_call=False
 )
 def update_ae_view(_):
+    """Atualiza ae view."""
     try:
         return get_autoencoder_figures()
     except Exception as e:
@@ -75,6 +76,7 @@ def update_ae_view(_):
 
 
 def get_autoencoder_figures():
+    """Obtem autoencoder figures."""
     df = data_loader.get_model_data(MODEL_NAME)
     
     print(f"DEBUG: Autoencoder DataFrame shape: {df.shape}")
@@ -156,6 +158,7 @@ def get_autoencoder_figures():
     
     if 'mont_mi' in df_anom.columns:
          def format_mont(x):
+             """Formata mont."""
              try:
                  if isinstance(x, str):
                      # Converter de string brasileira para float
@@ -173,6 +176,7 @@ def get_autoencoder_figures():
          
     if 'grau_anomalia' in df_anom.columns:
         def format_error(x):
+            """Formata error."""
             try:
                 if pd.isna(x):
                     return "N/A"

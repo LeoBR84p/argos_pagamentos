@@ -7,9 +7,11 @@
 !/*.toml
 !/*.txt
 !/*.py
+!.github/*
 
 # Ambientes e cache
 .venv/
+.vscode/
 **/__pycache__/
 *.pyc
 *.pyo
@@ -18,14 +20,32 @@
 # Dados - Pastas específicas
 input/*
 output/*
-analise/*
+
+# Pastas específicas do pytest
+**/tests/mock_run/
+.coverage
+.coverage.*
+coverage.xml
+htmlcov/
+nosetests.xml
+**/nosetests.xml
+.tox/
+.nox/
+.pytest_cache/
 
 # Dados - Tipos de arquivo (em qualquer pasta)
 *.csv
 *.xlsx
-*.duckdb
+*.sqlite
 *.parquet
 *.pt
 *.pth
-*.json
 *.pkl
+*.json
+*.joblib
+*.npy
+*.npz
+*.key
+
+# Arquivos específicos
+FUTURE.md
