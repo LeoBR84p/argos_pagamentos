@@ -10,6 +10,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import pandas as pd
 
 from dashboard2.component_context import get_component_context_registry
@@ -105,7 +106,9 @@ def _collect_sources() -> dict[str, Path]:
     """Mapeia principais arquivos-fonte usados pela base analítica."""
     latest_analise = _latest_file(OUTPUT_DIR.glob("analise_*.parquet"))
     latest_ia_report = _latest_file(ANALYZE_DIR.glob("analyze_ia_report_*.parquet"))
-    coverage_index = TESTS_DIR / "coverage_html" / "index.html"
+    coverage_index_tests = TESTS_DIR / "coverage_html" / "index.html"
+    coverage_index_log = LOG_DIR / "coverage_html" / "index.html"
+    coverage_index = coverage_index_log if coverage_index_log.exists() else coverage_index_tests
     return {
         "painel_score": PANEL_SCORE_PATH,
         "base_bp": BASE_BP_PATH,
@@ -265,7 +268,12 @@ def _upsert_fact_ensemble(conn: Any) -> None:
         df["grupos_detectaram"] = ""
 
     mont_series = df["mont_mi"] if "mont_mi" in df.columns else pd.Series([0.0] * len(df))
-    score_series = df["score_r_pct"] if "score_r_pct" in df.columns else pd.Series([0.0] * len(df))
+    if "score_r_pct" in df.columns:
+        score_series = df["score_r_pct"]
+    elif "signal" in df.columns:
+        score_series = pd.to_numeric(df["signal"], errors="coerce").fillna(0.0) * 100.0
+    else:
+        score_series = pd.Series([0.0] * len(df))
     df["valor_ponderado_risco"] = pd.to_numeric(mont_series, errors="coerce").fillna(0.0) * (
         pd.to_numeric(score_series, errors="coerce").fillna(0.0) / 100.0
     )
@@ -362,14 +370,153 @@ def _upsert_fact_pipeline_log(conn: Any, manifest: dict[str, Any], sources: dict
 
 
 def _upsert_fact_drift(conn: Any, manifest: dict[str, Any], sources: dict[str, Path]) -> None:
-    """Atualiza fato de drift com leitura incremental por offset."""
+    """Atualiza fato de drift combinando log monitorado e métricas canônicas PSI/KS."""
     _upsert_jsonl_fact(
         conn,
-        table_name="fact_drift",
+        table_name="fact_drift_log",
         source_path=sources.get("drift_log", Path("__missing__")),
         offset_key="drift_log",
         manifest=manifest,
     )
+    _rebuild_fact_drift(conn)
+
+
+def _rebuild_fact_drift(conn: Any) -> None:
+    """Reconstrói fact_drift a partir do log e de PSI/KS calculados no build."""
+    log_df = pd.DataFrame()
+    if _table_exists(conn, "fact_drift_log"):
+        log_df = conn.execute("SELECT * FROM fact_drift_log").df()
+        if not log_df.empty:
+            if "timestamp" not in log_df.columns:
+                log_df["timestamp"] = datetime.now().isoformat(timespec="seconds")
+            if "feature" not in log_df.columns:
+                log_df["feature"] = "log_event"
+            if "psi" not in log_df.columns:
+                log_df["psi"] = pd.NA
+            if "ks" not in log_df.columns:
+                log_df["ks"] = pd.NA
+            if "source" not in log_df.columns:
+                log_df["source"] = "log_monitor"
+            if "period_ref" not in log_df.columns:
+                log_df["period_ref"] = ""
+            if "period_cmp" not in log_df.columns:
+                log_df["period_cmp"] = ""
+
+    calc_df = _compute_psi_ks_metrics(conn)
+    if log_df.empty and calc_df.empty:
+        out = pd.DataFrame(columns=["timestamp", "feature", "psi", "ks", "source", "period_ref", "period_cmp"])
+    else:
+        out = pd.concat([log_df, calc_df], ignore_index=True, sort=False)
+
+    conn.register("tmp_fact_drift", out)
+    conn.execute("CREATE OR REPLACE TABLE fact_drift AS SELECT * FROM tmp_fact_drift")
+
+
+def _compute_psi_ks_metrics(conn: Any) -> pd.DataFrame:
+    """Calcula PSI/KS entre os dois períodos mensais mais recentes de fact_ensemble."""
+    if not _table_exists(conn, "fact_ensemble"):
+        return pd.DataFrame(columns=["timestamp", "feature", "psi", "ks", "source", "period_ref", "period_cmp"])
+
+    table_cols = {str(row[1]) for row in conn.execute("PRAGMA table_info('fact_ensemble')").fetchall()}
+    date_candidates = ["data_lancto", "cos_data"]
+    date_col = next((c for c in date_candidates if c in table_cols), "")
+    if not date_col:
+        return pd.DataFrame(columns=["timestamp", "feature", "psi", "ks", "source", "period_ref", "period_cmp"])
+
+    feature_candidates: list[tuple[str, list[str]]] = [
+        ("score_r_pct", ["score_r_pct", "score_r"]),
+        ("mont_mi", ["mont_mi"]),
+        ("valor_ponderado_risco", ["valor_ponderado_risco"]),
+        ("n_grupos_sinalizado", ["n_grupos_sinalizado"]),
+    ]
+
+    selected_features: list[tuple[str, str]] = []
+    for output_name, candidates in feature_candidates:
+        source_name = next((c for c in candidates if c in table_cols), "")
+        if source_name:
+            selected_features.append((output_name, source_name))
+
+    if not selected_features:
+        return pd.DataFrame(columns=["timestamp", "feature", "psi", "ks", "source", "period_ref", "period_cmp"])
+
+    select_parts = [f"date_trunc('month', {date_col}) AS periodo"]
+    for output_name, source_name in selected_features:
+        select_parts.append(f"{source_name} AS {output_name}")
+    query = "SELECT " + ", ".join(select_parts) + f" FROM fact_ensemble WHERE {date_col} IS NOT NULL"
+    base = conn.execute(query).df()
+    if base.empty:
+        return pd.DataFrame(columns=["timestamp", "feature", "psi", "ks", "source", "period_ref", "period_cmp"])
+
+    base["periodo"] = pd.to_datetime(base["periodo"], errors="coerce")
+    selected_names = [output_name for output_name, _source_name in selected_features]
+    for col in selected_names:
+        if col in base.columns:
+            base[col] = pd.to_numeric(base[col], errors="coerce").fillna(0.0)
+    base = base[base["periodo"].notna()].copy()
+    if base.empty:
+        return pd.DataFrame(columns=["timestamp", "feature", "psi", "ks", "source", "period_ref", "period_cmp"])
+
+    periods = sorted(base["periodo"].dropna().unique())
+    if len(periods) < 2:
+        return pd.DataFrame(columns=["timestamp", "feature", "psi", "ks", "source", "period_ref", "period_cmp"])
+
+    period_cmp = periods[-1]
+    period_ref = periods[-2]
+    ref_df = base[base["periodo"] == period_ref].copy()
+    cmp_df = base[base["periodo"] == period_cmp].copy()
+    if ref_df.empty or cmp_df.empty:
+        return pd.DataFrame(columns=["timestamp", "feature", "psi", "ks", "source", "period_ref", "period_cmp"])
+
+    features = selected_names
+    rows: list[dict[str, Any]] = []
+    stamp = datetime.now().isoformat(timespec="seconds")
+    for feature in features:
+        ref_values = pd.to_numeric(ref_df[feature], errors="coerce").replace([np.inf, -np.inf], np.nan).dropna().to_numpy(dtype=float)
+        cmp_values = pd.to_numeric(cmp_df[feature], errors="coerce").replace([np.inf, -np.inf], np.nan).dropna().to_numpy(dtype=float)
+        if len(ref_values) < 20 or len(cmp_values) < 20:
+            continue
+
+        psi_value, ks_value = _psi_ks_from_arrays(ref_values, cmp_values)
+        rows.append(
+            {
+                "timestamp": stamp,
+                "feature": feature,
+                "psi": psi_value,
+                "ks": ks_value,
+                "source": "build_calc",
+                "period_ref": pd.Timestamp(period_ref).strftime("%Y-%m"),
+                "period_cmp": pd.Timestamp(period_cmp).strftime("%Y-%m"),
+            }
+        )
+
+    return pd.DataFrame(rows)
+
+
+def _psi_ks_from_arrays(ref_values: np.ndarray, cmp_values: np.ndarray) -> tuple[float, float]:
+    """Calcula par PSI/KS para duas amostras numéricas."""
+    eps = 1e-9
+
+    quantiles = np.linspace(0.0, 1.0, 11)
+    bins = np.unique(np.quantile(ref_values, quantiles))
+    if bins.size < 3:
+        low = float(min(np.min(ref_values), np.min(cmp_values))) - 1e-6
+        high = float(max(np.max(ref_values), np.max(cmp_values))) + 1e-6
+        bins = np.array([low, (low + high) / 2.0, high], dtype=float)
+
+    ref_hist, _ = np.histogram(ref_values, bins=bins)
+    cmp_hist, _ = np.histogram(cmp_values, bins=bins)
+    ref_pct = ref_hist / max(float(ref_hist.sum()), eps)
+    cmp_pct = cmp_hist / max(float(cmp_hist.sum()), eps)
+    psi = float(np.sum((cmp_pct - ref_pct) * np.log((cmp_pct + eps) / (ref_pct + eps))))
+
+    ref_sorted = np.sort(ref_values)
+    cmp_sorted = np.sort(cmp_values)
+    all_values = np.sort(np.unique(np.concatenate([ref_sorted, cmp_sorted])))
+    ref_cdf = np.searchsorted(ref_sorted, all_values, side="right") / max(len(ref_sorted), 1)
+    cmp_cdf = np.searchsorted(cmp_sorted, all_values, side="right") / max(len(cmp_sorted), 1)
+    ks = float(np.max(np.abs(ref_cdf - cmp_cdf)))
+
+    return psi, ks
 
 
 def _upsert_jsonl_fact(conn: Any, table_name: str, source_path: Path, offset_key: str, manifest: dict[str, Any]) -> None:
@@ -429,7 +576,9 @@ def _table_exists(conn: Any, table_name: str) -> bool:
 
 def _upsert_fact_test_coverage(conn: Any) -> None:
     """Extrai percentual global de cobertura do relatório HTML do pytest-cov."""
-    coverage_path = TESTS_DIR / "coverage_html" / "index.html"
+    coverage_path_tests = TESTS_DIR / "coverage_html" / "index.html"
+    coverage_path_log = LOG_DIR / "coverage_html" / "index.html"
+    coverage_path = coverage_path_log if coverage_path_log.exists() else coverage_path_tests
     rows: list[dict[str, Any]] = []
     if coverage_path.exists():
         content = coverage_path.read_text(encoding="utf-8", errors="ignore")

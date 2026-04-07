@@ -4,8 +4,9 @@ import json
 from typing import Any
 
 import pandas as pd
+import plotly.graph_objects as go
 
-from dashboard2.app.data_access import parse_embedding_distances, run_query
+from dashboard2.app.data_access import parse_embedding_distances, render_component_ia_panel, run_query
 
 
 TAB_ID = "tab_qualidade_cadastral"
@@ -78,16 +79,49 @@ def render(st: Any, px: Any, conn: Any) -> None:
         """,
     )
     st.dataframe(graph_df, use_container_width=True)
-    net = _network_points(graph_df)
+    net, edges = _network_points(graph_df)
     if not net.empty:
-        fig = px.scatter(
-            net,
-            x="x",
-            y="y",
-            color="tipo",
-            hover_data=["node_id"],
-        )
+        fig = go.Figure()
+        for _, e in edges.iterrows():
+            fig.add_trace(
+                go.Scatter(
+                    x=[e["x0"], e["x1"]],
+                    y=[e["y0"], e["y1"]],
+                    mode="lines",
+                    line={"width": 1, "color": "rgba(120,120,120,0.35)"},
+                    hoverinfo="skip",
+                    showlegend=False,
+                )
+            )
+        for tipo in ["no_doc", "destino", "cpf_cnpj"]:
+            subset = net[net["tipo"] == tipo]
+            if subset.empty:
+                continue
+            fig.add_trace(
+                go.Scatter(
+                    x=subset["x"],
+                    y=subset["y"],
+                    mode="markers",
+                    name=tipo,
+                    marker={"size": 8},
+                    text=subset["node_id"],
+                    hovertemplate="%{text}<extra></extra>",
+                )
+            )
+        fig.update_layout(xaxis_title="Camada", yaxis_title="Ordem", template="plotly_white")
         st.plotly_chart(fig, use_container_width=True)
+
+    render_component_ia_panel(
+        st=st,
+        conn=conn,
+        component_id="qc_grafo_rede",
+        base_context={
+            "network_sample": graph_df.head(40).to_dict("records"),
+            "oov_sample": oov_df.head(40).to_dict("records") if not oov_df.empty else [],
+        },
+        tab_id=TAB_ID,
+        key_suffix="qualidade",
+    )
 
 
 def _extract_oov_destinos(df: pd.DataFrame) -> pd.DataFrame:
@@ -123,13 +157,18 @@ def _extract_oov_destinos(df: pd.DataFrame) -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
-def _network_points(df: pd.DataFrame) -> pd.DataFrame:
+def _network_points(df: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Monta coordenadas simples para visual de rede no_doc-destino-entidade."""
     if df.empty:
-        return pd.DataFrame(columns=["node_id", "tipo", "x", "y"])
+        return (
+            pd.DataFrame(columns=["node_id", "tipo", "x", "y"]),
+            pd.DataFrame(columns=["x0", "y0", "x1", "y1"]),
+        )
 
     rows: list[dict[str, Any]] = []
     used: set[str] = set()
+    edges: list[dict[str, float]] = []
+    coords: dict[str, tuple[float, float]] = {}
     for i, (_, row) in enumerate(df.reset_index(drop=True).iterrows()):
         nd = f"no_doc:{row.get('no_doc','')}"
         ds = f"destino:{row.get('destino','')}"
@@ -139,11 +178,21 @@ def _network_points(df: pd.DataFrame) -> pd.DataFrame:
         if nd not in used:
             rows.append({"node_id": nd, "tipo": "no_doc", "x": 0.0, "y": y})
             used.add(nd)
+            coords[nd] = (0.0, y)
         if ds not in used:
             rows.append({"node_id": ds, "tipo": "destino", "x": 1.0, "y": y})
             used.add(ds)
+            coords[ds] = (1.0, y)
         if cp not in used and str(row.get("cpf_cnpj", "")).strip():
             rows.append({"node_id": cp, "tipo": "cpf_cnpj", "x": 2.0, "y": y})
             used.add(cp)
+            coords[cp] = (2.0, y)
 
-    return pd.DataFrame(rows)
+        x0, y0 = coords.get(nd, (0.0, y))
+        x1, y1 = coords.get(ds, (1.0, y))
+        edges.append({"x0": x0, "y0": y0, "x1": x1, "y1": y1})
+        if str(row.get("cpf_cnpj", "")).strip():
+            x2, y2 = coords.get(cp, (2.0, y))
+            edges.append({"x0": x1, "y0": y1, "x1": x2, "y1": y2})
+
+    return pd.DataFrame(rows), pd.DataFrame(edges)

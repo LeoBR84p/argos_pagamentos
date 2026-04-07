@@ -4,7 +4,7 @@ from typing import Any
 
 import pandas as pd
 
-from dashboard2.app.data_access import parse_embedding_distances, run_query
+from dashboard2.app.data_access import ensemble_risk_expr, parse_embedding_distances, render_component_ia_panel, run_query, run_query_params
 
 
 TAB_ID = "tab_explicabilidade"
@@ -13,6 +13,7 @@ TAB_ID = "tab_explicabilidade"
 def render(st: Any, px: Any, conn: Any) -> None:
     """Renderiza camada de explicabilidade e contexto de regras acionadas."""
     st.subheader("Aba Explicabilidade")
+    risk_expr = ensemble_risk_expr(conn)
 
     st.markdown("#### ex_contrib_features")
     shap = run_query(
@@ -34,10 +35,10 @@ def render(st: Any, px: Any, conn: Any) -> None:
     st.markdown("#### ex_regras_acionadas")
     rules = run_query(
         conn,
-        """
+        f"""
         SELECT no_doc, area_depto, destino, mont_mi, lower_bound, upper_bound, n_grupos_sinalizado
         FROM fact_ensemble
-        ORDER BY score_r_pct DESC NULLS LAST
+        ORDER BY {risk_expr} DESC NULLS LAST
         LIMIT 300
         """,
     )
@@ -68,6 +69,85 @@ def render(st: Any, px: Any, conn: Any) -> None:
             f"Consenso por grupos={top.get('n_grupos_sinalizado','')}"
         )
         st.text_area("Narrativa de auditoria", value=text, height=120)
+
+    st.markdown("#### ex_evidencias_por_caso")
+    candidate_docs = run_query(
+        conn,
+        """
+        SELECT DISTINCT CAST(no_doc AS VARCHAR) AS no_doc
+        FROM fact_ensemble
+        WHERE no_doc IS NOT NULL
+        ORDER BY no_doc
+        LIMIT 1000
+        """,
+    )
+    if not candidate_docs.empty:
+        doc_options = candidate_docs["no_doc"].astype(str).tolist()
+        selected_doc = st.selectbox("Selecionar no_doc para explicação detalhada", options=doc_options, key="ex_doc_detalhe")
+
+        evid = run_query_params(
+            conn,
+            """
+            SELECT modelo,
+                   MAX(COALESCE(flag_atipico,0)) AS flag_atipico,
+                   AVG(COALESCE(atipico_degree,0)) AS atipico_degree
+            FROM fact_scores_modelos
+            WHERE CAST(no_doc AS VARCHAR) = ?
+            GROUP BY modelo
+            ORDER BY flag_atipico DESC, atipico_degree DESC
+            """,
+            [str(selected_doc)],
+        )
+        if not evid.empty:
+            evid["evidencia"] = pd.to_numeric(evid["atipico_degree"], errors="coerce").fillna(0.0)
+            evid.loc[pd.to_numeric(evid["flag_atipico"], errors="coerce").fillna(0).eq(1), "evidencia"] += 1.0
+            fig_ev = px.bar(evid, x="modelo", y="evidencia", color="flag_atipico")
+            st.plotly_chart(fig_ev, use_container_width=True)
+            st.dataframe(evid, use_container_width=True)
+
+        cf = run_query_params(
+            conn,
+            f"""
+            SELECT
+                CAST(no_doc AS VARCHAR) AS no_doc,
+                COALESCE(mont_mi,0) AS mont_mi,
+                COALESCE(lower_bound,0) AS lower_bound,
+                COALESCE(upper_bound,0) AS upper_bound,
+                {risk_expr} AS score_r_pct
+            FROM fact_ensemble
+            WHERE CAST(no_doc AS VARCHAR) = ?
+            LIMIT 1
+            """,
+            [str(selected_doc)],
+        )
+        if not cf.empty:
+            row_cf = cf.iloc[0]
+            mont = float(pd.to_numeric(row_cf.get("mont_mi", 0), errors="coerce") or 0.0)
+            low = float(pd.to_numeric(row_cf.get("lower_bound", 0), errors="coerce") or 0.0)
+            up = float(pd.to_numeric(row_cf.get("upper_bound", 0), errors="coerce") or 0.0)
+            dist_low = max(0.0, low - mont)
+            dist_up = max(0.0, mont - up)
+            cf_frame = pd.DataFrame(
+                {
+                    "cenario": ["valor_atual", "limite_inferior", "limite_superior", "desvio_para_baixo", "desvio_para_cima"],
+                    "valor": [mont, low, up, dist_low, dist_up],
+                }
+            )
+            fig_cf = px.bar(cf_frame, x="cenario", y="valor")
+            st.plotly_chart(fig_cf, use_container_width=True)
+            st.dataframe(cf_frame, use_container_width=True)
+
+    render_component_ia_panel(
+        st=st,
+        conn=conn,
+        component_id="ex_radar_embedding",
+        base_context={
+            "embedding_sample": emb.head(30).to_dict("records") if not emb.empty else [],
+            "rules_sample": rules.head(20).to_dict("records") if not rules.empty else [],
+        },
+        tab_id=TAB_ID,
+        key_suffix="explicabilidade",
+    )
 
 
 def _load_embedding_distances(conn: Any) -> pd.DataFrame:

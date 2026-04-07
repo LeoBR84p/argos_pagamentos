@@ -4,7 +4,7 @@ from typing import Any
 
 import pandas as pd
 
-from dashboard2.app.data_access import run_query
+from dashboard2.app.data_access import ensemble_consensus_count_expr, render_component_ia_panel, run_query
 
 
 TAB_ID = "tab_modelos_ensemble"
@@ -53,8 +53,14 @@ def render(st: Any, px: Any, conn: Any) -> None:
     st.markdown("#### me_heatmap_concordancia_grupo")
     by_doc = run_query(conn, "SELECT no_doc, grupos_detectaram FROM fact_ensemble")
     heat = _jaccard_by_group(by_doc)
-    if not heat.empty:
-        fig = px.imshow(heat.set_index("grupo_a").drop(columns=["grupo_a"]).to_numpy(), aspect="auto")
+    if not heat.empty and "grupo_a" in heat.columns:
+        heat_matrix = heat.set_index("grupo_a")
+        fig = px.imshow(
+            heat_matrix.to_numpy(),
+            x=heat_matrix.columns.tolist(),
+            y=heat_matrix.index.tolist(),
+            aspect="auto",
+        )
         st.plotly_chart(fig, use_container_width=True)
     st.dataframe(heat, use_container_width=True)
 
@@ -75,6 +81,19 @@ def render(st: Any, px: Any, conn: Any) -> None:
         fig = px.bar(wi, x="modelo", y="wi_proxy")
         st.plotly_chart(fig, use_container_width=True)
     st.dataframe(wi, use_container_width=True)
+
+    render_component_ia_panel(
+        st=st,
+        conn=conn,
+        component_id="me_heatmap_concordancia_grupo",
+        base_context={
+            "min_grupos": int(min_grupos),
+            "heatmap_rows": heat.head(30).to_dict("records"),
+            "wi_proxy_top": wi.head(20).to_dict("records"),
+        },
+        tab_id=TAB_ID,
+        key_suffix="modelos",
+    )
 
 
 def _jaccard_by_group(df: pd.DataFrame) -> pd.DataFrame:
@@ -123,7 +142,7 @@ def _model_intersections(conn: Any, min_grupos: int) -> pd.DataFrame:
         .apply(lambda s: " + ".join(sorted({str(v) for v in s if str(v).strip()})))
         .reset_index(name="combinacao_modelos")
     )
-    out = agg.groupby("combinacao_modelos", dropna=False).size().reset_index(name="qtd_no_doc")
+    out = agg.groupby("combinacao_modelos", dropna=False).agg(qtd_no_doc=("combinacao_modelos", "size")).reset_index()
     return out.sort_values("qtd_no_doc", ascending=False).head(25).reset_index(drop=True)
 
 
@@ -166,12 +185,13 @@ def _wi_proxy(scores: pd.DataFrame, conn: Any) -> pd.DataFrame:
     if scores.empty:
         return pd.DataFrame(columns=["modelo", "wi_proxy"])
 
+    consensus_expr = ensemble_consensus_count_expr(conn)
     denom_df = run_query(
         conn,
-        """
+        f"""
         SELECT
           COUNT(DISTINCT CAST(no_doc AS VARCHAR)) AS total_docs,
-          COUNT(DISTINCT CASE WHEN COALESCE(n_modelos_sinalizado,0) >= 2 THEN CAST(no_doc AS VARCHAR) END) AS docs_k2
+          COUNT(DISTINCT CASE WHEN {consensus_expr} >= 2 THEN CAST(no_doc AS VARCHAR) END) AS docs_k2
         FROM fact_ensemble
         """,
     )

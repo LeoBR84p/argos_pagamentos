@@ -4,7 +4,7 @@ from typing import Any
 
 import pandas as pd
 
-from dashboard2.app.data_access import run_query
+from dashboard2.app.data_access import render_component_ia_panel, run_query
 
 
 TAB_ID = "tab_drift_estabilidade"
@@ -19,9 +19,41 @@ def render(st: Any, px: Any, conn: Any) -> None:
         st.info("Sem dados de drift no log monitorado.")
         return
 
+    psi_ks_available = (
+        ("psi" in drift.columns and pd.to_numeric(drift["psi"], errors="coerce").notna().any())
+        or ("ks" in drift.columns and pd.to_numeric(drift["ks"], errors="coerce").notna().any())
+    )
+    if not psi_ks_available:
+        periods = run_query(
+            conn,
+            """
+            SELECT COUNT(DISTINCT date_trunc('month', data_lancto)) AS qtd_periodos
+            FROM fact_ensemble
+            WHERE data_lancto IS NOT NULL
+            """,
+        )
+        qtd_periodos = int(periods.iloc[0]["qtd_periodos"]) if not periods.empty else 0
+        st.info(
+            f"PSI/KS indisponíveis no momento (períodos distintos com data_lancto: {qtd_periodos}). "
+            "São necessários ao menos 2 períodos para cálculo comparativo."
+        )
+
+    agg = pd.DataFrame()
     st.markdown("#### de_psi_por_feature")
     if "feature" in drift.columns and "psi" in drift.columns:
-        agg = run_query(conn, "SELECT feature, AVG(COALESCE(psi,0)) AS psi_medio FROM fact_drift GROUP BY feature ORDER BY psi_medio DESC LIMIT 30")
+        agg = run_query(
+            conn,
+            """
+            SELECT feature,
+                   AVG(COALESCE(psi,0)) AS psi_medio,
+                   MAX(COALESCE(period_ref,'')) AS period_ref,
+                   MAX(COALESCE(period_cmp,'')) AS period_cmp
+            FROM fact_drift
+            GROUP BY feature
+            ORDER BY psi_medio DESC
+            LIMIT 30
+            """,
+        )
         fig = px.bar(agg, x="feature", y="psi_medio")
         st.plotly_chart(fig, use_container_width=True)
 
@@ -83,3 +115,15 @@ def render(st: Any, px: Any, conn: Any) -> None:
 
     st.markdown("#### de_alertas_estabilidade")
     st.dataframe(drift.head(100), use_container_width=True)
+
+    render_component_ia_panel(
+        st=st,
+        conn=conn,
+        component_id="de_psi_por_feature",
+        base_context={
+            "drift_sample": drift.head(60).to_dict("records"),
+            "psi_summary": agg.head(20).to_dict("records") if not agg.empty else [],
+        },
+        tab_id=TAB_ID,
+        key_suffix="drift",
+    )

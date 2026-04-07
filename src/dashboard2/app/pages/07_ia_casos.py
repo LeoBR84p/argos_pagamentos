@@ -5,7 +5,7 @@ from datetime import datetime
 from typing import Any
 
 from dashboard2.bedrock_client import query_dashboard_ia
-from dashboard2.app.data_access import run_query, run_query_params
+from dashboard2.app.data_access import ensemble_risk_expr, run_query, run_query_params, table_columns
 from paths import LOG_DIR
 
 
@@ -15,6 +15,9 @@ TAB_ID = "tab_ia_casos"
 def render(st: Any, conn: Any) -> None:
     """Renderiza investigação de casos no_doc processados pela IA."""
     st.subheader("Aba IA - Casos no_doc")
+    ens_cols = table_columns(conn, "fact_ensemble")
+    risk_expr = ensemble_risk_expr(conn, alias="e")
+    n_modelos_expr = "COALESCE(e.n_modelos_sinalizado, i.n_modelos_sinalizado, 0)" if "n_modelos_sinalizado" in ens_cols else "COALESCE(i.n_modelos_sinalizado, 0)"
 
     st.markdown("#### ia_filtro_grupo")
     min_grupos = st.slider("ia_filtro_grupo - mínimo de grupos", min_value=1, max_value=5, value=1, step=1)
@@ -24,8 +27,8 @@ def render(st: Any, conn: Any) -> None:
         f"""
                 SELECT i.no_doc,
                              i.unidade,
-                             i.score_r_pct,
-                             e.n_modelos_sinalizado,
+                             COALESCE(i.score_r_pct, {risk_expr}) AS score_r_pct,
+                             {n_modelos_expr} AS n_modelos_sinalizado,
                              e.n_grupos_sinalizado,
                              e.grupos_detectaram,
                              e.valor_ponderado_risco,
@@ -42,7 +45,7 @@ def render(st: Any, conn: Any) -> None:
                     FROM fact_ensemble
                     WHERE COALESCE(n_grupos_sinalizado,0) >= {int(min_grupos)}
                 )
-                ORDER BY i.score_r_pct DESC NULLS LAST, i.confianca_ia DESC NULLS LAST
+                ORDER BY COALESCE(i.score_r_pct, {risk_expr}) DESC NULLS LAST, i.confianca_ia DESC NULLS LAST
         LIMIT 1000
         """,
     )
@@ -111,8 +114,8 @@ def render(st: Any, conn: Any) -> None:
         st.markdown("#### ia_timeline_caso")
         timeline = run_query_params(
             conn,
-            """
-            SELECT data_lancto, mont_mi, score_r_pct, n_grupos_sinalizado
+            f"""
+            SELECT data_lancto, mont_mi, {ensemble_risk_expr(conn)} AS score_r_pct, n_grupos_sinalizado
             FROM fact_ensemble
             WHERE CAST(no_doc AS VARCHAR) = ?
             ORDER BY data_lancto

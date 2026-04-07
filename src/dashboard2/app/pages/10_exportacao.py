@@ -8,7 +8,7 @@ from typing import Any
 
 import pandas as pd
 
-from dashboard2.app.data_access import run_query
+from dashboard2.app.data_access import ensemble_risk_expr, run_query
 
 
 TAB_ID = "tab_exportacao"
@@ -17,8 +17,9 @@ TAB_ID = "tab_exportacao"
 def render(st: Any, conn: Any) -> None:
     """Renderiza exportação de evidências e registro de sessão."""
     st.subheader("Aba Exportação e Evidências")
+    risk_expr = ensemble_risk_expr(conn)
 
-    base = run_query(conn, "SELECT * FROM fact_ensemble ORDER BY score_r_pct DESC NULLS LAST LIMIT 5000")
+    base = run_query(conn, f"SELECT * FROM fact_ensemble ORDER BY {risk_expr} DESC NULLS LAST LIMIT 5000")
     st.markdown("#### exp_gerador_relatorio")
     st.dataframe(base.head(100), use_container_width=True)
 

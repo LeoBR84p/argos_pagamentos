@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import importlib
+from datetime import datetime
 from typing import Any
 
-from dashboard2.app.data_access import connect_dashboard_db, format_brl, run_query
+from dashboard2.app.data_access import connect_dashboard_db, ensemble_risk_expr, format_brl, run_query
+from config import END_SCORE, START_SCORE
 
 
 def main() -> None:
@@ -65,27 +67,92 @@ def main() -> None:
 
 def _render_top_kpis(st: Any, conn: Any) -> None:
     """Renderiza faixa superior com KPIs executivos."""
+    risk_expr = ensemble_risk_expr(conn)
+    start_fmt = datetime.strptime(START_SCORE, "%Y-%m-%d").strftime("%d/%m/%y")
+    end_fmt = datetime.strptime(END_SCORE, "%Y-%m-%d").strftime("%d/%m/%y")
+
     df = run_query(
         conn,
-        """
-        SELECT
-          COUNT(*) AS total_pagamentos,
-          SUM(COALESCE(mont_mi,0)) AS valor_total,
-          SUM(CASE WHEN COALESCE(score_r_pct,0) > 0 THEN 1 ELSE 0 END) AS total_atipicos,
-          SUM(COALESCE(valor_ponderado_risco,0)) AS valor_risco,
-          AVG(COALESCE(score_r_pct,0)) AS score_medio
-        FROM fact_ensemble
-        """,
+                f"""
+                WITH base_periodo AS (
+                    SELECT *
+                    FROM fact_pagamentos
+                    WHERE CAST(data_lancto AS DATE) BETWEEN CAST('{START_SCORE}' AS DATE) AND CAST('{END_SCORE}' AS DATE)
+                ),
+                docs_atipicos AS (
+                    SELECT DISTINCT CAST(no_doc AS VARCHAR) AS no_doc
+                    FROM fact_ensemble
+                    WHERE {risk_expr} > 0
+                ),
+                montante_atipico AS (
+                    SELECT SUM(doc_montante) AS valor_atipico
+                    FROM (
+                        SELECT CAST(no_doc AS VARCHAR) AS no_doc, SUM(COALESCE(mont_mi,0)) AS doc_montante
+                        FROM fact_pagamentos
+                        WHERE CAST(no_doc AS VARCHAR) IN (SELECT no_doc FROM docs_atipicos)
+                        GROUP BY CAST(no_doc AS VARCHAR)
+                    ) s
+                )
+                SELECT
+                    (SELECT COUNT(*) FROM base_periodo) AS total_pagamentos,
+                    (SELECT SUM(COALESCE(mont_mi,0)) FROM base_periodo) AS valor_total,
+                    (SELECT COUNT(*) FROM docs_atipicos) AS total_atipicos,
+                    (SELECT COALESCE(valor_atipico,0) FROM montante_atipico) AS valor_risco,
+                    (SELECT AVG(COALESCE({risk_expr},0)) FROM fact_ensemble) AS score_medio
+                """,
     )
     if df.empty:
         return
 
+    monthly = run_query(
+        conn,
+        f"""
+        WITH by_month AS (
+            SELECT
+                date_trunc('month', data_lancto) AS periodo,
+                SUM(COALESCE(valor_ponderado_risco,0)) AS valor_risco,
+                SUM(CASE WHEN {risk_expr} > 0 THEN 1 ELSE 0 END) AS total_atipicos
+            FROM fact_ensemble
+            WHERE data_lancto IS NOT NULL
+            GROUP BY 1
+            ORDER BY 1 DESC
+            LIMIT 2
+        )
+        SELECT * FROM by_month ORDER BY periodo DESC
+        """,
+    )
+
+    delta_risco = None
+    delta_atipicos = None
+    if len(monthly.index) >= 2:
+        atual = monthly.iloc[0]
+        anterior = monthly.iloc[1]
+        delta_risco = float(atual.get("valor_risco", 0) or 0) - float(anterior.get("valor_risco", 0) or 0)
+        delta_atipicos = int(float(atual.get("total_atipicos", 0) or 0) - float(anterior.get("total_atipicos", 0) or 0))
+
     row = df.iloc[0]
     c1, c2, c3, c4, c5 = st.columns(5)
-    c1.metric("cmd_kpi_total_pagamentos", f"{int(row['total_pagamentos']):,}".replace(",", "."))
-    c2.metric("cmd_kpi_valor_total", f"R$ {format_brl(row['valor_total'])}")
-    c3.metric("cmd_kpi_atipicos", f"{int(row['total_atipicos']):,}".replace(",", "."))
-    c4.metric("cmd_kpi_valor_risco", f"R$ {format_brl(row['valor_risco'])}")
+    valor_total_mm = float(row["valor_total"] or 0.0) / 1_000_000.0
+    valor_risco_mm = float(row["valor_risco"] or 0.0) / 1_000_000.0
+
+    c1.metric(
+        f"Quantidade de saídas entre {start_fmt} e {end_fmt}:",
+        f"{int(row['total_pagamentos']):,}".replace(",", "."),
+    )
+    c2.metric(
+        f"Total global de saídas entre {start_fmt} e {end_fmt} (R$MM):",
+        f"R$ {format_brl(valor_total_mm)}",
+    )
+    c3.metric(
+        "Quantidade de registros atípicos:",
+        f"{int(row['total_atipicos']):,}".replace(",", "."),
+        delta=(f"{delta_atipicos:+d}" if delta_atipicos is not None else None),
+    )
+    c4.metric(
+        "Total global de saídas atípicas (R$MM):",
+        f"R$ {format_brl(valor_risco_mm)}",
+        delta=(f"R$ {format_brl(delta_risco)}" if delta_risco is not None else None),
+    )
     c5.metric("cmd_kpi_score_r_medio", f"{float(row['score_medio']):.2f}%")
 
 
@@ -103,6 +170,8 @@ def _apply_theme(st: Any) -> None:
           }
           .stApp { background: radial-gradient(circle at 0% 0%, #ecdcc8 0%, transparent 40%), var(--db2-bg); }
           [data-testid='stMetric'] { background: var(--db2-card); border: 1px solid var(--db2-line); border-radius: 10px; padding: 8px; }
+                    [data-testid='stMetricLabel'] { white-space: normal !important; overflow-wrap: anywhere; line-height: 1.2; }
+                    [data-testid='stMetricLabel'] p { white-space: normal !important; overflow-wrap: anywhere; }
           h1, h2, h3 { color: var(--db2-ink); }
         </style>
         """,

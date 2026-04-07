@@ -3,8 +3,9 @@ from __future__ import annotations
 from typing import Any
 
 import pandas as pd
+import plotly.express as px
 
-from dashboard2.app.data_access import parse_embedding_distances, run_query, run_query_params
+from dashboard2.app.data_access import ensemble_risk_expr, parse_embedding_distances, run_query, run_query_params
 
 
 TAB_ID = "tab_pesquisa_score"
@@ -13,6 +14,7 @@ TAB_ID = "tab_pesquisa_score"
 def render(st: Any, conn: Any) -> None:
     """Renderiza pesquisa ad-hoc com filtros avançados sobre score e ensemble."""
     st.subheader("Aba Pesquisa e Score")
+    risk_expr = ensemble_risk_expr(conn)
 
     st.markdown("#### ps_busca")
     no_doc = st.text_input("ps_busca - no_doc")
@@ -26,7 +28,7 @@ def render(st: Any, conn: Any) -> None:
     mont_min, mont_max = st.slider("Faixa mont_mi", min_value=0.0, max_value=1_000_000_000.0, value=(0.0, 1_000_000_000.0), step=10_000.0)
     score_min = st.slider("Faixa mínima de score_r_pct", min_value=0.0, max_value=100.0, value=0.0, step=0.5)
 
-    where = [f"COALESCE(score_r_pct,0) >= {float(score_min)}", f"COALESCE(mont_mi,0) BETWEEN {float(mont_min)} AND {float(mont_max)}"]
+    where = [f"{risk_expr} >= {float(score_min)}", f"COALESCE(mont_mi,0) BETWEEN {float(mont_min)} AND {float(mont_max)}"]
     params: list[Any] = []
     if no_doc.strip():
         where.append("CAST(no_doc AS VARCHAR) LIKE ?")
@@ -53,7 +55,7 @@ def render(st: Any, conn: Any) -> None:
     query = "SELECT * FROM fact_ensemble"
     if where:
         query += " WHERE " + " AND ".join(where)
-    query += " ORDER BY score_r_pct DESC NULLS LAST LIMIT 1000"
+    query += f" ORDER BY {risk_expr} DESC NULLS LAST LIMIT 1000"
 
     result = run_query_params(conn, query, params)
     st.markdown("#### ps_resultado_busca")
@@ -65,11 +67,11 @@ def render(st: Any, conn: Any) -> None:
         sel_doc = st.selectbox("Selecionar no_doc para detalhe", options=docs)
         detalhe = run_query_params(
             conn,
-            """
+            f"""
             SELECT *
             FROM fact_ensemble
             WHERE CAST(no_doc AS VARCHAR) = ?
-            ORDER BY score_r_pct DESC NULLS LAST
+            ORDER BY {risk_expr} DESC NULLS LAST
             """,
             [str(sel_doc)],
         )
@@ -92,7 +94,6 @@ def render(st: Any, conn: Any) -> None:
         )
         emb = _embedding_radar_from_ia(ia_row)
         if not emb.empty:
-            px = __import__("plotly.express", fromlist=["express"]).express
             fig = px.line_polar(emb, r="distancia", theta="eixo", line_close=True)
             st.plotly_chart(fig, use_container_width=True)
 

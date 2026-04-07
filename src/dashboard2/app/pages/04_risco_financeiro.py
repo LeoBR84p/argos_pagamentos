@@ -4,7 +4,7 @@ from typing import Any
 
 import pandas as pd
 
-from dashboard2.app.data_access import run_query
+from dashboard2.app.data_access import ensemble_risk_expr, render_component_ia_panel, run_query
 
 
 TAB_ID = "tab_risco_financeiro"
@@ -13,14 +13,16 @@ TAB_ID = "tab_risco_financeiro"
 def render(st: Any, px: Any, conn: Any) -> None:
     """Renderiza visão de impacto financeiro por score de risco."""
     st.subheader("Aba Risco Financeiro")
+    risk_expr = ensemble_risk_expr(conn)
+    risk_value_expr = f"COALESCE(mont_mi,0) * ({risk_expr} / 100.0)"
 
     risk = run_query(
         conn,
-        """
+        f"""
         SELECT no_doc,
-               MAX(COALESCE(score_r_pct,0)) AS score_r_pct,
+               MAX({risk_expr}) AS score_r_pct,
                SUM(COALESCE(mont_mi,0)) AS mont_mi,
-               SUM(COALESCE(valor_ponderado_risco,0)) AS valor_ponderado_risco
+               SUM({risk_value_expr}) AS valor_ponderado_risco
         FROM fact_ensemble
         GROUP BY no_doc
         ORDER BY valor_ponderado_risco DESC
@@ -34,23 +36,25 @@ def render(st: Any, px: Any, conn: Any) -> None:
     st.markdown("#### rf_waterfall_impacto")
     by_period = run_query(
         conn,
-        """
-        SELECT date_trunc('month', data_lancto) AS periodo,
-               SUM(COALESCE(valor_ponderado_risco,0)) AS valor_ponderado_risco
+         f"""
+        SELECT CAST(data_lancto AS DATE) AS data_lancto,
+             SUM({risk_value_expr}) AS valor_ponderado_risco
         FROM fact_ensemble
+        WHERE data_lancto IS NOT NULL
         GROUP BY 1
         ORDER BY 1
-        """,
+         """,
     )
     if not by_period.empty:
-        fig_w = px.bar(by_period, x="periodo", y="valor_ponderado_risco")
+        fig_w = px.bar(by_period, x="data_lancto", y="valor_ponderado_risco")
+        fig_w.update_xaxes(title="data_lancto", tickformat="%d/%m/%y")
         st.plotly_chart(fig_w, use_container_width=True)
 
     st.markdown("#### rf_pareto_destinos")
     pareto_dest = run_query(
         conn,
-        """
-        SELECT destino, SUM(COALESCE(valor_ponderado_risco,0)) AS valor_ponderado_risco
+        f"""
+        SELECT destino, SUM({risk_value_expr}) AS valor_ponderado_risco
         FROM fact_ensemble
         GROUP BY destino
         ORDER BY valor_ponderado_risco DESC
@@ -75,8 +79,8 @@ def render(st: Any, px: Any, conn: Any) -> None:
     st.markdown("#### rf_alto_valor_baixo_hist")
     high_low = run_query(
         conn,
-        """
-        SELECT no_doc, destino, mont_mi, score_r_pct, valor_ponderado_risco,
+        f"""
+        SELECT no_doc, destino, mont_mi, {risk_expr} AS score_r_pct, {risk_value_expr} AS valor_ponderado_risco,
                e_primeiro, dias_ultimo
         FROM fact_ensemble
         WHERE COALESCE(mont_mi,0) >= (
@@ -87,10 +91,38 @@ def render(st: Any, px: Any, conn: Any) -> None:
         LIMIT 200
         """,
     )
+    if high_low.empty:
+        high_low = run_query(
+            conn,
+            f"""
+            SELECT no_doc, destino, mont_mi, {risk_expr} AS score_r_pct, {risk_value_expr} AS valor_ponderado_risco,
+                   e_primeiro, dias_ultimo
+            FROM fact_ensemble
+            WHERE COALESCE(mont_mi,0) >= (
+                SELECT quantile_cont(COALESCE(mont_mi,0), 0.95) FROM fact_ensemble
+            )
+            ORDER BY valor_ponderado_risco DESC
+            LIMIT 200
+            """,
+        )
+        if not high_low.empty:
+            st.info("Filtro histórico estrito sem registros; exibindo alto valor (P95+) sem restrição de histórico.")
     st.dataframe(high_low, use_container_width=True)
 
     st.markdown("#### rf_tabela_criticidade")
     st.dataframe(risk.head(100), use_container_width=True)
+
+    render_component_ia_panel(
+        st=st,
+        conn=conn,
+        component_id="rf_scatter_risco_valor",
+        base_context={
+            "risk_top": risk.head(30).to_dict("records"),
+            "pareto_destino_top": pareto_dest.head(20).to_dict("records") if not pareto_dest.empty else [],
+        },
+        tab_id=TAB_ID,
+        key_suffix="risco",
+    )
 
 
 def _pareto_frame(df: pd.DataFrame, value_col: str) -> pd.DataFrame:
