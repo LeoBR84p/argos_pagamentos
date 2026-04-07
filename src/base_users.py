@@ -207,6 +207,16 @@ def _migrate_legacy_parquet_if_needed(legacy_path: Path, current_path: Path) -> 
 	"""Move base_users legado de input/users para input/processed quando necessario."""
 	if current_path.exists() or not legacy_path.exists():
 		return False
+
+	if legacy_path.is_dir():
+		if any(legacy_path.iterdir()):
+			raise IsADirectoryError(
+				f"Caminho legado inválido: {legacy_path} é diretório não vazio. "
+				"Remova ou mova os arquivos para concluir a migração."
+			)
+		legacy_path.rmdir()
+		return False
+
 	current_path.parent.mkdir(parents=True, exist_ok=True)
 	legacy_path.replace(current_path)
 	return True
@@ -314,6 +324,8 @@ def _truncate_area_depto(value: object) -> str | None:
 
 def _merge_deduplicate_and_sort(parquet_path: Path, incoming_df: pd.DataFrame, squash: bool = False) -> tuple[pd.DataFrame, int, int]:
 	"""Faz append lógico, deduplica e opcionalmente mantém apenas o registro mais recente por chave."""
+	_prepare_parquet_output_path(parquet_path)
+
 	if parquet_path.exists():
 		existing_df = pq.read_table(parquet_path).to_pandas()
 	else:
@@ -395,8 +407,24 @@ def _parquet_schema() -> pa.Schema:
 
 def _write_parquet_snappy(parquet_path: Path, df: pd.DataFrame) -> None:
 	"""Persiste DataFrame em parquet com compressão snappy e schema explícito."""
+	_prepare_parquet_output_path(parquet_path)
 	table = pa.Table.from_pandas(df, schema=_parquet_schema(), preserve_index=False)
 	pq.write_table(table, parquet_path, compression="snappy")
+
+
+def _prepare_parquet_output_path(parquet_path: Path) -> None:
+	"""Garante que o destino parquet seja arquivo e remove diretório vazio indevido."""
+	parquet_path.parent.mkdir(parents=True, exist_ok=True)
+
+	if not parquet_path.exists():
+		return
+
+	if parquet_path.is_dir():
+		if any(parquet_path.iterdir()):
+			raise IsADirectoryError(
+				f"Destino inválido: {parquet_path} é diretório não vazio e não pode ser sobrescrito como arquivo parquet."
+			)
+		parquet_path.rmdir()
 
 
 if __name__ == "__main__":
