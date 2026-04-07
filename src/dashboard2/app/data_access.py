@@ -143,47 +143,54 @@ def render_component_ia_panel(
     *,
     st: Any,
     conn: Any,
-    component_id: str,
-    base_context: dict[str, Any] | None = None,
+    available_components: dict[str, dict[str, Any]],
     tab_id: str = "",
     key_suffix: str = "",
 ) -> None:
-    """Renderiza bloco padrão de consulta IA com contexto do componente."""
-    ctx = dict(base_context or {})
-    ctx["component_id"] = component_id
-    if tab_id:
-        ctx["tab_id"] = tab_id
+    """Renderiza bloco de consulta IA com seleção de componentes de referência."""
+    component_ids = list(available_components.keys())
+    if not component_ids:
+        return
 
-    comp_df = run_query_params(
-        conn,
-        """
-        SELECT component_id, tab_id, description, calculation, analysis_guide
-        FROM ref_component_context
-        WHERE component_id = ?
-        LIMIT 1
-        """,
-        [component_id],
+    st.markdown("#### ia_consulta")
+    selected = st.multiselect(
+        "Selecionar componentes de referência para contexto IA",
+        options=component_ids,
+        default=component_ids[:1],
+        key=f"ia_components_{key_suffix}",
     )
-    if not comp_df.empty:
-        row = comp_df.iloc[0]
-        ctx["description"] = str(row.get("description", ""))
-        ctx["calculation"] = str(row.get("calculation", ""))
-        ctx["analysis_guide"] = str(row.get("analysis_guide", ""))
-        if not tab_id:
-            ctx["tab_id"] = str(row.get("tab_id", ""))
 
-    st.markdown(f"#### ia_consulta_{component_id}")
-    area_key = f"ia_question_{component_id}_{key_suffix}"
-    btn_key = f"ia_button_{component_id}_{key_suffix}"
-    out_key = f"ia_answer_{component_id}_{key_suffix}"
+    ctx: dict[str, Any] = {"tab_id": tab_id, "selected_components": selected}
+    for cid in selected:
+        comp_ctx = dict(available_components.get(cid, {}))
+        comp_df = run_query_params(
+            conn,
+            """
+            SELECT component_id, tab_id, description, calculation, analysis_guide
+            FROM ref_component_context
+            WHERE component_id = ?
+            LIMIT 1
+            """,
+            [cid],
+        )
+        if not comp_df.empty:
+            row = comp_df.iloc[0]
+            comp_ctx["description"] = str(row.get("description", ""))
+            comp_ctx["calculation"] = str(row.get("calculation", ""))
+            comp_ctx["analysis_guide"] = str(row.get("analysis_guide", ""))
+        ctx[cid] = comp_ctx
+
+    area_key = f"ia_question_{key_suffix}"
+    btn_key = f"ia_button_{key_suffix}"
+    out_key = f"ia_answer_{key_suffix}"
     question = st.text_area("Pergunta ad-hoc para IA", key=area_key)
     if st.button("Consultar IA", key=btn_key) and question.strip():
         answer = query_dashboard_ia(question.strip(), context=ctx)
         st.session_state[out_key] = answer
         payload = {
             "timestamp": datetime.now().isoformat(timespec="seconds"),
-            "tab_id": ctx.get("tab_id", ""),
-            "component_id": component_id,
+            "tab_id": tab_id,
+            "selected_components": selected,
             "question": question.strip(),
             "context_sent": ctx,
             "response": answer,
@@ -191,11 +198,11 @@ def render_component_ia_panel(
         path = LOG_DIR / "dashboard_ia_queries.jsonl"
         path.parent.mkdir(parents=True, exist_ok=True)
         with path.open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps(payload, ensure_ascii=False) + "\n")
+            fh.write(json.dumps(payload, ensure_ascii=False, default=str) + "\n")
         st.success("Consulta IA registrada.")
 
     if out_key in st.session_state:
-        st.text_area("Resposta IA", value=str(st.session_state[out_key]), height=180, key=f"ia_answer_box_{component_id}_{key_suffix}")
+        st.text_area("Resposta IA", value=str(st.session_state[out_key]), height=180, key=f"ia_answer_box_{key_suffix}")
 
 
 def format_brl(value: Any) -> str:

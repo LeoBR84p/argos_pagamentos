@@ -85,11 +85,13 @@ def render(st: Any, px: Any, conn: Any) -> None:
     render_component_ia_panel(
         st=st,
         conn=conn,
-        component_id="me_heatmap_concordancia_grupo",
-        base_context={
-            "min_grupos": int(min_grupos),
-            "heatmap_rows": heat.head(30).to_dict("records"),
-            "wi_proxy_top": wi.head(20).to_dict("records"),
+        available_components={
+            "me_taxa_sinalizacao": {"scores": scores.head(30).to_dict("records") if not scores.empty else []},
+            "me_consenso_curva": {"consensus": consensus.head(20).to_dict("records") if not consensus.empty else []},
+            "me_heatmap_concordancia_grupo": {"heatmap_rows": heat.head(30).to_dict("records") if not heat.empty else []},
+            "me_upset_modelos": {"intersections": inter.head(20).to_dict("records") if not inter.empty else []},
+            "me_correlacao_intragrupo": {"correlations": corr.head(20).to_dict("records") if not corr.empty else []},
+            "me_wi_pesos": {"wi_proxy_top": wi.head(20).to_dict("records") if not wi.empty else []},
         },
         tab_id=TAB_ID,
         key_suffix="modelos",

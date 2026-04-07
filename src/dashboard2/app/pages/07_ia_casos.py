@@ -1,12 +1,8 @@
 from __future__ import annotations
 
-import json
-from datetime import datetime
 from typing import Any
 
-from dashboard2.bedrock_client import query_dashboard_ia
-from dashboard2.app.data_access import ensemble_risk_expr, run_query, run_query_params, table_columns
-from paths import LOG_DIR
+from dashboard2.app.data_access import ensemble_risk_expr, render_component_ia_panel, run_query, run_query_params, table_columns
 
 
 TAB_ID = "tab_ia_casos"
@@ -14,7 +10,7 @@ TAB_ID = "tab_ia_casos"
 
 def render(st: Any, conn: Any) -> None:
     """Renderiza investigação de casos no_doc processados pela IA."""
-    st.subheader("Aba IA - Casos no_doc")
+    st.subheader("Aba Análise da IA")
     ens_cols = table_columns(conn, "fact_ensemble")
     risk_expr = ensemble_risk_expr(conn, alias="e")
     n_modelos_expr = "COALESCE(e.n_modelos_sinalizado, i.n_modelos_sinalizado, 0)" if "n_modelos_sinalizado" in ens_cols else "COALESCE(i.n_modelos_sinalizado, 0)"
@@ -90,7 +86,7 @@ def render(st: Any, conn: Any) -> None:
         current = row.iloc[0]
         st.markdown("#### ia_dossie_lateral")
         st.write(f"Motivo: {current.get('motivo_atipicidade', '')}")
-        st.write(f"Confianca IA: {current.get('confianca_ia', '')}")
+        st.write(f"Confiança IA: {current.get('confianca_ia', '')}")
 
         st.markdown("#### ia_textos_pagamento")
         for col in ["txt_hist_completo", "txt_hist_padrao", "txt_referencia", "txt_cabecalho"]:
@@ -125,27 +121,34 @@ def render(st: Any, conn: Any) -> None:
         st.dataframe(timeline, use_container_width=True)
 
     st.markdown("#### ia_consulta_ia_caso")
-    question = st.text_area("Pergunta ad-hoc para IA")
-    if st.button("Registrar consulta IA") and question.strip():
-        context = {
-            "tab_id": TAB_ID,
+    ia_components: dict[str, dict[str, Any]] = {
+        "ia_tabela_mestre": {"tabela_mestre": table[
+            ["no_doc", "unidade", "score_r_pct", "n_modelos_sinalizado",
+             "n_grupos_sinalizado", "grupos_detectaram", "valor_ponderado_risco",
+             "confianca_ia", "motivo_atipicidade"]
+        ].head(30).to_dict("records")},
+    }
+    if not row.empty:
+        current = row.iloc[0]
+        ia_components["ia_dossie_lateral"] = {
             "no_doc": str(selected),
-            "min_grupos": int(min_grupos),
-            "motivo_atipicidade": str(row.iloc[0].get("motivo_atipicidade", "")) if not row.empty else "",
-            "confianca_ia": str(row.iloc[0].get("confianca_ia", "")) if not row.empty else "",
+            "motivo_atipicidade": str(current.get("motivo_atipicidade", "")),
+            "confianca_ia": str(current.get("confianca_ia", "")),
         }
-        answer = query_dashboard_ia(question.strip(), context=context)
-        out = {
-            "timestamp": datetime.now().isoformat(timespec="seconds"),
-            "tab_id": TAB_ID,
-            "no_doc": str(selected),
-            "question": question.strip(),
-            "context_sent": context,
-            "response": answer,
+        ia_components["ia_textos_pagamento"] = {
+            col: str(current.get(col, "") or "").strip() or "em branco"
+            for col in ["txt_hist_completo", "txt_hist_padrao", "txt_referencia", "txt_cabecalho"]
         }
-        path = LOG_DIR / "dashboard_ia_queries.jsonl"
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with path.open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps(out, ensure_ascii=False) + "\n")
-        st.success("Consulta registrada.")
-        st.text_area("Resposta IA", value=answer, height=180)
+        ia_components["ia_cadastro_destino"] = {
+            "cadastro": cadastro.head(5).to_dict("records") if not cadastro.empty else [],
+        }
+        ia_components["ia_timeline_caso"] = {
+            "timeline": timeline.head(20).to_dict("records") if not timeline.empty else [],
+        }
+    render_component_ia_panel(
+        st=st,
+        conn=conn,
+        available_components=ia_components,
+        tab_id=TAB_ID,
+        key_suffix="ia_casos",
+    )

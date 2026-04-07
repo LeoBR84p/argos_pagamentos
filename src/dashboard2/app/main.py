@@ -31,12 +31,9 @@ def main() -> None:
                 "Comando",
                 "Saúde do Pipeline",
                 "Modelos e Ensemble",
-                "Risco Financeiro",
                 "Drift e Estabilidade",
                 "Explicabilidade",
-                "IA - Casos no_doc",
-                "Qualidade Cadastral",
-                "Pesquisa e Score",
+                "Análise da IA",
                 "Exportação e Evidências",
             ]
         )
@@ -48,18 +45,12 @@ def main() -> None:
         with tabs[2]:
             pages["03_modelos_ensemble"].render(st, px, conn)
         with tabs[3]:
-            pages["04_risco_financeiro"].render(st, px, conn)
-        with tabs[4]:
             pages["05_drift_estabilidade"].render(st, px, conn)
-        with tabs[5]:
+        with tabs[4]:
             pages["06_explicabilidade"].render(st, px, conn)
-        with tabs[6]:
+        with tabs[5]:
             pages["07_ia_casos"].render(st, conn)
-        with tabs[7]:
-            pages["08_qualidade_cadastral"].render(st, px, conn)
-        with tabs[8]:
-            pages["09_pesquisa_score"].render(st, conn)
-        with tabs[9]:
+        with tabs[6]:
             pages["10_exportacao"].render(st, conn)
     finally:
         conn.close()
@@ -98,7 +89,7 @@ def _render_top_kpis(st: Any, conn: Any) -> None:
                     (SELECT SUM(COALESCE(mont_mi,0)) FROM base_periodo) AS valor_total,
                     (SELECT COUNT(*) FROM docs_atipicos) AS total_atipicos,
                     (SELECT COALESCE(valor_atipico,0) FROM montante_atipico) AS valor_risco,
-                    (SELECT AVG(COALESCE({risk_expr},0)) FROM fact_ensemble) AS score_medio
+                    (SELECT AVG(COALESCE(score_r_pct,0)) FROM fact_ia WHERE score_r_pct IS NOT NULL) AS score_medio
                 """,
     )
     if df.empty:
@@ -110,7 +101,7 @@ def _render_top_kpis(st: Any, conn: Any) -> None:
         WITH by_month AS (
             SELECT
                 date_trunc('month', data_lancto) AS periodo,
-                SUM(COALESCE(valor_ponderado_risco,0)) AS valor_risco,
+                SUM(COALESCE(mont_mi,0)) AS valor_risco,
                 SUM(CASE WHEN {risk_expr} > 0 THEN 1 ELSE 0 END) AS total_atipicos
             FROM fact_ensemble
             WHERE data_lancto IS NOT NULL
@@ -153,7 +144,7 @@ def _render_top_kpis(st: Any, conn: Any) -> None:
         f"R$ {format_brl(valor_risco_mm)}",
         delta=(f"R$ {format_brl(delta_risco)}" if delta_risco is not None else None),
     )
-    c5.metric("cmd_kpi_score_r_medio", f"{float(row['score_medio']):.2f}%")
+    c5.metric("ScoreR médio (casos IA):", f"{float(row['score_medio']):.2f}%")
 
 
 def _apply_theme(st: Any) -> None:
@@ -185,12 +176,9 @@ def _load_pages() -> dict[str, Any]:
         "01_comando",
         "02_saude_pipeline",
         "03_modelos_ensemble",
-        "04_risco_financeiro",
         "05_drift_estabilidade",
         "06_explicabilidade",
         "07_ia_casos",
-        "08_qualidade_cadastral",
-        "09_pesquisa_score",
         "10_exportacao",
     ]
     return {name: importlib.import_module(f"dashboard2.app.pages.{name}") for name in names}

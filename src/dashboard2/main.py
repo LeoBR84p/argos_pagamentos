@@ -1,7 +1,10 @@
 from __future__ import annotations
 
-from dashboard2.app.main import main as app_main
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from dashboard2.app.main import main as app_main
 
 def main() -> None:
     """Delega execução para a aplicação modular do dashboard2."""

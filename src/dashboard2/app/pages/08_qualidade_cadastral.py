@@ -114,10 +114,12 @@ def render(st: Any, px: Any, conn: Any) -> None:
     render_component_ia_panel(
         st=st,
         conn=conn,
-        component_id="qc_grafo_rede",
-        base_context={
-            "network_sample": graph_df.head(40).to_dict("records"),
-            "oov_sample": oov_df.head(40).to_dict("records") if not oov_df.empty else [],
+        available_components={
+            "qc_completude_campos": {},
+            "qc_sem_match": {"missing_data": missing.head(30).to_dict("records") if not missing.empty else []},
+            "qc_conflitos": {"conflicts_data": conflicts.head(30).to_dict("records") if not conflicts.empty else []},
+            "qc_destinos_oov": {"oov_sample": oov_df.head(40).to_dict("records") if not oov_df.empty else []},
+            "qc_grafo_rede": {"network_sample": graph_df.head(40).to_dict("records") if not graph_df.empty else []},
         },
         tab_id=TAB_ID,
         key_suffix="qualidade",

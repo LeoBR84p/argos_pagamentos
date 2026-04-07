@@ -115,10 +115,13 @@ def render(st: Any, px: Any, conn: Any) -> None:
     render_component_ia_panel(
         st=st,
         conn=conn,
-        component_id="rf_scatter_risco_valor",
-        base_context={
-            "risk_top": risk.head(30).to_dict("records"),
-            "pareto_destino_top": pareto_dest.head(20).to_dict("records") if not pareto_dest.empty else [],
+        available_components={
+            "rf_waterfall_impacto": {"by_period": by_period.head(30).to_dict("records") if not by_period.empty else []},
+            "rf_pareto_destinos": {"pareto_destino_top": pareto_dest.head(20).to_dict("records") if not pareto_dest.empty else []},
+            "rf_pareto_no_doc": {"pareto_doc": risk.head(30).to_dict("records") if not risk.empty else []},
+            "rf_scatter_risco_valor": {"risk_top": risk.head(30).to_dict("records") if not risk.empty else []},
+            "rf_alto_valor_baixo_hist": {"high_low": high_low.head(20).to_dict("records") if not high_low.empty else []},
+            "rf_tabela_criticidade": {"critical": risk.head(30).to_dict("records") if not risk.empty else []},
         },
         tab_id=TAB_ID,
         key_suffix="risco",

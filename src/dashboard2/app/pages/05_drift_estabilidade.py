@@ -119,10 +119,12 @@ def render(st: Any, px: Any, conn: Any) -> None:
     render_component_ia_panel(
         st=st,
         conn=conn,
-        component_id="de_psi_por_feature",
-        base_context={
-            "drift_sample": drift.head(60).to_dict("records"),
-            "psi_summary": agg.head(20).to_dict("records") if not agg.empty else [],
+        available_components={
+            "de_psi_por_feature": {"psi_summary": agg.head(20).to_dict("records") if not agg.empty else []},
+            "de_ks_por_feature": {},
+            "de_drift_temporal": {},
+            "de_taxa_modelo_temporal": {"model_rate": model_rate.head(30).to_dict("records") if not model_rate.empty else []},
+            "de_alertas_estabilidade": {"drift_sample": drift.head(60).to_dict("records") if not drift.empty else []},
         },
         tab_id=TAB_ID,
         key_suffix="drift",

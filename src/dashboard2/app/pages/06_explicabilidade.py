@@ -14,25 +14,6 @@ def render(st: Any, px: Any, conn: Any) -> None:
     """Renderiza camada de explicabilidade e contexto de regras acionadas."""
     st.subheader("Aba Explicabilidade")
     risk_expr = ensemble_risk_expr(conn)
-
-    st.markdown("#### ex_contrib_features")
-    shap = run_query(
-        conn,
-        """
-        SELECT no_doc, modelo, atipico_degree
-        FROM fact_scores_modelos
-        WHERE atipico_degree IS NOT NULL
-        ORDER BY atipico_degree DESC
-        LIMIT 300
-        """,
-    )
-    st.dataframe(shap, use_container_width=True)
-
-    st.markdown("#### ex_desvio_referencia")
-    ruler = run_query(conn, "SELECT * FROM ref_ruler_scaler ORDER BY arquivo, feature")
-    st.dataframe(ruler, use_container_width=True)
-
-    st.markdown("#### ex_regras_acionadas")
     rules = run_query(
         conn,
         f"""
@@ -140,10 +121,10 @@ def render(st: Any, px: Any, conn: Any) -> None:
     render_component_ia_panel(
         st=st,
         conn=conn,
-        component_id="ex_radar_embedding",
-        base_context={
-            "embedding_sample": emb.head(30).to_dict("records") if not emb.empty else [],
-            "rules_sample": rules.head(20).to_dict("records") if not rules.empty else [],
+        available_components={
+            "ex_radar_embedding": {"embedding_sample": emb.head(30).to_dict("records") if not emb.empty else []},
+            "ex_scatter_embedding_2d": {},
+            "ex_texto_explicacao": {},
         },
         tab_id=TAB_ID,
         key_suffix="explicabilidade",

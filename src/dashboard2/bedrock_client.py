@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any
 
 from analyze_ia import _build_bedrock_client, _extract_text_from_bedrock_response, _prepare_token
+from paths import AWS_KEY_PATH
 
 
 def main() -> None:
@@ -28,7 +29,7 @@ def query_dashboard_ia(
         return "Pergunta vazia."
 
     try:
-        _prepare_token(token_file)
+        _prepare_token(_resolve_token_file(token_file))
         client = _build_bedrock_client(region or os.getenv("AWS_DEFAULT_REGION", "us-east-1"))
         model = model_id or os.getenv("BEDROCK_MODEL_ID", "mistral.mistral-large-3-675b-instruct")
 
@@ -56,6 +57,25 @@ def query_dashboard_ia(
         return parsed or "Resposta vazia do modelo."
     except Exception as exc:
         return f"IA indisponivel no momento: {exc}"
+
+
+def _resolve_token_file(token_file: Path | None) -> Path | None:
+    """Resolve caminho da chave AWS com fallback em root de runtime e diretório atual."""
+    candidates: list[Path] = []
+    if token_file is not None:
+        candidates.append(token_file)
+    candidates.extend([AWS_KEY_PATH, Path.cwd() / "aws.key"])
+
+    seen: set[str] = set()
+    for cand in candidates:
+        key = str(cand.resolve())
+        if key in seen:
+            continue
+        seen.add(key)
+        if cand.exists():
+            return cand
+
+    return token_file or AWS_KEY_PATH
 
 
 if __name__ == "__main__":
