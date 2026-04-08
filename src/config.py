@@ -80,7 +80,7 @@ TOTALLY_ATYPICAL = True
 ENSEMBLER_ENABLE_DEGREE_PERCENTILES = True  # camada analitica; nao altera voto binario
 
 # outcome_reader / analyze_ia
-MIN_MODELS_FOR_ANALYZE_IA = 8
+MIN_MODELS_FOR_ANALYZE_IA = 9
 
 # isolation forest
 ISOFOR_N_ESTIMATORS = 200

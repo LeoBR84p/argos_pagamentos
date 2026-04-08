@@ -137,7 +137,8 @@ python -m pytest --cov=src
     > Peso em k é a chance do modelo falhar (modelo não encontrar uma atipicidade), não confundir com Falso Positivo
     > O valor k indica, em uma votação cega (sem saber qual modelo está votando, mas assumindo um mínimo de 5 e na certeza de que 1 modelo subótimo vota) qual seria o número de modelos necessários para garantir 99% e 99,99% de certeza de que dados documentos contábeis são uma anomalia
     > O valor k é calibrado como uma taxa estimada de erro/novelty, que é um fator phi revisado humanamente (Human in the loop). O projeto foi iniciado com uma taxa de erro = 0,25 e novelty =0,75 (ou seja, após aplicação piloto, 75% dos valores atípicos foram assumidos como alterações legítimas de comportamento que não indicam erro). Ao longo do tempo, com a aplicação do método, uma matriz de confusão deve ser produzida, permitindo a atualização do fator phi e ajuste.
-    > O resultado dessa análise é informativo.
+    > O resultado dessa análise indica um corte mínimo K 99% ou K 99.99%
+    > Valor K deve ser alterado em config.py
 
         - python src/probability.py
         - python src/probability.py --only-prints
