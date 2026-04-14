@@ -1,49 +1,99 @@
 from dataclasses import dataclass, field
 from typing import List
 
+# seed canônica do projeto
+RANDOM_SEED = 67
+
 # início e fim do período de interesse
 START_TRAIN = "2024-01-01"
-END_TRAIN = "2026-02-28"
-START_SCORE = "2026-03-01"
-END_SCORE = "2026-03-31"
+END_TRAIN = "2025-12-31"
+START_FIT = "2026-01-01"
+END_FIT = "2026-01-31"
 
 # parâmetros SAP
 VARIANTE = "DECOIPAG"
 DATA_DE = START_TRAIN
-DATA_ATE = END_SCORE
+DATA_ATE = END_FIT
+
+# winsorizacao
+WINSOR_CLIP = 0.01
 
 # tipo_doc automatico
-
-DOC_AUTO = [ "00" , "12" , "15" , "16" , "17" , "19" , "1A" , "1C" , "1E" , "1F" , "1G" ,
-         "1M" , "1O" , "1Q" , "1R" , "1S" , "1T" , "1V" , "34" , "35" , "41" , "43" , 
-         "44" , "55" , "64" , "76" , "78" , "79" , "80" , "84" , "89" , "90" , "91" , 
-         "92" , "93" , "94" , "95" , "96" , "97" , "98" , "99" , "9A" , "9C" , "9E" , 
-         "9F" , "9G" , "9H" , "9I" , "9J" , "9K" , "9L" , "9M" , "9O" , "9Q" , "9R" , 
-         "9S" , "9T" , "9V" , "9X" , "9Y" , "9Z" , "AA" , "AB" , "AD" , "AE" , "AF" , 
-         "AG" , "AH" , "AI" , "AJ" , "AN" , "AS" , "AZ" , "BC" , "BT" , "C0" , "C1" , 
-         "C2" , "C3" , "C4" , "C5" , "C6" , "C7" , "C8" , "C9" , "CA" , "CD" , "CG" , 
-         "CH" , "CN" , "CP" , "CT" , "D0" , "D1" , "D2" , "DA" , "DG" , "DR" , "DZ" , 
-         "E1" , "E2" , "EB" , "EC" , "ER" , "ES" , "EU" , "EW" , "EX" , "FM" , "FP" , 
-         "JA" , "JB" , "JC" , "JP" , "JR" , "KA" , "KG" , "KN" , "KP" , "KR" , "KZ" , 
-         "L0" , "L1" , "L2" , "L3" , "L4" , "L5" , "L6" , "L7" , "L8" , "L9" , "LC" , 
-         "LD" , "LE" , "LG" , "LH" , "LI" , "LN" , "LP" , "LQ" , "LS" , "LT" , "LZ" , 
-         "MF" , "ML" , "N2" , "N4" , "N5" , "N6" , "N7" , "N8" , "NE" , "NF" , "NG" , 
-         "NH" , "NL" , "NO" , "NT" , "NX" , "PR" , "R1" , "RA" , "RB" , "RE" , "RJ" , 
-         "RN" , "RP" , "RV" , "S0" , "S2" , "SA" , "SB" , "SK" , "SU" , "T1" , "T2" , 
-         "T3" , "T4" , "T5" , "T6" , "T7" , "TA" , "TB" , "TC" , "TD" , "TE" , "TF" , 
-         "TG" , "TH" , "TI" , "TJ" , "TK" , "TL" , "TM" , "TN" , "TO" , "TP" , "TQ" , 
-         "TR" , "TS" , "TU" , "TV" , "TW" , "TX" , "TY" , "TZ" , "UA" , "UB" , "UE" , 
-         "VC" , "WA" , "WE" , "WI" , "WL" , "WN" , "ZA" , "ZP" , "ZR" , "ZS" , "ZV"]
+DOC_AUTO = [
+        "00" , "12" , "15" , "16" , "17" , "19" , "1A" , "1C" , "1E" , "1F" , "1G" ,
+        "1M" , "1O" , "1Q" , "1R" , "1S" , "1T" , "1V" , "34" , "35" , "41" , "43" , 
+        "44" , "55" , "64" , "76" , "78" , "79" , "80" , "84" , "89" , "90" , "91" , 
+        "92" , "93" , "94" , "95" , "96" , "97" , "98" , "99" , "9A" , "9C" , "9E" , 
+        "9F" , "9G" , "9H" , "9I" , "9J" , "9K" , "9L" , "9M" , "9O" , "9Q" , "9R" , 
+        "9S" , "9T" , "9V" , "9X" , "9Y" , "9Z" , "AA" , "AB" , "AD" , "AE" , "AF" , 
+        "AG" , "AH" , "AI" , "AJ" , "AN" , "AS" , "AZ" , "BC" , "BT" , "C0" , "C1" , 
+        "C2" , "C3" , "C4" , "C5" , "C6" , "C7" , "C8" , "C9" , "CA" , "CD" , "CG" , 
+        "CH" , "CN" , "CP" , "CT" , "D0" , "D1" , "D2" , "DA" , "DG" , "DR" , "DZ" , 
+        "E1" , "E2" , "EB" , "EC" , "ER" , "ES" , "EU" , "EW" , "EX" , "FM" , "FP" , 
+        "JA" , "JB" , "JC" , "JP" , "JR" , "KA" , "KG" , "KN" , "KP" , "KR" , "KZ" , 
+        "L0" , "L1" , "L2" , "L3" , "L4" , "L5" , "L6" , "L7" , "L8" , "L9" , "LC" , 
+        "LD" , "LE" , "LG" , "LH" , "LI" , "LN" , "LP" , "LQ" , "LS" , "LT" , "LZ" , 
+        "MF" , "ML" , "N2" , "N4" , "N5" , "N6" , "N7" , "N8" , "NE" , "NF" , "NG" , 
+        "NH" , "NL" , "NO" , "NT" , "NX" , "PR" , "R1" , "RA" , "RB" , "RE" , "RJ" , 
+        "RN" , "RP" , "RV" , "S0" , "S2" , "SA" , "SB" , "SK" , "SU" , "T1" , "T2" , 
+        "T3" , "T4" , "T5" , "T6" , "T7" , "TA" , "TB" , "TC" , "TD" , "TE" , "TF" , 
+        "TG" , "TH" , "TI" , "TJ" , "TK" , "TL" , "TM" , "TN" , "TO" , "TP" , "TQ" , 
+        "TR" , "TS" , "TU" , "TV" , "TW" , "TX" , "TY" , "TZ" , "UA" , "UB" , "UE" , 
+        "VC" , "WA" , "WE" , "WI" , "WL" , "WN" , "ZA" , "ZP" , "ZR" , "ZS" , "ZV"
+        ]
 
 # proporção do conjunto de teste em relação ao treino (para validação local)
-TEST_TO_TRAIN_RATIO = 0.2
+VAL_TO_TRAIN_RATIO = 0.2
+
+# outcome_reader / analyze_ia
+MIN_MODELS_FOR_ANALYZE_IA = 9
+C_REAL = 0.25 # taxa de confirmados sobre falso_positivos
 
 # shared tokens and numeric guards
 OOV_TOKEN = "OOV"
 OOV_CUT = 30
 AUTO_TOKEN = "AUTO"
-EMBEDDING_DIM = 10
-FEATURE_ABS_CLIP = 1_000_000.0
+EMBEDDING_DIM = 12 # atualizar conforme análise de embeddings
+FEATURE_ABS_CLIP = 1_000_000.0 # apenas um guardrail contra valores infinitos - valores de features não chegam a essa ordem de grandeza (são padronizados)
+
+# Isolation Kernel Embeddings (IK) - Configuração
+IK_EMBEDDING_DIM = EMBEDDING_DIM
+IK_N_ESTIMATORS = 200
+IK_PSI = 0.5
+IK_RANDOM_STATE = RANDOM_SEED
+IK_MIN_LANCAMENTOS = OOV_CUT
+IK_ANALYZE_EMBEDDING_KNN_SAMPLE_SIZE = 2_000
+IK_ANALYZE_EMBEDDING_KNN_NEIGHBORS = 10
+IK_ANALYZE_EMBEDDING_K_CANDIDATES = [5, 7, 10, 12, 15, 20]
+IK_SET_EMBEDDING_MIN_DIM = 5
+IK_SET_EMBEDDING_MAX_DIM = 20
+IK_TRAIN_EMBEDDING_CUMVAR_MIN = 0.55
+IK_TRAIN_EMBEDDING_OVERLAP_MIN = 0.40
+IK_TRAIN_EMBEDDING_KNN_QUALITY_SAMPLE = 2_000
+IK_TRAIN_EMBEDDING_KNN_QUALITY_NEIGHBORS = 10
+IK_ANALYZE_EMBEDDING_SCALAR_FEATURES = [
+    "mont_mi_z",
+    "tipo_doc_hot",
+    "sin_data",
+    "cos_data",
+    "dias_ultimo",
+    "e_primeiro",
+    "log1p_var_median_3m",
+]
+
+# Taxas de Contaminação
+ISOFOR_CONTAMINATION = 0.0107
+EIF_CONTAMINATION = 0.0069
+KNN_CONTAMINATION = 0.007
+FABOD_CONTAMINATION = 0.0084
+MCD_CONTAMINATION = 0.0205
+GMM_CONTAMINATION = 0.0448
+LOF_CONTAMINATION = 0.0033
+ECOD_CONTAMINATION = 0.0095
+HBOS_CONTAMINATION = 0.0059
+COPOD_CONTAMINATION = 0.0085
+BENFORDREGRESSION_CONTAMINATION = 0.0402
+KDEADAPTIVE_CONTAMINATION = 0.0086
 
 # Benford - Critérios de Nigrini https://en.wikipedia.org/wiki/Benford%27s_law#Forensic_accounting_application
 # Baseado em: Nigrini, M. J. (2012). Benford's Law: Applications for Forensic Accounting, Auditing, and Fraud Detection
@@ -70,22 +120,8 @@ BENFORD_CRITERIA = {
 IQR_MULTIPLIER_UPPER_BOUND = 3.0 # discutido por Tukey, J. W. 1977 - Exploratory Data Analysis, Addison-Wesley. Multiplicador mais alto que o tradicional 1.5 para reduzir falsos positivos em dados financeiros, que podem ter caudas mais pesadas.
 IQR_MULTIPLIER_LOWER_BOUND = 3.0 # regra de negocio para reduzir falsos positivos no limite inferior.
 
-# seed canônica do projeto
-RANDOM_SEED = 67
-
-# ensemble de modelos
-# 4 de 15 votantes (inclui GMM como 15o detector); elevar somente apos backtest
-ENSEMBLER_MIN_MODELS = 4
-TOTALLY_ATYPICAL = True
-ENSEMBLER_ENABLE_DEGREE_PERCENTILES = True  # camada analitica; nao altera voto binario
-
-# outcome_reader / analyze_ia
-MIN_MODELS_FOR_ANALYZE_IA = 9
-
 # isolation forest
 ISOFOR_N_ESTIMATORS = 200
-ISOFOR_CONTAMINATION = 0.0124
-# Fixed subsample chosen to balance tree diversity and representation of rare accounts under the 1M training cap; avoids the very small sample used by sklearn "auto".
 ISOFOR_MAX_SAMPLES = 100000
 ISOFOR_BOOTSTRAP = False
 ISOFOR_RANDOM_STATE = RANDOM_SEED
@@ -108,33 +144,7 @@ ISOFOR_FEATURE_COLUMNS = [
 # EIF (Extended Isolation Forest)
 EIF_N_ESTIMATORS = 200
 EIF_MAX_SAMPLES = 256
-
-# Isolation Kernel Embeddings (IK) - Configuração
-IK_EMBEDDING_DIM = 12  # valor default, será atualizado pelo pipeline
-IK_N_ESTIMATORS = 200
-IK_PSI = 0.5
-IK_RANDOM_STATE = RANDOM_SEED
-IK_MIN_LANCAMENTOS = OOV_CUT
-IK_ANALYZE_EMBEDDING_KNN_SAMPLE_SIZE = 2_000
-IK_ANALYZE_EMBEDDING_KNN_NEIGHBORS = 10
-IK_ANALYZE_EMBEDDING_K_CANDIDATES = [3, 5, 7, 10, 12, 15, 20, 25, 30]
-IK_ANALYZE_EMBEDDING_SCALAR_FEATURES = [
-    "mont_mi_z",
-    "tipo_doc_hot",
-    "sin_data",
-    "cos_data",
-    "dias_ultimo",
-    "e_primeiro",
-    "log1p_var_median_3m",
-]
-IK_SET_EMBEDDING_MIN_DIM = 5
-IK_SET_EMBEDDING_MAX_DIM = 50
-IK_TRAIN_EMBEDDING_CUMVAR_MIN = 0.55
-IK_TRAIN_EMBEDDING_OVERLAP_MIN = 0.40
-IK_TRAIN_EMBEDDING_KNN_QUALITY_SAMPLE = 2_000
-IK_TRAIN_EMBEDDING_KNN_QUALITY_NEIGHBORS = 10
 EIF_MAX_DEPTH = 8
-EIF_CONTAMINATION = 0.0031
 EIF_SCORE_BATCH_SIZE = 250_000
 EIF_TRAINING_ROWS_CAP = 1_000_000
 EIF_RANDOM_STATE = RANDOM_SEED
@@ -142,7 +152,6 @@ EIF_THRESHOLD_STABILITY_ALERT = 0.10
 
 # kNN (k-Nearest Neighbors)
 KNN_N_NEIGHBORS = 20
-KNN_CONTAMINATION = 0.0099
 KNN_METHOD = "largest"
 KNN_ALGORITHM = "ball_tree"
 KNN_N_JOBS = -1
@@ -153,7 +162,6 @@ KNN_RANDOM_STATE = RANDOM_SEED
 KNN_THRESHOLD_STABILITY_ALERT = 0.10
 
 # FastABOD (Fast Angle-Based Outlier Detection)
-FABOD_CONTAMINATION = 0.0134
 FABOD_N_NEIGHBORS = 10
 FABOD_METHOD = "fast"
 FABOD_ALGORITHM = "ball_tree"
@@ -163,22 +171,16 @@ FABOD_SCORE_BATCH_SIZE = 250_000
 FABOD_TRAINING_ROWS_CAP = 20_000
 FABOD_RANDOM_STATE = RANDOM_SEED
 FABOD_THRESHOLD_STABILITY_ALERT = 0.10
-# FABOD usa apenas 7 features escalares: o sinal angular degrada no espaco com embeddings.
 
 # MCD (Minimum Covariance Determinant)
-MCD_CONTAMINATION = 0.025
 MCD_SUPPORT_FRACTION = None  # alternativa para maior contaminacao: 0.75 (requer retreino)
 MCD_STORE_PRECISION = True
 MCD_SCORE_BATCH_SIZE = 250_000
 MCD_TRAINING_ROWS_CAP = 100_000
 MCD_RANDOM_STATE = RANDOM_SEED
 MCD_THRESHOLD_STABILITY_ALERT = 0.10
-# MCD usa apenas 7 features escalares (sem embeddings): queda de SNR em alta dimensao
-# e violacao da premissa gaussiana multivariada para embeddings densos.
 
 # GMM (Gaussian Mixture Model)
-# Variational Bayesian GMM: o numero efetivo de componentes e podado automaticamente
-# pelos pesos a posteriori, evitando grid search manual de n_components.
 GMM_N_COMPONENTS = 1
 GMM_MAX_COMPONENTS = 10
 GMM_WEIGHT_CONCENTRATION_PRIOR_TYPE = "dirichlet_process"
@@ -188,17 +190,13 @@ GMM_TOL = 1e-3
 GMM_REG_COVAR = 1e-6
 GMM_MAX_ITER = 100
 GMM_N_INIT = 1
-GMM_CONTAMINATION = 0.0182
 GMM_SCORE_BATCH_SIZE = 250_000
 GMM_TRAINING_ROWS_CAP = 100_000
 GMM_RANDOM_STATE = RANDOM_SEED
 GMM_THRESHOLD_STABILITY_ALERT = 0.10
-# GMM usa apenas 7 features escalares (sem embeddings): mesma justificativa do MCD.
-# BIC/AIC sao persistidos no meta para calibrao futura de k apos backtest.
 
 # local outlier factor
 LOF_N_NEIGHBORS = 20
-LOF_CONTAMINATION = 0.0028
 LOF_NOVELTY = True
 LOF_METRIC = "minkowski"
 LOF_P = 2
@@ -210,7 +208,6 @@ LOF_SCORE_BATCH_SIZE = 250_000
 LOF_RANDOM_STATE = RANDOM_SEED
 
 # ECOD (Empirical Cumulative Distribution Outlier Detection)
-ECOD_CONTAMINATION = 0.0077
 ECOD_N_JOBS = -1
 ECOD_TRAINING_ROWS_CAP = 1_000_000
 ECOD_SCORE_BATCH_SIZE = 250_000
@@ -228,7 +225,6 @@ ECOD_FEATURE_COLUMNS = [
 ]
 
 # HBOS (Histogram-Based Outlier Score)
-HBOS_CONTAMINATION = 0.0103
 HBOS_TRAINING_ROWS_CAP = 1_000_000
 HBOS_SCORE_BATCH_SIZE = 250_000
 HBOS_ZERO_VARIANCE_EPSILON = ECOD_ZERO_VARIANCE_EPSILON
@@ -238,17 +234,12 @@ HBOS_FALLBACK_BINS = 10
 HBOS_RANDOM_STATE = RANDOM_SEED
 
 # COPOD (Copula-Based Outlier Detection)
-COPOD_CONTAMINATION = 0.0081
 COPOD_N_JOBS = -1
 COPOD_TRAINING_ROWS_CAP = 1_000_000
 COPOD_ZERO_VARIANCE_EPSILON = ECOD_ZERO_VARIANCE_EPSILON
 COPOD_RANDOM_STATE = RANDOM_SEED
-# COPOD_SCORE_BATCH_SIZE: nao aplicavel. O COPOD requer score completo em uma chamada,
-# pois decision_function recalcula ECDF sobre os dados passados e batches geram
-# scores inconsistentes entre lotes.
 
 # Benford Adaptativo por Regressao
-BENFORDREGRESSION_CONTAMINATION = 0.0368
 BENFORDREGRESSION_MIN_LANCAMENTOS = OOV_CUT
 BENFORDREGRESSION_RIDGE_ALPHA = 1.0
 BENFORDREGRESSION_RF_N_ESTIMATORS = 200
@@ -256,10 +247,8 @@ BENFORDREGRESSION_RF_MAX_DEPTH = 8
 BENFORDREGRESSION_RF_MIN_SAMPLES_LEAF = 5
 BENFORDREGRESSION_RANDOM_STATE = RANDOM_SEED
 BENFORDREGRESSION_THRESHOLD_STABILITY_ALERT = 0.10
-# BENFORDREGRESSION_SCORE_BATCH_SIZE: nao aplicavel. Scoring por grupos agregados.
 
 # KDE Adaptativo
-KDEADAPTIVE_CONTAMINATION = 0.0183 # analise por elbow não foi benéfica para definir esse parâmetro; valor escolhido para manter a consistência com o benchmark inicial.
 KDEADAPTIVE_MIN_LANCAMENTOS = OOV_CUT
 KDEADAPTIVE_TRAIN_CAP_PER_ACCOUNT = 200
 KDEADAPTIVE_GLOBAL_TRAIN_CAP = 10_000
@@ -275,7 +264,6 @@ KDEADAPTIVE_SIZE_BUCKETS_ENABLED = True
 KDEADAPTIVE_SIZE_BUCKET_Q1 = 1.0 / 3.0
 KDEADAPTIVE_SIZE_BUCKET_Q2 = 2.0 / 3.0
 KDEADAPTIVE_SIZE_BUCKET_MIN_GROUPS = 20
-# KDEADAPTIVE_SCORE_BATCH_SIZE: nao aplicavel. Scoring por grupos agregados.
 
 @dataclass(frozen=True)
 class AutoencoderConfig:

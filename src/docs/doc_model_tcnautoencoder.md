@@ -93,7 +93,7 @@ Intuição: o modelo detecta "quebras de ritmo" temporal. Mesmo que cada ponto i
 | Dataset | Colunas utilizadas | Motivo |
 | --- | --- | --- |
 | painel_train.parquet + painel_test.parquet | 7 escalares + destino + area_depto + data_lancto + chaves base | treino temporal |
-| painel_score.parquet | mesmas colunas | inferencia temporal |
+| painel_fit.parquet | mesmas colunas | inferencia temporal |
 | dict_iqr.json | avg/median | enriquecimento de saída |
 
 ## 8. Saídas produzidas
@@ -193,4 +193,3 @@ As secoes 8.1+ deste arquivo registram os deltas as-is do modelo sobre esse cont
 2. Comparar threshold e percentis de atipico_degree entre rodadas consecutivas para detectar degradacao.
 3. Monitorar variação de volume de atipicos e drift_stats (quando disponivel) por período.
 4. Revisar casos top degree com apoio de avg/median e campos de explicabilidade (quando houver SHAP).
-

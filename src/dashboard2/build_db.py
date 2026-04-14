@@ -110,7 +110,7 @@ def _collect_sources() -> dict[str, Path]:
     coverage_index_log = LOG_DIR / "coverage_html" / "index.html"
     coverage_index = coverage_index_log if coverage_index_log.exists() else coverage_index_tests
     return {
-        "painel_score": PANEL_SCORE_PATH,
+        "PAINEL_FIT": PANEL_SCORE_PATH,
         "base_bp": BASE_BP_PATH,
         "analise": latest_analise,
         "ia_report": latest_ia_report,
@@ -163,7 +163,7 @@ def _drop_dashboard_tables(conn: Any) -> None:
 
 
 def _upsert_fact_pagamentos(conn: Any) -> None:
-    """Cria tabela fato de pagamentos a partir do painel_score."""
+    """Cria tabela fato de pagamentos a partir do PAINEL_FIT."""
     if not PANEL_SCORE_PATH.exists():
         conn.execute("CREATE TABLE IF NOT EXISTS fact_pagamentos AS SELECT * FROM (SELECT 1 AS no_data) WHERE 1=0")
         return

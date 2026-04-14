@@ -68,7 +68,7 @@ Intuição: e um modelo simples e muito rápido. Funciona bem quando a raridade 
 | Dataset | Colunas utilizadas | Motivo |
 | --- | --- | --- |
 | painel_train.parquet + painel_test.parquet | mont_mi_z/mont_mi_wz, log1p_var_median_3m, dias_ultimo, tipo_doc_hot | Treino |
-| painel_score.parquet | mesmas + campos base | Inferencia |
+| painel_fit.parquet | mesmas + campos base | Inferencia |
 | dict_iqr.json | avg/median por par destino-area_depto | Enriquecimento |
 
 ## 8. Saídas produzidas
@@ -126,7 +126,7 @@ As secoes 8.1+ deste arquivo registram os deltas as-is do modelo sobre esse cont
 3. Monta matriz de 4 features e remove variância zero.
 4. Treina HBOS (auto ou fallback_int).
 5. Calibra threshold no painel_test.
-6. Pontua painel_score em lotes.
+6. Pontua PAINEL_FIT em lotes.
 7. Loga drift + estatísticas de bins.
 8. Enriquece com dict_iqr por par (destino, area_depto), filtra atipicos e persiste artefatos.
 
@@ -159,4 +159,3 @@ As secoes 8.1+ deste arquivo registram os deltas as-is do modelo sobre esse cont
 2. Comparar threshold e percentis de atipico_degree entre rodadas consecutivas para detectar degradacao.
 3. Monitorar variação de volume de atipicos e drift_stats (quando disponivel) por período.
 4. Revisar casos top degree com apoio de avg/median e campos de explicabilidade (quando houver SHAP).
-

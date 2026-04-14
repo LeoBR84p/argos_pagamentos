@@ -6,7 +6,7 @@ Gerar a base de destinos unicos (base_bp) a partir do parquet SAP consolidado no
 
 ## Entrada
 
-- Arquivo: `input/sap_fbl1n_{START_TRAIN}_{END_SCORE}.parquet`
+- Arquivo: `input/sap_fbl1n_{START_TRAIN}_{END_FIT}.parquet`
 - Coluna obrigatoria: `destino`
 
 ## Regras de Transformacao

@@ -79,7 +79,7 @@ No projeto, usa-se a saída do modelo como degree monotono de anomalia e limiar 
 | Dataset | Colunas utilizadas | Motivo |
 | --- | --- | --- |
 | painel_train.parquet + painel_test.parquet | 7 escalares + destino + area_depto | Treino e calibração |
-| painel_score.parquet | mesmas features + campos base de output | Inferencia |
+| painel_fit.parquet | mesmas features + campos base de output | Inferencia |
 | dict_account_ik.json | category_to_vector | Embedding de conta |
 | dict_unit_ik.json | category_to_vector | Embedding de area |
 | dict_iqr.json | avg/median por par destino-area_depto | Enriquecimento |
@@ -146,7 +146,7 @@ As secoes 8.1+ deste arquivo registram os deltas as-is do modelo sobre esse cont
 4. Monta matriz: 7 escalares + embedding conta + embedding area.
 5. Treina KNN e calcula threshold_train_model.
 6. Calibra threshold_test_calibrated no painel_test.
-7. Pontua painel_score em lotes (decision_function).
+7. Pontua PAINEL_FIT em lotes (decision_function).
 8. Enriquece com dict_iqr, filtra atipicos e persiste artefatos.
 
 ### 9.2 Sinal e threshold
@@ -194,4 +194,3 @@ As secoes 8.1+ deste arquivo registram os deltas as-is do modelo sobre esse cont
 2. Comparar threshold e percentis de atipico_degree entre rodadas consecutivas para detectar degradacao.
 3. Monitorar variação de volume de atipicos e drift_stats (quando disponivel) por período.
 4. Revisar casos top degree com apoio de avg/median e campos de explicabilidade (quando houver SHAP).
-

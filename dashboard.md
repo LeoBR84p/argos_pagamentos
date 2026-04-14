@@ -6,7 +6,7 @@ Documentação de cada aba, seus componentes visuais, o que demonstram e como o 
 
 ## KPIs de Topo (faixa superior, visível em todas as abas)
 
-São cinco cards executivos exibidos na parte superior do dashboard, calculados sobre o período de score configurado em `config.py` (`START_SCORE` / `END_SCORE`).
+São cinco cards executivos exibidos na parte superior do dashboard, calculados sobre o período de score configurado em `config.py` (`START_FIT` / `END_FIT`).
 
 ### cmd_kpi_total_pagamentos
 
@@ -91,7 +91,7 @@ São cinco cards executivos exibidos na parte superior do dashboard, calculados 
 
 ### sp_matriz_status
 
-- **O que mostra:** tabela com cada artefato-fonte (`painel_score`, `base_bp`, `analise`, `ia_report`, `pipeline_log`, `drift_log`, `coverage_index`) e seu status (ok / faltante) com hash SHA-256.
+- **O que mostra:** tabela com cada artefato-fonte (`PAINEL_FIT`, `base_bp`, `analise`, `ia_report`, `pipeline_log`, `drift_log`, `coverage_index`) e seu status (ok / faltante) com hash SHA-256.
 - **Foco do analista:** qualquer artefato "faltante" significa que o dado correspondente não alimentou o dashboard. Verificar se a etapa do pipeline que o gera foi executada.
 
 ### sp_metricas_resultado

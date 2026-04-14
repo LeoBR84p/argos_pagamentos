@@ -48,7 +48,7 @@ Intuição: quanto maiores essas discrepancias, menos "natural" esta a distribui
 
 ## 4. Adaptações para o contexto BNDES
 
-1. Recorte temporal START_TRAIN ate END_SCORE em dados brutos.
+1. Recorte temporal START_TRAIN ate END_FIT em dados brutos.
 2. Segmentacao por empresa com tres visoes: geral (sem agrupamento adicional), area_depto e destino.
 3. Para area_depto e destino, grupos com menos de 30 ocorrencias no periodo sao agregados em OOV por empresa.
 4. Classificação MAD conforme BENFORD_CRITERIA em config.py.
@@ -63,7 +63,7 @@ Intuição: quanto maiores essas discrepancias, menos "natural" esta a distribui
 | Parametro | Valor | Localizacao em config.py | Justificativa |
 | --- | --- | --- | --- |
 | período inicial | START_TRAIN | START_TRAIN | baseline histórico |
-| período final | END_SCORE | END_SCORE | comparabilidade com ciclo score |
+| período final | END_FIT | END_FIT | comparabilidade com ciclo score |
 | critérios MAD | tabela por tipo_teste | BENFORD_CRITERIA | governança de classificação |
 
 ## 7. Dados de entrada
@@ -114,7 +114,7 @@ As secoes 8.1+ deste arquivo registram os deltas as-is do modelo sobre esse cont
 
 ### 9.1 Pipeline
 
-1. Carrega raw ledger e aplica recorte temporal START_TRAIN..END_SCORE.
+1. Carrega raw ledger e aplica recorte temporal START_TRAIN..END_FIT.
 2. Prepara base Benford (emp/area_depto/destino) e extrai digitos significativos de mont_mi.
 3. Calcula frequencias observadas para os tres tipo_teste em objeto_type geral, area_depto e destino.
 4. Calcula chi2 e MAD por grupo, com consolidacao no schema final.

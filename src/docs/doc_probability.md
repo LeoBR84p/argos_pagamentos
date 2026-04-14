@@ -6,7 +6,7 @@
 
 - **Arquivo:** src/probability.py
 - **Tipo:** Utilitario de análise de confiabilidade do ensemble
-- **Execução típica:** leitura dos outputs dos 15 modelos + `config.py` + `painel_score.parquet`; exibição de painel textual e escrita de `output/probabilidades.csv`
+- **Execução típica:** leitura dos outputs dos 15 modelos + `config.py` + `painel_fit.parquet`; exibição de painel textual e escrita de `output/probabilidades.csv`
 
 ---
 
@@ -29,7 +29,7 @@ Ao fim, o script imprime e salva o número mínimo de modelos (`k`) que precisam
 
 | Fonte | Conteúdo |
 | --- | --- |
-| `input/processed/painel_score.parquet` | Baseline total de registros e distribuição por `no_doc` |
+| `input/processed/painel_fit.parquet` | Baseline total de registros e distribuição por `no_doc` |
 | `output/{modelo}.parquet` ou `output/{modelo}.csv` | Saída de cada modelo com coluna `atipico` (usa o arquivo mais recente; se ausente, modelo permanece na tabela com zeros) |
 | `src/config.py` | Constantes `*_CONTAMINATION` para cada modelo que tenha esse parametro |
 
@@ -61,8 +61,8 @@ Modelos sem `contamination` no config usam o proprio `% atipicos` como fallback 
 
 ### 4.1 Terminologia
 
-- **`total_score_rows`**: número total de registros em `painel_score.parquet`.
-- **`total_unique_no_doc`**: número de `no_doc` unicos em `painel_score.parquet`.
+- **`total_score_rows`**: número total de registros em `painel_fit.parquet`.
+- **`total_unique_no_doc`**: número de `no_doc` unicos em `painel_fit.parquet`.
 - **`atypical_rows_i`**: registros com `atipico == 1` no output do modelo `i`.
 - **`model_no_doc_counts_i`**: serie indexada por `no_doc`, com contagem de registros atipicos por no_doc no output do modelo `i`.
 - **`fully_atypical_i`**: boolean series — True para `no_doc` em que **todos** os registros do score foram classificados como atipicos pelo modelo `i`:
@@ -185,7 +185,7 @@ Regra de segurança:
 ## 5. Algoritmo (fluxo de execução)
 
 ```text
-1. Carregar painel_score.parquet -> total_score_rows, no_doc_total_counts
+1. Carregar painel_fit.parquet -> total_score_rows, no_doc_total_counts
 2. Ler config.py -> contamination por modelo
 3. Para cada modelo (ordenado por arquivo-fonte):
    a. Localizar output mais recente (.parquet ou .csv)

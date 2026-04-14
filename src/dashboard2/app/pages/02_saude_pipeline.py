@@ -50,7 +50,7 @@ def render(st: Any, px: Any, conn: Any, manifest: dict[str, Any]) -> None:
 
     _render_section_title(st, "sp_matriz_status")
     status_rows = []
-    for key in ["painel_score", "base_bp", "analise", "ia_report", "pipeline_log", "drift_log"]:
+    for key in ["PAINEL_FIT", "base_bp", "analise", "ia_report", "pipeline_log", "drift_log"]:
         digest = manifest.get("hashes", {}).get(key, "")
         status_rows.append({"artefato": key, "status": "ok" if digest else "faltante"})
     st.dataframe(status_rows, use_container_width=True)

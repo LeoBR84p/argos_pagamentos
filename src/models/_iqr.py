@@ -40,7 +40,7 @@ def main() -> None:
 		log_execution_event(
 			logger,
 			executed_file=__file__,
-			process_step=f"1/{total_steps} - carregar painel_score",
+			process_step=f"1/{total_steps} - carregar PAINEL_FIT",
 			start_time=step_start,
 			end_time=step_end,
 			result=f"registros_lidos={len(df)}",

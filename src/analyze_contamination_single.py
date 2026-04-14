@@ -81,7 +81,7 @@ def _build_single_model_analysis(
 		"timestamp": timestamp,
 		"analysis_mode": "single_model",
 		"selected_model": model_name,
-		"painel_score_path": str(ac.PANEL_SCORE_PATH),
+		"PAINEL_FIT_path": str(ac.PANEL_SCORE_PATH),
 		"n_records_scored": int(n_records_scored),
 		"method": "ratio_of_percentiles_mad_detection",
 		"method_description": (
@@ -270,7 +270,7 @@ def _generate_single_html_report(analysis: dict[str, Any], model_name: str, mode
   <div class=\"meta\">
 	<p><strong>Generated at:</strong> {analysis['generated_at']}</p>
 	<p><strong>Selected model:</strong> {model_name}</p>
-	<p><strong>Painel score path:</strong> {analysis['painel_score_path']}</p>
+	<p><strong>Painel score path:</strong> {analysis['PAINEL_FIT_path']}</p>
 	<p><strong>Records scored:</strong> {analysis['n_records_scored']}</p>
 	<p><strong>Prefilter enabled:</strong> False</p>
   </div>
@@ -342,7 +342,7 @@ def main(logger: Any | None = None, model_name: str | None = None) -> None:
 		log_execution_event(
 			active_logger,
 			executed_file=__file__,
-			process_step="2/9 - carregar e preparar painel_score",
+			process_step="2/9 - carregar e preparar PAINEL_FIT",
 			start_time=step_start,
 			end_time=datetime.now(),
 			result=f"rows={len(score_df)}",

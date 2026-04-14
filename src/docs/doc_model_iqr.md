@@ -77,7 +77,7 @@ Intuição pratica: se o grupo tem dispersao pequena, o IQR fica pequeno e o met
 
 | Dataset | Colunas utilizadas | Motivo |
 | --- | --- | --- |
-| painel_score.parquet | id, emp, no_doc, tipo_doc, destino, area_depto, data_lancto, mont_mi | Chaves de identificacao + valor para teste de limite |
+| painel_fit.parquet | id, emp, no_doc, tipo_doc, destino, area_depto, data_lancto, mont_mi | Chaves de identificacao + valor para teste de limite |
 | dict_iqr.json | rows com iqr, lower_bound, upper_bound, avg, median por (destino, area_depto) | Limites de referência por par |
 
 ## 8. Saídas produzidas
@@ -130,7 +130,7 @@ As secoes 8.1+ deste arquivo registram os deltas as-is do modelo sobre esse cont
 
 ### 9.1 Pipeline
 
-1. Carrega painel_score.
+1. Carrega PAINEL_FIT.
 2. Valida colunas obrigatorias.
 3. Prepara chave destino.
 4. Carrega dict_iqr por par (destino, area_depto).

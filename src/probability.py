@@ -191,7 +191,7 @@ def main() -> None:
     print("PROBABILIDADES - METRICAS DE CONFIABILIDADE POR MODELO")
     print("=" * total_width)
     print(
-        f"Total de registros no painel_score : {total_score_rows:,}  |  "
+        f"Total de registros no PAINEL_FIT : {total_score_rows:,}  |  "
         f"Total de no_doc unicos: {total_unique_no_doc:,}  |  "
         f"C_real (media contaminacoes): {c_real * 100:.4f}%  |  "
         f"pct_k2: {pct_k2 * 100:.4f}%"

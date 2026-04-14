@@ -151,12 +151,12 @@ def main(logger: Any | None = None) -> None:
 		step_start = datetime.now()
 		score_df = _load_panel(PANEL_SCORE_PATH)
 		score_df = _prepare_reference_keys(score_df)
-		pbar.set_postfix_str(f"painel_score={len(score_df):,}")
+		pbar.set_postfix_str(f"PAINEL_FIT={len(score_df):,}")
 		pbar.update(1)
 		log_execution_event(
 			active_logger,
 			executed_file=__file__,
-			process_step=f"2/{total_stage_count} - carregar e preparar painel_score",
+			process_step=f"2/{total_stage_count} - carregar e preparar PAINEL_FIT",
 			start_time=step_start,
 			end_time=datetime.now(),
 			result=f"rows={len(score_df)}",
@@ -737,7 +737,7 @@ def _prepare_reference_keys(df: pd.DataFrame) -> pd.DataFrame:
 	if "destino" in out.columns:
 		out["destino"] = out["destino"].astype(str)
 	else:
-		raise KeyError("Coluna obrigatoria ausente no painel_score: esperado 'destino'.")
+		raise KeyError("Coluna obrigatoria ausente no PAINEL_FIT: esperado 'destino'.")
 	out["area_depto"] = out["area_depto"].map(lambda x: _normalize_category(x, fill_auto=True)).astype(str)
 	if "data_lancto" in out.columns:
 		out["data_lancto"] = pd.to_datetime(out["data_lancto"], errors="coerce")
@@ -1208,7 +1208,7 @@ def _collect_scores(
 		return {
 			"scores": arr,
 			"aligned": True,
-			"score_source": "decision_function(painel_score)",
+			"score_source": "decision_function(PAINEL_FIT)",
 			"score_signal": "normalizado: maior = mais anomalo",
 		}
 
@@ -1219,7 +1219,7 @@ def _collect_scores(
 		return {
 			"scores": arr,
 			"aligned": True,
-			"score_source": "decision_function(painel_score)",
+			"score_source": "decision_function(PAINEL_FIT)",
 			"score_signal": "normalizado: maior = mais anomalo",
 		}
 
@@ -1231,7 +1231,7 @@ def _collect_scores(
 			"score_source": "decision_scores_ do treino (proxy)",
 			"score_signal": "normalizado: maior = mais anomalo",
 			"copod_proxy": True,
-			"copod_proxy_note": "COPOD recalcula ECDF; parquet por registro do painel_score nao e alinhavel com score de treino.",
+			"copod_proxy_note": "COPOD recalcula ECDF; parquet por registro do PAINEL_FIT nao e alinhavel com score de treino.",
 		}
 
 	if model_name == "kdeadaptive":
@@ -1239,9 +1239,9 @@ def _collect_scores(
 		has_size_thresholds = isinstance(payload_obj.get("thresholds_by_size"), dict) and bool(
 			payload_obj.get("thresholds_by_size", {}).get("enabled", False)
 		)
-		score_source = "_build_score_groups(painel_score) com threshold neutro"
+		score_source = "_build_score_groups(PAINEL_FIT) com threshold neutro"
 		if has_size_thresholds:
-			score_source = "_build_score_groups(painel_score) com normalizacao por threshold de faixa n_train"
+			score_source = "_build_score_groups(PAINEL_FIT) com normalizacao por threshold de faixa n_train"
 		return {
 			"scores": arr,
 			"aligned": True,
@@ -1254,7 +1254,7 @@ def _collect_scores(
 		return {
 			"scores": arr,
 			"aligned": True,
-			"score_source": "_score_groups(painel_score) com threshold neutro",
+			"score_source": "_score_groups(PAINEL_FIT) com threshold neutro",
 			"score_signal": "normalizado: maior = mais anomalo",
 		}
 
@@ -1302,7 +1302,7 @@ def _compute_elbow_analysis(
 	analysis: dict[str, Any] = {
 		"generated_at": datetime.now().isoformat(timespec="seconds"),
 		"timestamp": timestamp,
-		"painel_score_path": str(PANEL_SCORE_PATH),
+		"PAINEL_FIT_path": str(PANEL_SCORE_PATH),
 		"n_records_scored": int(n_records_scored),
 		"method": "ratio_of_percentiles_mad_detection",
 		"method_description": (
@@ -1682,7 +1682,7 @@ def _generate_html_report(analysis: dict[str, Any], all_scores: dict[str, dict[s
   <h1>Contamination Calibration - Elbow Analysis</h1>
   <div class=\"meta\">
 	<p><strong>Generated at:</strong> {analysis['generated_at']}</p>
-	<p><strong>Painel score path:</strong> {analysis['painel_score_path']}</p>
+	<p><strong>Painel score path:</strong> {analysis['PAINEL_FIT_path']}</p>
 	<p><strong>Records scored:</strong> {analysis['n_records_scored']}</p>
 	<p><strong>Method:</strong> {analysis['method']}</p>
 	<p><strong>Description:</strong> {analysis['method_description']}</p>

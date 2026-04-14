@@ -15,7 +15,7 @@ Executar a análise de contamination para apenas um detector, sem prefilter, par
 ## 3. Escopo e diferenças vs analyze_contamination.py
 
 1. Processa **um único modelo** por execução.
-2. Usa **painel_score completo** (prefilter desligado por desenho).
+2. Usa **PAINEL_FIT completo** (prefilter desligado por desenho).
 3. Gera artefatos isolados com prefixo `single_{modelo}_{timestamp}` para não sobrescrever a análise global.
 4. Mantém a mesma heurística de elbow por razão de percentis com MAD.
 
@@ -23,7 +23,7 @@ Executar a análise de contamination para apenas um detector, sem prefilter, par
 
 | Fonte | Conteúdo |
 | --- | --- |
-| input/processed/painel_score.parquet | Base de score completa |
+| input/processed/painel_fit.parquet | Base de score completa |
 | model_artifacts/*.joblib ou .pt | Payload do modelo selecionado |
 | model_artifacts/dict_account_autoencoder.json | Dicionário de embeddings (quando aplicável) |
 | model_artifacts/dict_unit_autoencoder.json | Dicionário de embeddings (quando aplicável) |
@@ -31,7 +31,7 @@ Executar a análise de contamination para apenas um detector, sem prefilter, par
 ## 5. Fluxo técnico
 
 1. Validar arquivos obrigatórios.
-2. Carregar e preparar painel_score.
+2. Carregar e preparar PAINEL_FIT.
 3. Carregar dicionários de embedding.
 4. Carregar/construir matrizes precomputadas (cache).
 5. Coletar score somente do modelo selecionado no painel completo.

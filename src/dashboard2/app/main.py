@@ -5,7 +5,7 @@ from datetime import datetime
 from typing import Any
 
 from dashboard2.app.data_access import connect_dashboard_db, ensemble_risk_expr, format_brl, run_query
-from config import END_SCORE, START_SCORE
+from config import END_FIT, START_FIT
 
 
 def main() -> None:
@@ -59,8 +59,8 @@ def main() -> None:
 def _render_top_kpis(st: Any, conn: Any) -> None:
     """Renderiza faixa superior com KPIs executivos."""
     risk_expr = ensemble_risk_expr(conn)
-    start_fmt = datetime.strptime(START_SCORE, "%Y-%m-%d").strftime("%d/%m/%y")
-    end_fmt = datetime.strptime(END_SCORE, "%Y-%m-%d").strftime("%d/%m/%y")
+    start_fmt = datetime.strptime(START_FIT, "%Y-%m-%d").strftime("%d/%m/%y")
+    end_fmt = datetime.strptime(END_FIT, "%Y-%m-%d").strftime("%d/%m/%y")
 
     df = run_query(
         conn,
@@ -68,7 +68,7 @@ def _render_top_kpis(st: Any, conn: Any) -> None:
                 WITH base_periodo AS (
                     SELECT *
                     FROM fact_pagamentos
-                    WHERE CAST(data_lancto AS DATE) BETWEEN CAST('{START_SCORE}' AS DATE) AND CAST('{END_SCORE}' AS DATE)
+                    WHERE CAST(data_lancto AS DATE) BETWEEN CAST('{START_FIT}' AS DATE) AND CAST('{END_FIT}' AS DATE)
                 ),
                 docs_atipicos AS (
                     SELECT DISTINCT CAST(no_doc AS VARCHAR) AS no_doc

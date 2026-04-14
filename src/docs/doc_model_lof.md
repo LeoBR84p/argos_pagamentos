@@ -86,7 +86,7 @@ Se $LOF\_k(p)\gg 1$, o ponto e localmente anomalo. No projeto, esse conceito e c
 | Dataset | Colunas utilizadas | Motivo |
 | --- | --- | --- |
 | painel_train.parquet + painel_test.parquet | 7 escalares + destino + area_depto | Treino do LOF |
-| painel_score.parquet | mesmas features + chaves de output | Inferencia |
+| painel_fit.parquet | mesmas features + chaves de output | Inferencia |
 | dict_account_ik.json / dict_unit_ik.json | category_to_vector | Embeddings IK |
 | dict_iqr.json | avg/median por par destino-area_depto | Contexto de referência |
 
@@ -151,7 +151,7 @@ As secoes 8.1+ deste arquivo registram os deltas as-is do modelo sobre esse cont
 3. Prepara treino e aplica cap estratificado.
 4. Ajusta RobustScaler em log1p_var_median_3m.
 5. Treina LOF.
-6. Aplica score em lotes no painel_score.
+6. Aplica score em lotes no PAINEL_FIT.
 7. Registra drift stats e threshold_degree.
 8. Enriquece com referências e filtra atipicos.
 9. Persiste modelo/meta/saídas.
@@ -173,7 +173,7 @@ As secoes 8.1+ deste arquivo registram os deltas as-is do modelo sobre esse cont
 
 | Feature | Tipo | Origem no painel | Transformacao no modelo | Fill value |
 | --- | --- | --- | --- | --- |
-| mont_mi_z ou mont_mi_wz | float | painel_score / fallback treino | convertido para float32 e clipped por FEATURE_ABS_CLIP | 0.0 |
+| mont_mi_z ou mont_mi_wz | float | PAINEL_FIT / fallback treino | convertido para float32 e clipped por FEATURE_ABS_CLIP | 0.0 |
 | tipo_doc_hot | int/float | features.py | convertido para float32 | 0.0 |
 | sin_data | float | features.py | convertido para float32 | 0.0 |
 | cos_data | float | features.py | convertido para float32 | 0.0 |
@@ -220,4 +220,3 @@ Notas operacionais:
 2. Comparar threshold e percentis de atipico_degree entre rodadas consecutivas para detectar degradacao.
 3. Monitorar variação de volume de atipicos e drift_stats (quando disponivel) por período.
 4. Revisar casos top degree com apoio de avg/median e campos de explicabilidade (quando houver SHAP).
-

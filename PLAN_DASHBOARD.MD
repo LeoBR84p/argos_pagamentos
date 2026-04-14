@@ -57,9 +57,9 @@ Requisitos dessa geração automática:
 
 | Tabela | Conteúdo | Fonte |
 | --- | --- | --- |
-| `fact_pagamentos` | Fatos por lançamento e documento (valor, datas, emp, unidade, destino, tipo_doc, area_depto, mont_mi, mont_mi_z) | painel_score.parquet |
+| `fact_pagamentos` | Fatos por lançamento e documento (valor, datas, emp, unidade, destino, tipo_doc, area_depto, mont_mi, mont_mi_z) | painel_fit.parquet |
 | `fact_scores_modelos` | Flag binária (`atipico_{model}`), grau (`atipico_degree_{model}`) e peso Wi por modelo para cada registro | output/*.parquet + outcome_reader |
-| `fact_ensemble` | Decisão final por no_doc: `n_modelos_sinalizado`, `n_grupos_sinalizado`, `grupos_detectaram`, `modelos_detectaram`, `score_r_pct`, `totally_atypical` | outcome_reader consolidado |
+| `fact_ensemble` | Decisão final por no_doc: `n_modelos_sinalizado`, `n_grupos_sinalizado`, `grupos_detectaram`, `modelos_detectaram`, `score_r_pct` | outcome_reader consolidado |
 | `fact_ia` | Resultados do analyze_ia: `motivo_atipicidade`, `confianca_ia`, `embedding_context` (6 dicionários), `features_context`, textos de pagamento (`txt_hist_completo`, `txt_hist_padrao`, `txt_referencia`, `txt_cabecalho`) | analyze_ia_report_*.parquet |
 | `fact_pipeline_log` | Execuções do pipeline parseadas do JSONL: user, arquivo, etapa, inicio, fim, resultado, métricas extraídas | log/pipeline_log.jsonl |
 | `fact_drift` | Métricas de drift por feature e por modelo, parseadas do log de drift | log/drift_log.jsonl |
@@ -465,7 +465,7 @@ Cada componente é identificado por um `component_id` único (ex: `cmd_kpi_valor
   "tab_id": "tab_comando",
   "display_name": "Valor Ponderado em Risco",
   "description": "Soma de (score_r_pct × mont_mi) para todos os no_doc sinalizados no período. Representa a exposição financeira ajustada pela probabilidade de atipicidade real.",
-  "data_source": "fact_ensemble JOIN fact_pagamentos ON keys; WHERE n_modelos_sinalizado >= ENSEMBLER_MIN_MODELS",
+  "data_source": "fact_ensemble JOIN fact_pagamentos ON keys; WHERE n_modelos_sinalizado >= 4",
   "calculation": "SUM(score_r_pct * mont_mi) agrupado por período. score_r_pct = (1 − ∏ P_err,i) × φ conforme outcome_reader.py. mont_mi é o valor original em moeda interna.",
   "analysis_guide": "Valores altos indicam concentração de risco. Comparar com período anterior para identificar tendência. Se o valor crescer sem aumento proporcional de registros atípicos, indica que os novos sinalizados têm valores unitários mais altos. Investigar no_doc com maior contribuição individual via tab_risco_financeiro.rf_pareto_no_doc.",
   "related_components": ["cmd_kpi_atipicos", "cmd_kpi_score_r_medio", "rf_waterfall_impacto"],
@@ -504,7 +504,7 @@ Cada aba também possui registro de contexto, descrevendo a narrativa analítica
   "analysis_guide": "Começar pelos KPIs de topo. Se valor_ponderado_risco cresceu, verificar se é por volume ou por intensidade. Usar rankings para direcionar drill-down. Os Top 10 no_doc geralmente concentram >50% do valor em risco.",
   "related_components": ["tab_risco_financeiro", "tab_ia_casos"],
   "filters_applicable": ["período", "area_depto"],
-  "caveats": "KPIs refletem apenas registros com n_modelos_sinalizado >= ENSEMBLER_MIN_MODELS (atualmente 4)."
+  "caveats": "KPIs refletem apenas registros com n_modelos_sinalizado >= 4."
 }
 
 ### 11.5 Fluxo de Consulta Ad-Hoc à IA

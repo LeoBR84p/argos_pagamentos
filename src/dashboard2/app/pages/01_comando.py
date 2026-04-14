@@ -8,7 +8,7 @@ import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 
 from dashboard2.app.data_access import format_brl, render_component_ia_panel, run_query
-from config import END_SCORE, START_SCORE
+from config import END_FIT, START_FIT
 
 
 TAB_ID = "tab_comando"
@@ -55,8 +55,8 @@ SECTION_META: dict[str, dict[str, str]] = {
 def render(st: Any, px: Any, conn: Any) -> None:
     """Renderiza visão executiva de comando."""
     st.subheader("Aba Comando")
-    start_fmt = datetime.strptime(START_SCORE, "%Y-%m-%d").strftime("%d/%m/%y")
-    end_fmt = datetime.strptime(END_SCORE, "%Y-%m-%d").strftime("%d/%m/%y")
+    start_fmt = datetime.strptime(START_FIT, "%Y-%m-%d").strftime("%d/%m/%y")
+    end_fmt = datetime.strptime(END_FIT, "%Y-%m-%d").strftime("%d/%m/%y")
 
     _render_section_title(st, "cmd_chart_tendencia_temporal")
     trend = run_query(
@@ -66,7 +66,7 @@ def render(st: Any, px: Any, conn: Any) -> None:
                COUNT(*) AS total_pagamentos,
                SUM(COALESCE(mont_mi,0)) AS valor_total
         FROM fact_pagamentos
-        WHERE CAST(data_lancto AS DATE) BETWEEN CAST('{START_SCORE}' AS DATE) AND CAST('{END_SCORE}' AS DATE)
+        WHERE CAST(data_lancto AS DATE) BETWEEN CAST('{START_FIT}' AS DATE) AND CAST('{END_FIT}' AS DATE)
         GROUP BY 1
         ORDER BY 1
         """,
@@ -103,7 +103,7 @@ def render(st: Any, px: Any, conn: Any) -> None:
         f"""
         SELECT CAST(data_lancto AS DATE) AS data_lancto
         FROM fact_pagamentos
-        WHERE CAST(data_lancto AS DATE) BETWEEN CAST('{START_SCORE}' AS DATE) AND CAST('{END_SCORE}' AS DATE)
+        WHERE CAST(data_lancto AS DATE) BETWEEN CAST('{START_FIT}' AS DATE) AND CAST('{END_FIT}' AS DATE)
         """,
     )
     if not heat.empty and "data_lancto" in heat.columns:
@@ -129,7 +129,7 @@ def render(st: Any, px: Any, conn: Any) -> None:
         f"""
         SELECT area_depto AS "Área/Depto", SUM(COALESCE(mont_mi,0)) AS mont_mi
         FROM fact_pagamentos
-        WHERE CAST(data_lancto AS DATE) BETWEEN CAST('{START_SCORE}' AS DATE) AND CAST('{END_SCORE}' AS DATE)
+        WHERE CAST(data_lancto AS DATE) BETWEEN CAST('{START_FIT}' AS DATE) AND CAST('{END_FIT}' AS DATE)
         GROUP BY area_depto
         ORDER BY mont_mi DESC
         LIMIT 20
@@ -152,7 +152,7 @@ def render(st: Any, px: Any, conn: Any) -> None:
           SUM(COALESCE(p.mont_mi,0)) AS mont_mi
         FROM fact_pagamentos p
         LEFT JOIN dim_destino_bp b ON CAST(p.destino AS VARCHAR) = CAST(b.destino AS VARCHAR)
-        WHERE CAST(p.data_lancto AS DATE) BETWEEN CAST('{START_SCORE}' AS DATE) AND CAST('{END_SCORE}' AS DATE)
+        WHERE CAST(p.data_lancto AS DATE) BETWEEN CAST('{START_FIT}' AS DATE) AND CAST('{END_FIT}' AS DATE)
         GROUP BY p.destino
         ORDER BY mont_mi DESC
         LIMIT 20

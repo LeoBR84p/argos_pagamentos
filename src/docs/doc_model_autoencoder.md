@@ -92,7 +92,7 @@ Intuição: dados frequentes no treino sao comprimidos/reconstruidos com erro ba
 | Dataset | Colunas utilizadas | Motivo |
 | --- | --- | --- |
 | painel_train.parquet + painel_test.parquet | 7 escalares + destino + area_depto + chaves base | treino e calibração |
-| painel_score.parquet | mesmas + campos base | inferencia |
+| painel_fit.parquet | mesmas + campos base | inferencia |
 | model_artifacts/ruler.json | mean/std de mont_mi_w, dias_ultimo e log1p_var_median_3m | padronizacao aplicada no autoencoder |
 | dict_iqr.json | avg/median por grupo/fallback | enriquecimento |
 
@@ -159,7 +159,7 @@ As secoes 8.1+ deste arquivo registram os deltas as-is do modelo sobre esse cont
 3. Carrega ruler.json e aplica z-score em dias_ultimo e log1p_var_median_3m; monta matriz escalar e indices categóricos.
 4. Treina autoencoder com early stopping.
 5. Calibra threshold no painel_test.
-6. Pontua painel_score e gera mascaras atipicas.
+6. Pontua PAINEL_FIT e gera mascaras atipicas.
 7. Enriquece com dict_iqr, calcula SHAP e persiste saídas/artefatos.
 
 ### 9.2 Sinal e threshold
@@ -191,4 +191,3 @@ As secoes 8.1+ deste arquivo registram os deltas as-is do modelo sobre esse cont
 2. Comparar threshold e percentis de atipico_degree entre rodadas consecutivas para detectar degradacao.
 3. Monitorar variação de volume de atipicos e drift_stats (quando disponivel) por período.
 4. Revisar casos top degree com apoio de avg/median e campos de explicabilidade (quando houver SHAP).
-

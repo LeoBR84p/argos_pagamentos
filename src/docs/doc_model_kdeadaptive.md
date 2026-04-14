@@ -55,7 +55,7 @@ Assim, degree > 1 significa exceder o limite de raridade daquele contexto.
 1. Treino de KDE por chave (destino, area_depto) com mínimo de lancamentos.
 2. Fallback para KDE global em contas novas/insuficientes.
 3. Threshold duplo: threshold local e threshold_global.
-4. Propagacao de score por grupo para linhas do painel_score.
+4. Propagacao de score por grupo para linhas do PAINEL_FIT.
 5. Campo adicional is_new_account no output final.
 
 ## 5. Premissas adotadas
@@ -90,7 +90,7 @@ Assim, degree > 1 significa exceder o limite de raridade daquele contexto.
 | Dataset | Colunas utilizadas | Motivo |
 | --- | --- | --- |
 | painel_train.parquet + painel_test.parquet | mont_mi_z/mont_mi_wz, log1p_var_median_3m, dias_ultimo, sin_data, cos_data, destino, area_depto | Treino por grupo |
-| painel_score.parquet | mesmas + campos base | Inferencia |
+| painel_fit.parquet | mesmas + campos base | Inferencia |
 | dict_iqr.json | avg/median por par (destino, area_depto) | Enriquecimento |
 
 ## 8. Saídas produzidas
@@ -149,7 +149,7 @@ As secoes 8.1+ deste arquivo registram os deltas as-is do modelo sobre esse cont
 3. Treina KDE por grupo e KDE global.
 4. Calcula threshold e threshold_global por quantil de contamination.
 5. Calibra threshold_test_calibrated no painel_test.
-6. Pontua grupos do painel_score (score_raw, atipico_degree, atipico).
+6. Pontua grupos do PAINEL_FIT (score_raw, atipico_degree, atipico).
 7. Propaga score de grupo para linhas, enriquece com dict_iqr por (destino, area_depto) e filtra atipicos.
 8. Persiste modelo/meta/saídas.
 
@@ -181,4 +181,3 @@ As secoes 8.1+ deste arquivo registram os deltas as-is do modelo sobre esse cont
 2. Comparar threshold e percentis de atipico_degree entre rodadas consecutivas para detectar degradacao.
 3. Monitorar variação de volume de atipicos e drift_stats (quando disponivel) por período.
 4. Revisar casos top degree com apoio de avg/median e campos de explicabilidade (quando houver SHAP).
-

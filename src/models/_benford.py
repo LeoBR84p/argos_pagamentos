@@ -19,7 +19,7 @@ import pyarrow.parquet as pq
 from scipy.stats import chi2
 from tqdm import tqdm
 
-from config import BENFORD_CRITERIA, BENFORD_MIN, END_SCORE, START_TRAIN
+from config import BENFORD_CRITERIA, BENFORD_MIN, END_FIT, START_TRAIN
 from helpers import get_general_logger, log_execution_event, _format_brl_series
 from paths import (
     BENFORD_META_PATH,
@@ -61,7 +61,7 @@ def main() -> None:
         )
         pbar.update(1)
 
-        print(f"Período: {START_TRAIN} a {END_SCORE}")
+        print(f"Período: {START_TRAIN} a {END_FIT}")
         print(f"Registros no período: {len(train_df):,}")
 
         step_start = datetime.now()
@@ -151,7 +151,7 @@ def _load_and_filter_period(panel_paths: list[Path]) -> pd.DataFrame:
     df["data_lancto"] = pd.to_datetime(df["data_lancto"], errors="coerce")
 
     start_dt = pd.to_datetime(START_TRAIN)
-    end_dt = pd.to_datetime(END_SCORE)
+    end_dt = pd.to_datetime(END_FIT)
     mask = (df["data_lancto"] >= start_dt) & (df["data_lancto"] <= end_dt)
     return df.loc[mask].copy()
 
@@ -417,7 +417,7 @@ def _build_geral_chi2_meta(benford_results: dict[str, Any], panel_paths: list[Pa
         },
         "parameters": {
             "start_train": str(START_TRAIN),
-            "end_score": str(END_SCORE),
+            "END_FIT": str(END_FIT),
             "benford_min": int(BENFORD_MIN),
             "criteria": BENFORD_CRITERIA,
         },

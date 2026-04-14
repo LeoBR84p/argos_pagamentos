@@ -28,7 +28,7 @@ BASE_USERS = PROCESSED_DIR / "base_users.parquet"
 GENERAL_LEDGER_PATH = PROCESSED_DIR / "general_ledger.parquet"
 PANEL_TRAIN_PATH = PROCESSED_DIR / "painel_train.parquet"
 PANEL_TEST_PATH = PROCESSED_DIR / "painel_test.parquet"
-PANEL_SCORE_PATH = PROCESSED_DIR / "painel_score.parquet"
+PANEL_SCORE_PATH = PROCESSED_DIR / "painel_fit.parquet"
 BASE_BP_PATH = PROCESSED_DIR / "base_bp.parquet"
 
 # Shared dictionaries/config artifacts

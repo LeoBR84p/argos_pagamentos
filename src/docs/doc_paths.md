@@ -36,7 +36,7 @@ Documentar as constantes de caminhos de src/paths.py e seu papel no fluxo de dad
 | RAW_LEDGER_PATH | input/lanc_contabeis_sap.parquet | src/ingestion.py | src/features.py, src/models/_benford.py |
 | PANEL_TRAIN_PATH | input/processed/painel_train.parquet | src/features.py | src/train_embedding_ik.py, src/models/_*.py, src/analyze_embedding.py |
 | PANEL_TEST_PATH | input/processed/painel_test.parquet | src/features.py | src/models/_*.py (modelos que usam teste) |
-| PANEL_SCORE_PATH | input/processed/painel_score.parquet | src/features.py | src/models/_*.py, src/outcome_reader.py, src/probability.py, src/analyze_contamination.py |
+| PANEL_SCORE_PATH | input/processed/painel_fit.parquet | src/features.py | src/models/_*.py, src/outcome_reader.py, src/probability.py, src/analyze_contamination.py |
 
 ### Modelos e metadados
 

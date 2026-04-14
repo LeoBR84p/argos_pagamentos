@@ -76,7 +76,7 @@ Pontos com baixa verossimilhanca $p(x)$ tendem a receber maior score de anomalia
 | Dataset | Colunas utilizadas | Motivo |
 | --- | --- | --- |
 | painel_train.parquet + painel_test.parquet | 7 escalares | Treino e calibração |
-| painel_score.parquet | mesmas + campos base | Inferencia |
+| painel_fit.parquet | mesmas + campos base | Inferencia |
 | dict_iqr.json | avg/median por par destino-area_depto | Enriquecimento |
 
 ## 8. Saídas produzidas
@@ -133,7 +133,7 @@ As secoes 8.1+ deste arquivo registram os deltas as-is do modelo sobre esse cont
 2. Prepara treino e aplica cap.
 3. Treina GMM e coleta convergencia/BIC/AIC.
 4. Calibra threshold no painel_test.
-5. Pontua painel_score em lotes.
+5. Pontua PAINEL_FIT em lotes.
 6. Enriquece com dict_iqr por par (destino, area_depto), filtra atipicos e persiste artefatos.
 
 ### 9.2 Sinal e threshold
@@ -163,4 +163,3 @@ As secoes 8.1+ deste arquivo registram os deltas as-is do modelo sobre esse cont
 2. Comparar threshold e percentis de atipico_degree entre rodadas consecutivas para detectar degradacao.
 3. Monitorar variação de volume de atipicos e drift_stats (quando disponivel) por período.
 4. Revisar casos top degree com apoio de avg/median e campos de explicabilidade (quando houver SHAP).
-

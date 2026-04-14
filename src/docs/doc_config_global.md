@@ -46,18 +46,8 @@ Este grupo concentra parametros transversais usados por multiplos componentes: e
 **Referência (ABNT):**
 > TENSORFLOW. tf.keras.layers.TextVectorization. TensorFlow API Docs, 2024. Disponivel em: <https://www.tensorflow.org/api_docs/python/tf/keras/layers/TextVectorization>. Acesso em: 15 mar. 2026. (Uso de token especial para vocabulario com categorias fora do conjunto observado.)
 
-#### TOTALLY_ATYPICAL = True
-
-**Intuição:** habilita filtro adicional de coesao por documento para manter apenas grupos de lançamentos atípicos onde todos os registros de um mesmo documento contábel tenham atendido ao critério de sinalização de atipicidade.
-**Efeito de aumentar:** nao aplicavel (booleano); quando habilitado, aumenta rigor do filtro por grupo.
-**Efeito de diminuir:** nao aplicavel; quando desabilitado, preserva maior volume de grupos candidatos.
-**Premissa subjacente:** no uso atual, a triagem prioriza grupos totalmente consistentes com sinal atipico para reduzir ruido operacional.
-**Referência (ABNT):**
-> SCIKIT-LEARN DEVELOPERS. sklearn.ensemble.VotingClassifier. scikit-learn API Reference, 2025. Disponivel em: <https://scikit-learn.org/stable/modules/generated/sklearn.ensemble.VotingClassifier.html>. Acesso em: 15 mar. 2026. (Referência de mecanismo de voto; a regra especifica de grupo e customizacao local do projeto.)
-
 ### Como modificar com segurança
 
 - EMBEDDING_DIM: requer retreino do autoencoder e reexecucao dos modelos que dependem dos dicts gerados por ele.
 - FEATURE_ABS_CLIP: requer reexecucao dos scripts/modelos que aplicam clip numerico (ex.: analyze_contamination, train_embedding_ik, autoencoder).
 - OOV_TOKEN e AUTO_TOKEN: requer regenerar dicionarios e reexecutar modelos que usam embeddings categoricos para evitar incompatibilidade de chaves.
-- TOTALLY_ATYPICAL: exige apenas reexecucao da camada de consolidação/análise (sem retreino dos modelos base).

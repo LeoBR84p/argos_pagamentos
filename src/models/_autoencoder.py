@@ -203,7 +203,7 @@ def main() -> None:
         step_start = datetime.now()
         _validate_required_columns(train_df, "painel_train")
         _validate_required_columns(test_df, "painel_test")
-        _validate_required_columns(score_df, "painel_score")
+        _validate_required_columns(score_df, "PAINEL_FIT")
         _log_step(2, "validar colunas obrigatorias", step_start, "validacao_ok")
         pbar.update(1)
 

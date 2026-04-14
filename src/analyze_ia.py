@@ -19,7 +19,7 @@ from botocore.exceptions import ProxyConnectionError
 import proxy as proxy_helper
 from tqdm import tqdm
 
-from config import END_SCORE, START_TRAIN
+from config import END_FIT, START_TRAIN
 from helpers import get_general_logger, log_execution_event
 
 from paths import (
@@ -560,7 +560,7 @@ def _ensure_destino_column(df: pd.DataFrame) -> pd.DataFrame:
 
 
 def _attach_destino_from_score_panel(df: pd.DataFrame) -> pd.DataFrame:
-    """Enriquece destino a partir do painel_score pelas chaves de emp/no_doc/data_lancto."""
+    """Enriquece destino a partir do PAINEL_FIT pelas chaves de emp/no_doc/data_lancto."""
     out = _ensure_destino_column(df)
     if not PANEL_SCORE_PATH.exists():
         return out
@@ -799,7 +799,7 @@ def _load_base_bp_by_destino(destinos: pd.Series) -> pd.DataFrame:
 
 def _resolve_source_sap_path() -> Path:
     """Resolve caminho do parquet bruto SAP no padrao configurado do projeto."""
-    return INPUT_DIR / f"sap_fbl1n_{START_TRAIN}_{END_SCORE}.parquet"
+    return INPUT_DIR / f"sap_fbl1n_{START_TRAIN}_{END_FIT}.parquet"
 
 
 def _load_payment_info_by_doc_keys(df: pd.DataFrame) -> pd.DataFrame:

@@ -16,9 +16,9 @@ O script src/analyze_ia.py enriquece registros previamente sinalizados como atí
 
 - CSV base: output/analyze_ia_[período].csv.
 - Parquet base: output/analise_[período].parquet.
-- Painel de score: input/processed/painel_score.parquet (via paths.PANEL_SCORE_PATH).
+- Painel de score: input/processed/painel_fit.parquet (via paths.PANEL_SCORE_PATH).
 - Ledger bruto: input/lanc_contabeis_sap.parquet (via paths.RAW_LEDGER_PATH).
-- Base transacional para textos de pagamento: input/sap_fbl1n_{START_TRAIN}_{END_SCORE}.parquet.
+- Base transacional para textos de pagamento: input/sap_fbl1n_{START_TRAIN}_{END_FIT}.parquet.
 - Token AWS: aws.key no root (via paths.AWS_KEY_PATH) quando AWS_BEARER_TOKEN_BEDROCK nao estiver definida.
 
 ## 4. Saídas
@@ -39,7 +39,7 @@ Características das saídas:
 
 - As chaves de junção são emp, no_doc e data_lancto (normalizadas).
 - O script cruza o CSV alvo com o parquet de análise para obter features e sinais de modelos.
-- O vínculo com id utiliza painel_score e heurística por menor diferença de mont_mi quando há múltiplos candidatos.
+- O vínculo com id utiliza PAINEL_FIT e heurística por menor diferença de mont_mi quando há múltiplos candidatos.
 - A LLM só infere motivo/confiança; os campos analíticos seguem o cálculo determinístico em Python.
 - Se o CSV de entrada tiver `score_r_pct` (gerado por `outcome_reader.py`), o campo é propagado para HTML/CSV/Parquet de saída.
 - `score_r_pct` **não** é enviado no payload para a LLM.

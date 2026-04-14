@@ -74,7 +74,7 @@ Intuição: se um ponto esta "fora da nuvem" em direcoes obliquas, hiperplanos a
 | Dataset | Colunas utilizadas | Motivo |
 | --- | --- | --- |
 | painel_train.parquet + painel_test.parquet | mont_mi_z/mont_mi_wz, tipo_doc_hot, sin_data, cos_data, dias_ultimo, e_primeiro, log1p_var_median_3m, destino, area_depto | Treino e calibração de threshold |
-| painel_score.parquet | mesmas features + campos base | Inferencia |
+| painel_fit.parquet | mesmas features + campos base | Inferencia |
 | dict_account_ik.json / dict_unit_ik.json | category_to_vector | Embeddings IK |
 | dict_iqr.json | avg/median por par destino-area_depto | Contexto de referência |
 
@@ -140,7 +140,7 @@ As secoes 8.1+ deste arquivo registram os deltas as-is do modelo sobre esse cont
 4. Prepara treino com downsample quando necessario.
 5. Treina EIF e calcula threshold por quantil de contamination no treino.
 6. Calibra threshold no painel_test e mede delta relativo.
-7. Faz score em lotes no painel_score e gera atipico_degree.
+7. Faz score em lotes no PAINEL_FIT e gera atipico_degree.
 8. Enriquecimento, filtro de atipicos e persistência de artefatos.
 
 ### 9.1.1 Fluxo de calibração de contamination na rodada
@@ -162,7 +162,7 @@ As secoes 8.1+ deste arquivo registram os deltas as-is do modelo sobre esse cont
 
 | Feature | Tipo | Origem no painel | Transformacao no modelo | Fill value |
 | --- | --- | --- | --- | --- |
-| mont_mi_z ou mont_mi_wz | float | painel_score / fallback treino | convertido para float32 e clipped por FEATURE_ABS_CLIP | 0.0 |
+| mont_mi_z ou mont_mi_wz | float | PAINEL_FIT / fallback treino | convertido para float32 e clipped por FEATURE_ABS_CLIP | 0.0 |
 | tipo_doc_hot | int/float | features.py | convertido para float32 | 0.0 |
 | sin_data | float | features.py | convertido para float32 | 0.0 |
 | cos_data | float | features.py | convertido para float32 | 0.0 |
@@ -221,4 +221,3 @@ Notas operacionais:
 2. Comparar threshold e percentis de atipico_degree entre rodadas consecutivas para detectar degradacao.
 3. Monitorar variação de volume de atipicos e drift_stats (quando disponivel) por período.
 4. Revisar casos top degree com apoio de avg/median e campos de explicabilidade (quando houver SHAP).
-
