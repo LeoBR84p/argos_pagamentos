@@ -1,333 +1,485 @@
-# Dashboard Pagamentos 2.0 — Guia de Componentes
+﻿# Argos: Saída de Recursos — Plano de Refatoração do Dashboard
 
-Documentação de cada aba, seus componentes visuais, o que demonstram e como o analista deve interpretá-los.
-
----
-
-## KPIs de Topo (faixa superior, visível em todas as abas)
-
-São cinco cards executivos exibidos na parte superior do dashboard, calculados sobre o período de score configurado em `config.py` (`START_FIT` / `END_FIT`).
-
-### cmd_kpi_total_pagamentos
-
-- **O que mostra:** quantidade total de lançamentos de saída no período de score.
-- **Cálculo:** `COUNT(*)` sobre `fact_pagamentos` filtrado por `data_lancto` no intervalo.
-- **Foco do analista:** referência de volume; variações bruscas entre períodos podem indicar sazonalidade ou erro de ingestão.
-
-### cmd_kpi_valor_total
-
-- **O que mostra:** soma global dos montantes (`mont_mi`) de saída no período, expressa em R$ milhões.
-- **Cálculo:** `SUM(mont_mi) / 1.000.000`.
-- **Foco do analista:** ordem de grandeza financeira do período sob análise.
-
-### cmd_kpi_atipicos
-
-- **O que mostra:** quantidade de documentos (`no_doc`) distintos sinalizados como atípicos pelo ensemble (score > 0).
-- **Cálculo:** `COUNT(DISTINCT no_doc)` de `fact_ensemble` onde `score_r_pct > 0`.
-- **Delta:** diferença mês-a-mês de atípicos; delta positivo significa aumento de sinalizações.
-- **Foco do analista:** monitorar tendência; aumentos persistentes sugerem mudança de comportamento ou drift nos dados.
-
-### cmd_kpi_valor_risco
-
-- **O que mostra:** soma dos montantes (`mont_mi`) dos documentos sinalizados como atípicos, expressa em R$ milhões. Não há ponderação por score — é o valor bruto total das saídas atípicas.
-- **Cálculo:** `SUM(mont_mi)` para documentos onde `score_r_pct > 0` em `fact_ensemble`, agrupados por `no_doc` em `fact_pagamentos`.
-- **Delta:** variação mensal do montante total de saídas atípicas (`SUM(mont_mi)` do mês atual menos o anterior).
-- **Foco do analista:** impacto financeiro bruto exposto; priorizar investigação quando delta é positivo e crescente.
-
-### cmd_kpi_score_r_medio
-
-- **O que mostra:** média do ScoreR real dos casos processados pela IA generativa, obtida de `fact_ia`.
-- **Cálculo:** `AVG(score_r_pct)` sobre `fact_ia` (registros com score_r_pct preenchido). O ScoreR é calculado pelo módulo `outcome_reader.py` como $ScoreR = (1 - \prod(1 - w_i)) \times \varphi$, onde $w_i$ é o peso do modelo e $\varphi$ é o fator de ajuste humano.
-- **Sentimento estatístico:** espera-se valores entre 20% e 80% para a média dos casos IA. Valores muito próximos de 100% indicam que todos os casos processados têm altíssima confiança de atipicidade; valores baixos indicam que a IA está processando também casos marginais.
-- **Foco do analista:** se o score médio subir consistentemente, avaliar se houve drift real nos dados ou necessidade de recalibração. Se cair, verificar se o filtro `MIN_MODELS_FOR_ANALYZE_IA` está adequado.
+> **Workflow para Identificação de Situações Atípicas**
+> Documento de planejamento gerado em 2026-04-24 via 60 perguntas de levantamento.
+> Este arquivo é a fonte de verdade para a implementação do novo dashboard de orquestração.
 
 ---
 
-## Aba Comando
+## 1. Visão Geral
 
-**Objetivo:** visão executiva de priorização. Concentra rankings e tendências para que o gestor identifique rapidamente onde estão os maiores riscos e direcione a equipe de investigação.
+### 1.1 Objetivo
 
-### cmd_chart_tendencia_temporal
+O novo dashboard **Argos** substitui integralmente o dashboard2 analítico. Seu propósito é ser um **painel de controle e orquestração de pipeline**, permitindo que o analista configure, execute, monitore e interrompa cada etapa do workflow de identificação de situações atípicas em pagamentos — tudo a partir de uma única interface Streamlit.
 
-- **O que mostra:** série temporal com duplo eixo — quantidade de pagamentos (eixo esquerdo) e valor total (eixo direito) por dia.
-- **Cálculo:** `COUNT(*)` e `SUM(mont_mi)` agrupados por `data_lancto`.
-- **Sentimento estatístico:** espera-se comportamento cíclico semanal (menos movimentação em fins de semana/feriados). Picos isolados em dias atípicos podem indicar concentração de pagamentos fora do padrão operacional.
-- **Sinal de atipicidade:** dias com volume muito acima da média móvel, especialmente se combinados com valores altos, merecem análise cruzada com o ranking de `no_doc`.
-- **Foco do analista:** identificar datas com comportamento anômalo e correlacionar com eventos internos ou externos.
+### 1.2 Decisões estruturais
 
-### cmd_heatmap_temporal
-
-- **O que mostra:** heatmap de concentração semanal — eixo X = semana ISO, eixo Y = dia da semana, cor = quantidade de lançamentos.
-- **Cálculo:** contagem de registros agrupados por semana ISO e dia da semana.
-- **Sentimento estatístico:** o padrão esperado é de maior atividade em dias úteis. Células quentes em fins de semana ou feriados são incomuns.
-- **Sinal de atipicidade:** concentrações inesperadas em dias ou semanas fora do padrão operacional regular.
-- **Foco do analista:** mapear sazonalidade e identificar anomalias de calendário que justifiquem investigação.
-
-### cmd_rank_unidades
-
-- **O que mostra:** ranking das 20 unidades organizacionais (`area_depto`) com maior montante de saída no período.
-- **Cálculo:** `SUM(mont_mi)` agrupado por `area_depto`, formatado em R$ milhões.
-- **Foco do analista:** unidades no topo concentram risco operacional por volume; cruzar com a aba de Risco Financeiro para verificar se o volume alto também carrega score alto.
-
-### cmd_rank_destinos
-
-- **O que mostra:** ranking dos 20 destinos (parceiros de negócio / beneficiários) com maior montante recebido.
-- **Cálculo:** `SUM(mont_mi)` agrupado por `destino`, com join em `dim_destino_bp` para trazer o nome.
-- **Foco do analista:** destinos que concentram grande volume financeiro devem ter cadastro completo (verificar na aba Qualidade Cadastral). Novos destinos no topo podem indicar relacionamento recente que merece atenção.
-
-### cmd_rank_no_doc
-
-- **O que mostra:** top 20 situações atípicas (mesmos registros priorizados por consenso), ordenadas por `n_grupos_sinalizado` decrescente para triagem executiva.
-- **Colunas:** `no_doc`, `unidade`, `nome` (de `base_bp.parquet` via `dim_destino_bp` associado por `destino`), `n_modelos_sinalizado`, `mont_mi`.
-- **Cálculo:** seleção dos mesmos `no_doc` da base `fact_ia` + `fact_ensemble` com ordenação por `n_grupos_sinalizado`; em seguida, join com `dim_destino_bp` para obter `nome` do parceiro de negócio e agregação de `mont_mi` em `fact_pagamentos` por `no_doc`.
-- **Sentimento estatístico:** documentos no topo foram sinalizados por mais grupos funcionais independentes, reforçando evidência de atipicidade. Consenso de 3+ grupos permanece forte sinal.
-- **Foco do analista:** usar como fila inicial de priorização rápida (quem, de qual unidade e com quantos modelos sinalizando), e aprofundar na aba IA - Casos quando necessário.
+| Decisão | Escolha |
+|---|---|
+| Tecnologia | Streamlit |
+| Relação com dashboard2 | Substitui completamente |
+| Localização do código | ``src/dashboard/`` (sem numeração) |
+| Título exibido | **Argos: Saída de Recursos — Workflow para Identificação de Situações Atípicas** |
+| Paleta de cores | Branco, azul e verde |
+| Tema base | Padrão Streamlit (sem ``.streamlit/config.toml`` extra) |
+| Executar pipeline completo | Não — apenas etapas individuais |
+| Perfis de configuração | Não — apenas uma configuração ativa |
+| Validação de parâmetros | Não — responsabilidade do analista |
 
 ---
 
-## Aba Saúde do Pipeline
+## 2. Estrutura de Navegação
 
-**Objetivo:** monitorar a integridade operacional do pipeline de dados — confirmar que todos os artefatos estão atualizados, que as etapas executaram sem falha e que a cobertura de testes é adequada.
+### 2.1 Painel de status (topo, fixo)
 
-### sp_matriz_status
+Faixa horizontal acima das abas, sempre visível, com **5 badges** — um por etapa. Cada badge exibe:
 
-- **O que mostra:** tabela com cada artefato-fonte (`PAINEL_FIT`, `base_bp`, `analise`, `ia_report`, `pipeline_log`, `drift_log`, `coverage_index`) e seu status (ok / faltante) com hash SHA-256.
-- **Foco do analista:** qualquer artefato "faltante" significa que o dado correspondente não alimentou o dashboard. Verificar se a etapa do pipeline que o gera foi executada.
+- Nome da etapa
+- Ícone de estado: ⬜ Não executado | 🔄 Em execução | ✅ Concluído | ❌ Erro
+- Timestamp da última execução bem-sucedida
 
-### sp_metricas_resultado
+O estado é lido do ``pipeline_log.jsonl`` + arquivo JSON de estado gerenciado pelo dashboard (``log/dashboard_state.json``).
 
-- **O que mostra:** tabela com arquivo, etapa e campo `resultado` do log — descreve a ação realizada, registros criados/atualizados etc.
-- **Foco do analista:** verificar se todas as etapas reportaram resultado positivo; strings de erro ou contagens zeradas merecem investigação.
-- **Interação:** filtros por coluna para triagem rápida de arquivos/etapas específicas.
+### 2.2 Abas (5 tabs)
 
-### sp_alerta_regressao
+| # | Nome da Aba | Escopo |
+|---|---|---|
+| 1 | **Setup** | Configuração de parâmetros e proxy |
+| 2 | **ETL** | Extração SAP, bases auxiliares e features |
+| 3 | **Treinamento** | Pipeline completo de treinamento dos modelos |
+| 4 | **Drift** | Monitoramento de distribuição entre treino e fit |
+| 5 | **Pontuação** | Predict, scoring final e reconstrução do banco analítico |
 
-- **Título na aba:** Tempo médio de execução.
-- **O que mostra:** duração média de execução por arquivo, calculada a partir dos logs históricos.
-- **Cálculo:** média das execuções completas por arquivo (etapa `1/X` até `X/X` imediatamente anterior), com saída em `duracao_media_seg`.
-- **Exibição:** coluna derivada `duracao_media_mm` (minutos apenas).
-- **Foco do analista:** comparar com execuções recentes; desvios grandes sugerem regressão de performance.
+### 2.3 Sidebar
 
----
-
-## Aba Modelos e Ensemble
-
-**Objetivo:** avaliar o desempenho individual e a concordância entre os modelos do ensemble. Permite entender quais modelos estão sinalizando, com que frequência, e se há consenso entre modelos de grupos funcionais diferentes.
-
-### me_taxa_sinalizacao
-
-- **O que mostra:** taxa de sinalização (% de registros marcados como atípicos) por modelo, colorido por grupo funcional.
-- **Cálculo:** `AVG(flag_atipico) × 100` agrupado por `modelo` e `grupo_nome`.
-- **Sentimento estatístico:** taxas muito altas (> 10%) sugerem modelo excessivamente sensível ou distribuição mal calibrada; taxas muito baixas (< 0,1%) sugerem modelo conservador demais ou contamination insuficiente.
-- **Foco do analista:** modelos com taxas desviantes do conjunto devem ser investigados — pode ser necessário recalibrar contamination.
-
-### me_filtro_grupo
-
-- **O que mostra:** slider para filtrar registros sinalizados por N ou mais grupos funcionais distintos.
-- **Foco do analista:** aumentar o filtro para 2+ ou 3+ elimina falsos positivos de modelos isolados. Consenso entre múltiplos grupos fortalece a evidência.
-
-### me_consenso_curva
-
-- **O que mostra:** curva de distribuição — quantos registros são sinalizados por 1, 2, 3... N grupos.
-- **Cálculo:** `COUNT(*)` agrupado por `n_grupos_sinalizado` em `fact_ensemble`.
-- **Sentimento estatístico:** espera-se uma curva decrescente (maioria sinalizada por poucos grupos). Se a curva for plana, indica alta concordância geral, o que pode ser positivo (padrões claros) ou problemático (modelos redundantes).
-- **Foco do analista:** registros com consenso alto (3+ grupos) são candidatos prioritários.
-
-### me_heatmap_concordancia_grupo
-
-- **O que mostra:** heatmap de similaridade de Jaccard entre pares de grupos funcionais.
-- **Cálculo:** para cada par de grupos, `Jaccard = |docs intersecção| / |docs união|`.
-- **Sentimento estatístico:** valores altos (> 0,7) entre dois grupos indicam que detectam registros semelhantes — pode haver redundância. Valores baixos (< 0,2) indicam especialização complementar.
-- **Foco do analista:** concordância alta entre grupos de famílias diferentes (ex: distribuição vs. distância) reforça a evidência; concordância alta entre modelos do mesmo grupo pode indicar que um deles é dispensável.
-- **Consulta IA:** painel envia heatmap e pesos Wi para narrativa assistida.
-
-### me_upset_modelos
-
-- **O que mostra:** combinações de modelos que sinalizaram conjuntamente os mesmos `no_doc` (aproximação de gráfico UpSet).
-- **Cálculo:** concatenação dos modelos com `flag_atipico = 1` por `no_doc`, agrupada e contada.
-- **Foco do analista:** as combinações mais frequentes revelam quais modelos trabalham em bloco; combinações inesperadas podem revelar padrões novos.
-
-### me_correlacao_intragrupo
-
-- **O que mostra:** correlação de votos (flag_atipico) entre pares de modelos dentro do mesmo grupo funcional.
-- **Cálculo:** correlação de Pearson pivoteando `flag_atipico` por `modelo` dentro de cada `grupo_id`.
-- **Sentimento estatístico:** correlação alta (> 0,8) entre modelos do mesmo grupo é esperada (tecnicamente similares). Correlação baixa sugere que capturam sinais diferentes apesar da mesma família.
-- **Foco do analista:** pares com correlação muito baixa dentro do mesmo grupo podem estar complementando-se — mantê-los é positivo.
-
-### me_wi_pesos
-
-- **O que mostra:** proxy do peso Wi (contribuição do modelo no ensemble) baseado na relação entre taxa global de consenso (k ≥ 2) e taxa individual de sinalização.
-- **Cálculo:** `Wi_proxy = min(1, %docs_com_k≥2 / taxa_sinalizacao_modelo)`.
-- **Sentimento estatístico:** modelos com Wi próximo de 1.0 são os mais alinhados com o consenso; modelos com Wi muito baixo sinalizam mais do que o consenso valida.
-- **Foco do analista:** Wi baixo não significa modelo ruim — pode estar capturando padrões novos que outros não detectam. Avaliar em conjunto com a correlação intragrupo.
+Sem conteúdo funcional na sidebar. Proxy configurável via modal acessível de qualquer aba (botão fixo na sidebar com link para modal).
 
 ---
 
-## Aba Drift e Estabilidade
+## 3. Aba 1 — Setup
 
-**Objetivo:** monitorar se as distribuições dos dados mudaram entre os períodos de referência (treino) e de score (produção). Mudanças significativas (drift) podem invalidar premissas dos modelos e exigir retreino.
+### 3.1 Seção: Períodos
 
-### de_psi_por_feature
+| Campo | Tipo de controle | Parâmetro em ``config.py`` |
+|---|---|---|
+| Início do treinamento | Date picker | ``START_TRAIN`` |
+| Fim do treinamento | Date picker | ``END_TRAIN`` |
+| Início do período de score | Date picker | ``START_FIT`` |
+| Fim do período de score | Date picker | ``END_FIT`` |
 
-- **O que mostra:** barra com PSI (Population Stability Index) médio por feature.
-- **Cálculo:** PSI em 10 bins quantílicos entre período de referência e período corrente.
-- **Sentimento estatístico:** PSI < 0,1 = estável; 0,1–0,25 = mudança moderada; > 0,25 = drift relevante.
-- **Foco do analista:** features com PSI > 0,25 merecem análise — a distribuição mudou significativamente e o modelo pode estar calibrado com premissas desatualizadas.
-- **Consulta IA:** painel envia amostras de drift e resumo PSI para análise assistida.
+### 3.2 Seção: Parâmetros SAP
 
-### de_ks_por_feature
+| Campo | Tipo de controle | Parâmetro em ``config.py`` |
+|---|---|---|
+| Variante SAP | Text input | ``VARIANTE`` |
 
-- **O que mostra:** barra com estatística KS (Kolmogorov-Smirnov) média por feature.
-- **Cálculo:** máxima distância entre CDFs acumuladas dos dois períodos.
-- **Sentimento estatístico:** KS > 0,1 sugere separação relevante entre distribuições. Combinar com PSI para visão completa.
-- **Foco do analista:** features com PSI alto + KS alto são candidatas prioritárias para análise de causa-raiz do drift.
+### 3.3 Seção: Parâmetros do Modelo
 
-### de_drift_temporal
+| Campo | Tipo de controle | Parâmetro em ``config.py`` |
+|---|---|---|
+| Min. modelos para análise IA | Number input (int) | ``MIN_MODELS_FOR_ANALYZE_IA`` |
+| Dimensão dos embeddings | Number input (int) | ``EMBEDDING_DIM`` |
+| Taxa de confirmados (C_REAL) | Number input (float, 0–1) | ``C_REAL`` |
 
-- **O que mostra:** série temporal do PSI médio ao longo dos timestamps de monitoramento.
-- **Sentimento estatístico:** tendência crescente indica degradação contínua; picos isolados podem ser sazonais.
-- **Foco do analista:** drift persistente (vários pontos consecutivos acima de 0,25) indica necessidade de retreino.
+### 3.4 Seção: Taxas de Contaminação por Modelo
 
-### de_taxa_modelo_temporal
+Tabela de number inputs (float, 0–0.5), uma linha por modelo:
 
-- **O que mostra:** série temporal da taxa de sinalização (%) por modelo agrupada por mês.
-- **Sentimento estatístico:** espera-se estabilidade mês a mês. Oscilações bruscas em um modelo específico podem indicar que ele é mais sensível a drift em determinadas features.
-- **Foco do analista:** comparar modelos que oscilam com os que permanecem estáveis — os estáveis podem servir de âncora de referência.
+| Modelo | Parâmetro |
+|---|---|
+| Isolation Forest | ``ISOFOR_CONTAMINATION`` |
+| EIF | ``EIF_CONTAMINATION`` |
+| KNN | ``KNN_CONTAMINATION`` |
+| FastABOD | ``FABOD_CONTAMINATION`` |
+| MCD | ``MCD_CONTAMINATION`` |
+| GMM | ``GMM_CONTAMINATION`` |
+| LOF | ``LOF_CONTAMINATION`` |
+| ECOD | ``ECOD_CONTAMINATION`` |
+| HBOS | ``HBOS_CONTAMINATION`` |
+| COPOD | ``COPOD_CONTAMINATION`` |
+| Benford Regression | ``BENFORDREGRESSION_CONTAMINATION`` |
+| KDE Adaptive | ``KDEADAPTIVE_CONTAMINATION`` |
 
-### de_radar_periodos
+> Autoencoder, TCN Autoencoder, Benford e IQR não possuem contamination configurável.
 
-- **O que mostra:** radar polar comparando as taxas de sinalização de todos os modelos entre dois períodos selecionados pelo analista.
-- **Sentimento estatístico:** sobreposição de linhas indica estabilidade; divergência indica que pelo menos um modelo mudou seu perfil de detecção.
-- **Foco do analista:** selecionar períodos pré e pós evento (ex: mudança de política, recalibração) para medir impacto.
+### 3.5 Seção: Preview de config.py
 
-### de_referencia_treino
+Painel ``st.code()`` somente leitura com o conteúdo atual do arquivo ``src/config.py``. Atualizado após cada salvamento.
 
-- **O que mostra:** tabela de referência com parâmetros de treino armazenados em `ref_ruler_scaler` (limites IQR, scalers, regras).
-- **Foco do analista:** consulta técnica — verificar se os limites de treino ainda são razoáveis frente à distribuição corrente.
+### 3.6 Salvar configuração
 
-### de_alertas_estabilidade
+Botão **Salvar configuração**:
 
-- **O que mostra:** tabela detalhada dos registros de drift (últimos 100).
-- **Foco do analista:** detalhe por feature e timestamp para diagnóstico fino.
+1. Gera backup em ``audit/config.py.bak_YYYYMMDD_HHMMSS`` (mesmo padrão atual).
+2. Reescreve os valores alterados em ``src/config.py`` preservando a estrutura do arquivo (regex por parâmetro).
+3. Exibe ``st.success`` com o caminho do backup gerado.
 
----
+### 3.7 Modal de Proxy
 
-## Aba Explicabilidade
+Acessível via botão "⚙ Proxy" na sidebar.
 
-**Objetivo:** responder "por quê?" — para cada caso atípico, mostrar quais features contribuíram, quais regras foram acionadas, como o registro se posiciona no espaço de embeddings e gerar narrativas de auditoria automatizadas.
+- **User ID**: text input
+- **Senha**: ``st.text_input(type="password")`` — nunca armazenada em disco
+- **Botão Aplicar**: chama ``proxy.main()`` com as credenciais via argumento no mesmo processo
+- Proxy não é persistido; deve ser reconfigurado a cada sessão Streamlit
 
-### ex_radar_embedding
-
-- **O que mostra:** radar polar com 6 eixos de distância de embedding para um `no_doc` selecionado.
-- **Eixos:** `area_depto_ik`, `area_depto_autoencoder`, `area_depto_tcnautoencoder`, `destino_ik`, `destino_autoencoder`, `destino_tcnautoencoder`.
-- **Cálculo:** distância euclidiana ao centroide do embedding correspondente, extraída de `fact_ia.embedding_context_json`.
-- **Sentimento estatístico:** distâncias altas em múltiplos eixos indicam que o registro está longe do comportamento típico tanto da unidade quanto do destino. Se a distância é alta apenas em eixos de destino, o destino é raro/novo; se apenas nos de unidade, a unidade está agindo fora do padrão.
-- **Foco do analista:** radar "expandido" (distâncias altas em vários eixos) = caso prioritário. Radar "pontual" (distância alta em 1 eixo) = investigar aquele eixo específico.
-- **Consulta IA:** painel envia contexto de embeddings e regras para narrativa.
-
-### ex_scatter_embedding_2d
-
-- **O que mostra:** projeção 2D determinística dos embeddings — eixo X = média das distâncias de unidade, eixo Y = média das distâncias de destino, colorido por `area_depto`.
-- **Sentimento estatístico:** pontos isolados no canto superior direito estão longe tanto do padrão de unidade quanto de destino — são os mais atípicos no espaço de embeddings.
-- **Foco do analista:** look for clusters isolados ou pontos desgarrados; cruzar com o radar individual.
-
-### ex_texto_explicacao
-
-- **O que mostra:** narrativa textual automática para o registro de maior score, combinando montante, limites IQR e consenso de grupos.
-- **Foco do analista:** texto-base para relatório de auditoria; pode ser editado e complementado.
-
-### ex_evidencias_por_caso
-
-- **O que mostra:** para um `no_doc` selecionado — gráfico de barras com evidência por modelo (flag + degree), gráfico de barras com cenários contrafactuais (valor atual vs. limites IQR e desvios).
-- **Sentimento estatístico:** quando múltiplos modelos mostram evidência alta e o valor está fora dos limites IQR, a atipicidade é robusta. Quando a evidência é concentrada em poucos modelos, a atipicidade é mais frágil.
-- **Foco do analista:** usar como material comprobatório para o dossiê do caso.
+> Credenciais Bedrock/AWS: lidas de ``aws.key`` sem expor no dashboard. Sem campos editáveis para região ou model ID.
 
 ---
 
-## Aba Análise da IA
+## 4. Aba 2 — ETL
 
-**Objetivo:** investigar individualmente cada documento contábil processado pela IA generativa (Bedrock), com dossiê lateral, textos do pagamento, cadastro do destino e timeline do caso.
+### 4.1 Pipeline ETL
 
-### ia_filtro_grupo
+Quatro scripts executados sequencialmente via ``subprocess.Popen``, na ordem:
 
-- **O que mostra:** slider para filtrar casos por mínimo de grupos funcionais sinalizados.
-- **Foco do analista:** começar com 1 para visão ampla; aumentar para 2+ para focar em casos com mais consenso.
+```
+1. ingestion.py       → extração SAP GUI → input/sap_fbl1n_*.parquet
+2. base_users.py      → base de usuários → input/processed/base_users.parquet
+3. base_bp.py         → parceiros de negócio → input/processed/base_bp.parquet
+4. features.py        → engenharia de features → input/processed/painel_*.parquet
+```
 
-### ia_tabela_mestre
+### 4.2 Controles
 
-- **O que mostra:** fila priorizada de casos no_doc com `score_r_pct`, `n_modelos_sinalizado`, `n_grupos_sinalizado`, `grupos_detectaram`, `valor_ponderado_risco`, `confianca_ia` e `motivo_atipicidade`.
-- **Cálculo:** join de `fact_ia` com `fact_ensemble` ordenado por score e confiança IA decrescentes.
-- **Sentimento estatístico:** a confiança IA complementa o score numérico — casos onde a IA atribuiu alta confiança E o score numérico é alto são os mais relevantes.
-- **Foco do analista:** trabalhar a fila de cima para baixo. O `motivo_atipicidade` fornece a narrativa da IA para triagem rápida.
+- **Verificação de SAP GUI**: antes de executar ``ingestion.py``, tenta ``win32com.client.GetObject("SAPGUI")``. Se falhar, exibe ``st.warning`` com instrução para abrir o SAP.
+- **Botão por script**: cada script tem seu próprio botão de execução individual.
+- **Botão "Executar ETL completo"**: executa os quatro scripts sequencialmente.
+- **Botão Cancelar**: interrompe o subprocess via ``process.terminate()``.
 
-### ia_navegacao_caso
+### 4.3 Pré-requisitos para habilitar ETL
 
-- **O que mostra:** botões "Caso anterior" / "Próximo caso" e seletor de `no_doc`.
-- **Foco do analista:** permite navegar sequencialmente pela fila como uma lista de trabalho.
+| Script | Pré-requisito verificado |
+|---|---|
+| ``ingestion.py`` | SAP GUI disponível |
+| ``base_users.py`` | Nenhum (independente) |
+| ``base_bp.py`` | Nenhum (independente) |
+| ``features.py`` | ``input/sap_fbl1n_{START_TRAIN}_{END_FIT}.parquet`` existe |
 
-### ia_dossie_lateral
+### 4.4 Validação pós-ETL
 
-- **O que mostra:** resumo lateral com `motivo_atipicidade` e `confianca_ia` da IA para o caso selecionado.
-- **Foco do analista:** leitura rápida do parecer da IA; complementar com informações das seções abaixo.
+Após cada script, card com:
 
-### ia_textos_pagamento
-
-- **O que mostra:** campos textuais do documento contábil — `txt_hist_completo`, `txt_hist_padrao`, `txt_referencia`, `txt_cabecalho`.
-- **Foco do analista:** os textos de histórico e referência contêm informações sobre a finalidade do pagamento. Campos em branco indicam lacunas no preenchimento pelo operador — isso por si só é um sinal de risco operacional.
-
-### ia_cadastro_destino
-
-- **O que mostra:** informações cadastrais do destino — `cpf_cnpj`, `termo`, `nome`, `completude_total` (0 a 3).
-- **Foco do analista:** completude < 3 indica cadastro incompleto; cpf_cnpj vazio impede identificação do beneficiário.
-
-### ia_timeline_caso
-
-- **O que mostra:** timeline do `no_doc` ao longo do tempo — `data_lancto`, `mont_mi`, `score_r_pct`, `n_grupos_sinalizado`.
-- **Foco do analista:** verificar se o documento tem lançamentos múltiplos e como o score evoluiu.
-
-### ia_consulta_ia_caso
-
-- **O que mostra:** painel unificado de consulta à IA generativa (Bedrock) com seleção múltipla de componentes de referência.
-- **Seleção de componentes:** o analista pode escolher um ou mais handlers (`ia_tabela_mestre`, `ia_dossie_lateral`, `ia_textos_pagamento`, `ia_cadastro_destino`, `ia_timeline_caso`) para que os dados daquelas seções sejam enviados como contexto junto com a pergunta.
-- **Foco do analista:** selecionar os componentes mais relevantes para a pergunta; quanto mais contexto selecionado, mais precisa a resposta da IA. A resposta é registrada no log de consultas.
+- Arquivo gerado e tamanho em KB/MB
+- Contagem de registros (linhas do parquet via ``pyarrow.parquet.read_metadata``)
+- Intervalo de datas do campo ``data_lancto`` (quando aplicável)
 
 ---
 
-## Padrão de Consulta IA (ia_consulta)
+## 5. Aba 3 — Treinamento
 
-Todas as abas que possuem painel de consulta IA seguem o mesmo padrão unificado:
+### 5.1 Pipeline TRAIN (treinamento completo)
 
-1. **Seleção de componentes:** um `multiselect` lista todos os handlers (componentes visuais) da aba. O analista escolhe quais seções deseja incluir como contexto.
-2. **Pergunta ad-hoc:** campo de texto livre para a pergunta.
-3. **Envio:** ao clicar "Consultar IA", os dados dos componentes selecionados + metadados de `ref_component_context` (descrição, cálculo, guia de análise) são enviados junto com a pergunta para a LLM.
-4. **Resposta e log:** a resposta é exibida na tela e registrada em `log/dashboard_ia_queries.jsonl` com timestamp, tab_id, componentes selecionados, pergunta, contexto enviado e resposta.
+```
+1. train_embedding_ik.py     → treina Isolation Kernel embeddings
+2. analyze_embedding.py      → analisa qualidade dos embeddings
+3. set_embedding.py          → fixa dimensão ótima dos embeddings
+4. [modelos em paralelo]     → treina os 16 modelos com painel de treino
+5. analyze_contamination.py  → analisa taxas de contaminação ótimas
+6. set_contamination.py      → atualiza taxas em config.py
+7. [modelos em paralelo]     → retreina todos com novas taxas de contaminação
+```
 
-**Benefício:** permite ao analista contextualizar a IA com exatamente os dados relevantes para sua dúvida, sem ruído de informações desnecessárias.
+### 5.2 Execução dos modelos
+
+- **Botão "Treinar todos"**: executa os 16 modelos em paralelo via ``subprocess.Popen``.
+- **Opção avançada**: expander com checkbox por modelo para seleção individual.
+
+Modelos:
+
+| Modelo | Script |
+|---|---|
+| Isolation Forest | ``models/_isoforest.py`` |
+| LOF | ``models/_lof.py`` |
+| HBOS | ``models/_hbos.py`` |
+| COPOD | ``models/_copod.py`` |
+| ECOD | ``models/_ecod.py`` |
+| EIF | ``models/_eif.py`` |
+| FastABOD | ``models/_fastabod.py`` |
+| GMM | ``models/_gmm.py`` |
+| KNN | ``models/_knn.py`` |
+| KDE Adaptive | ``models/_kdeadaptive.py`` |
+| MCD | ``models/_mcd.py`` |
+| IQR | ``models/_iqr.py`` |
+| Autoencoder | ``models/_autoencoder.py`` |
+| TCN Autoencoder | ``models/_tcnautoencoder.py`` |
+| Benford | ``models/_benford.py`` |
+| Benford Regression | ``models/_benfordregression.py`` |
+
+### 5.3 Pré-requisitos
+
+| Etapa | Artefato verificado |
+|---|---|
+| train_embedding_ik | ``input/processed/painel_train.parquet`` |
+| set_embedding | Saída do analyze_embedding em ``model_artifacts/`` |
+| Treino dos modelos | ``model_artifacts/dict_account_ik.json``, ``dict_unit_ik.json`` |
+| set_contamination | Resultados de analyze_contamination em ``output/analyze/`` |
+
+### 5.4 Métricas exibidas após treinamento
+
+Cards ao final de cada etapa: tempo de execução, resultado do log, ``contamination`` utilizada, número de outliers detectados.
 
 ---
 
+## 6. Aba 4 — Drift
+
+### 6.1 Descrição
+
+Script novo: ``src/dashboard/drift_monitor.py``.
+
+Compara distribuições feature por feature entre ``painel_train.parquet`` e ``painel_fit.parquet`` usando:
+
+- **KS Test**: p-valor e estatística D
+- **PSI**: 0–0.1 estável | 0.1–0.2 atenção | >0.2 drift
+
+### 6.2 Escopos de análise
+
+O analista seleciona:
+
+| Nível | Descrição |
+|---|---|
+| **Global** | Comparação sobre toda a base |
+| **Por ``area_depto``** | Multiselect de departamentos disponíveis |
+| **Por ``destino``** | Multiselect de destinatários disponíveis |
+
+Features monitoradas: colunas numéricas de ``FIT_COLS`` em ``features.py`` (exceto ``id``, ``no_doc``).
+
+### 6.3 Execução e alertas
+
+- Executado **sob demanda**: botão **"Executar monitoramento de drift"**.
+- Se PSI > 0.2 ou KS p-valor < 0.05: ``st.error`` com banner vermelho e lista de features com drift.
+- Resultado persistido em ``log/drift_monitor.jsonl``.
+
+### 6.4 Visualizações
+
+1. **Gráfico de tendência**: PSI médio por execução ao longo do tempo (histórico do ``drift_monitor.jsonl``).
+2. **Tabela comparativa**: feature | KS stat | KS p-valor | PSI | classificação.
+
+### 6.5 Formato de saída em ``drift_monitor.jsonl``
+
+```json
+{
+  "user": "USER",
+  "timestamp": "YYYY-MM-DDTHH:MM:SS",
+  "arquivo": "drift_monitor.py",
+  "etapa": "1/1 - monitoramento de drift",
+  "inicio": "YYYY-MM-DDTHH:MM:SS",
+  "fim": "YYYY-MM-DDTHH:MM:SS",
+  "resultado": "N features analisadas, M com drift (PSI>0.2), K com alerta",
+  "detalhe": [
+    {
+      "feature": "mont_mi_z", "escopo": "global",
+      "ks_stat": 0.045, "ks_pvalor": 0.12, "psi": 0.08, "classificacao": "estável"
+    }
+  ]
+}
+```
+
+### 6.6 Pré-requisitos
+
+- ``input/processed/painel_train.parquet``
+- ``input/processed/painel_fit.parquet``
+
 ---
 
-## Aba Exportação e Evidências
+## 7. Aba 5 — Pontuação
 
-**Objetivo:** exportar os dados filtrados para uso externo — geração de relatórios, pacotes de evidências para auditoria e registro de sessão.
+### 7.1 Pipeline PREDICT
 
-### exp_gerador_relatorio
+```
+1. features.py           → gera painel_fit.parquet (se não existir ou se forçado)
+2. [modelos — predict]   → lêem painel_fit e geram scores
+3. probability.py        → combina scores em probabilidade final
+4. outcome_reader.py     → calcula ScoreR e gera output final
+5. analyze_ia.py         → análise generativa via Bedrock (opcional)
+```
 
-- **O que mostra:** tabela prévia dos 100 primeiros registros do ensemble ordenados por score.
-- **Foco do analista:** revisar antes de exportar.
+### 7.2 Controles
 
-### exp_formatos
+- **Checkbox "Incluir análise de IA (analyze_ia)"**: controlado pelo analista.
+- **Botão "Executar Pontuação"**: executa o pipeline com as opções selecionadas.
+- **Botão Cancelar**: interrompe via ``process.terminate()``.
+- **Botão "Reconstruir banco analítico"**: executa ``build_db.py`` separadamente.
+- **Botão "Abrir Dashboard Analítico"**: dispara ``streamlit run src/dashboard/main.py --server.port 8502`` em novo subprocess.
 
-- **O que mostra:** botões de download em CSV (separador `;`) e XLSX.
-- **Foco do analista:** escolher formato conforme a necessidade — CSV para ingestão em outros sistemas, XLSX para análise manual.
+### 7.3 KPIs de resultado
 
-### exp_pacote_caso
+- Total de lançamentos analisados
+- Total de ``no_doc`` atípicos (score > 0)
+- Score médio dos casos atípicos
+- Valor total em risco (R$ mi)
 
-- **O que mostra:** download de pacote ZIP contendo `evidencias.csv` + `metadata.json` com timestamp, total de linhas e lista de documentos selecionados.
-- **Foco do analista:** pacote auto-contido para anexar a processos de auditoria ou investigação.
+### 7.4 Pré-requisitos
 
-### exp_log_sessao
+| Etapa | Artefato verificado |
+|---|---|
+| Predict modelos | ``input/processed/painel_fit.parquet`` + artefatos em ``model_artifacts/`` |
+| probability.py | Outputs CSV/parquet dos modelos em ``output/`` |
+| outcome_reader.py | Output de probability em ``output/`` |
+| analyze_ia.py | ``aws.key`` presente + proxy configurado |
+| build_db.py | Outputs finais em ``output/`` |
 
-- **O que mostra:** registro das exportações realizadas na sessão atual (timestamp, linhas exportadas, quantidade de documentos).
-- **Foco do analista:** rastreabilidade — quem exportou o quê e quando, dentro da sessão.
+---
+
+## 8. Streaming de Logs e Estado de Execução
+
+### 8.1 Mecanismo de streaming
+
+``subprocess.Popen`` com ``stdout=PIPE, stderr=STDOUT, text=True, bufsize=1``. Thread dedicada lê linha a linha via ``queue.Queue``. Componente ``st.empty()`` consome a fila e atualiza o texto em tempo real.
+
+### 8.2 Cancelamento
+
+Botão ``st.button("Cancelar")`` chama ``process.terminate()``, aguarda ``process.wait(timeout=10)``. Se não terminar, chama ``process.kill()``.
+
+### 8.3 Estado persistido em ``log/dashboard_state.json``
+
+```json
+{
+  "setup":       {"status": "concluído", "ultimo_run": "2026-04-24T10:00:00"},
+  "etl":         {"status": "concluído", "ultimo_run": "2026-04-24T10:15:00"},
+  "treinamento": {"status": "não executado", "ultimo_run": null},
+  "drift":       {"status": "não executado", "ultimo_run": null},
+  "pontuacao":   {"status": "não executado", "ultimo_run": null}
+}
+```
+
+---
+
+## 9. Histórico de Execuções
+
+Exibido em cada aba (expander "Histórico de execuções").
+
+- Fonte: ``pipeline_log.jsonl`` (auditoria) + ``dashboard_state.json`` (estado rápido).
+- Exibição: tabela com as **10 execuções mais recentes** para o script/etapa da aba atual.
+- Colunas: ``timestamp`` | ``arquivo`` | ``etapa`` | ``início`` | ``fim`` | ``resultado`` (truncado a 120 chars).
+
+---
+
+## 10. Bloqueio de Etapas por Pré-requisitos
+
+Botões desabilitados (``disabled=True``) quando artefatos esperados não existem. Mensagem ``st.info`` lista os arquivos faltantes.
+
+Função central: ``check_prerequisites(stage: str) -> tuple[bool, list[str]]``.
+
+---
+
+## 11. Arquitetura de Código — ``src/dashboard/``
+
+### 11.1 Estrutura de arquivos
+
+```
+src/dashboard/
+├── __init__.py
+├── main.py                   # entrypoint Streamlit
+├── state.py                  # leitura/escrita de dashboard_state.json
+├── orchestrator.py           # subprocess.Popen, streaming, cancelamento
+├── prerequisites.py          # check_prerequisites() por etapa
+├── config_editor.py          # leitura/escrita de config.py por regex
+├── drift_monitor.py          # monitoramento de drift (KS + PSI)
+├── pages/
+│   ├── __init__.py
+│   ├── 01_setup.py
+│   ├── 02_etl.py
+│   ├── 03_treinamento.py
+│   ├── 04_drift.py
+│   └── 05_pontuacao.py
+└── components/
+    ├── __init__.py
+    ├── status_bar.py         # painel de status horizontal no topo
+    ├── log_viewer.py         # streaming e exibição de logs
+    ├── history_table.py      # tabela de histórico do pipeline_log.jsonl
+    └── proxy_modal.py        # modal de configuração de proxy
+```
+
+### 11.2 Executar
+
+```bash
+streamlit run src/dashboard/main.py
+```
+
+---
+
+## 12. Edição de ``config.py`` — Mecanismo
+
+Função ``update_config_param(param: str, value: Any, config_path: Path)`` em ``config_editor.py``:
+
+1. Lê o arquivo como texto.
+2. Aplica regex ``^{param}\s*=\s*.+$`` (multiline) para localizar e substituir o valor.
+3. Copia o arquivo para ``audit/config.py.bak_YYYYMMDD_HHMMSS`` antes de escrever.
+4. Escreve o arquivo atualizado.
+5. Retorna o caminho do backup.
+
+---
+
+## 13. ``drift_monitor.py`` — Especificação
+
+Script novo seguindo o padrão do projeto (``def main()``, ``log_execution_event``, ``pipeline_log.jsonl``).
+
+Responsabilidades:
+
+- Carregar ``painel_train.parquet`` e ``painel_fit.parquet``
+- Iterar sobre features numéricas de ``FIT_COLS`` (exceto IDs)
+- Para cada feature e escopo (global, por ``area_depto``, por ``destino``):
+  - ``scipy.stats.ks_2samp`` → KS stat + p-valor
+  - PSI com 10 bins baseados em quantis do treino
+- Salvar em ``drift_monitor.jsonl``
+- Retornar flag ``has_drift: bool``
+
+---
+
+## 14. Testes — ``tests/test_dashboard.py``
+
+| Módulo | O que cobrir |
+|---|---|
+| ``prerequisites.py`` | Artefatos presentes e ausentes por etapa |
+| ``config_editor.py`` | Leitura, escrita com backup, regex não encontrada |
+| ``state.py`` | Leitura válida; ausente (defaults); escrita; transições |
+| ``orchestrator.py`` | Mock subprocess: início, streaming, cancelamento, sucesso e erro |
+| ``drift_monitor.py`` | KS/PSI com distribuições idênticas e divergentes; escopo por grupo |
+| ``history_table.py`` | Parsing do ``pipeline_log.jsonl``; filtragem; top-N |
+
+---
+
+## 15. Documentação — ``src/docs/doc_dashboard.md``
+
+A ser criado após revisão deste plano, seguindo o padrão dos demais ``doc_*.md``.
+
+---
+
+## 16. Dependências Python
+
+Verificar em ``requirements.txt``:
+
+| Biblioteca | Uso |
+|---|---|
+| ``streamlit`` | Dashboard |
+| ``scipy`` | KS test no drift_monitor |
+| ``pandas``, ``pyarrow`` | Leitura de parquets |
+
+---
+
+## 17. Sequência de Implementação
+
+1. Criar ``src/dashboard/`` (estrutura de pastas e ``__init__.py``)
+2. Implementar ``state.py`` e ``config_editor.py``
+3. Implementar ``orchestrator.py``
+4. Implementar ``prerequisites.py``
+5. Implementar ``drift_monitor.py``
+6. Implementar ``components/``
+7. Implementar ``pages/``
+8. Implementar ``main.py``
+9. Criar ``tests/test_dashboard.py``
+10. Criar ``src/docs/doc_dashboard.md``
+11. Remover ``src/dashboard2/`` após validação
+
+---
+
+## 18. Itens em Aberto
+
+| Item | Observação |
+|---|---|
+| Paralelismo de modelos | Definir número máximo de processos simultâneos (sugestão: ``min(8, cpu_count())``) |
+| Drift por destino | Pode gerar grande volume — considerar paginação ou top-N destinos |
+| Porta do dashboard analítico | Definir porta padrão (sugestão: 8502) |
+| ``if __name__ == "__main__"`` nos modelos | Verificar se os ``_*.py`` dos modelos suportam invocação direta |
+| Timeout de cancelamento | Sugestão: 10 segundos antes de ``process.kill()`` |
