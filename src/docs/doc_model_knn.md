@@ -171,7 +171,7 @@ As secoes 8.1+ deste arquivo registram os deltas as-is do modelo sobre esse cont
 
 ### 9.4 Uso do dicionario de embeddings IK
 
-1. DICT_ACCOUNT_IK_PATH para destino e DICT_UNIT_IK_PATH para area_depto.
+1. DICT_DESTINO_IK_PATH para destino e DICT_AREA_DEPTO_IK_PATH para area_depto.
 2. OOV_TOKEN obrigatório; AUTO_TOKEN herdado de OOV quando ausente.
 3. Categoria nao mapeada usa vetor OOV.
 4. area_depto vazia/nula normalizada para AUTO.

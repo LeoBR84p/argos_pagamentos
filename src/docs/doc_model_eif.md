@@ -180,8 +180,8 @@ Notas operacionais:
 ### 9.4 Uso do dicionario de embeddings IK
 
 1. O modelo carrega dois dicionarios:
-    1. DICT_ACCOUNT_IK_PATH (campo destino)
-    2. DICT_UNIT_IK_PATH (campo area_depto)
+    1. DICT_DESTINO_IK_PATH (campo destino)
+    2. DICT_AREA_DEPTO_IK_PATH (campo area_depto)
 2. Estrutura esperada: category_to_vector com dimensao constante para todos os tokens.
 3. Tokens obrigatorios:
     1. OOV_TOKEN deve existir.

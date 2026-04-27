@@ -36,7 +36,7 @@ from config import (
 	FEATURE_ABS_CLIP,
 	GMM_CONTAMINATION,
 	HBOS_CONTAMINATION,
-	IK_EMBEDDING_DIM,
+	EMBEDDING_DIM_IK,
 	ISOFOR_CONTAMINATION,
 	KDEADAPTIVE_CONTAMINATION,
 	KNN_CONTAMINATION,
@@ -163,8 +163,8 @@ def main(logger: Any | None = None) -> None:
 		)
 
 		step_start = datetime.now()
-		account_dict = _load_embedding_dict(DICT_ACCOUNT_AUTOENCODER_PATH, target_dim=int(IK_EMBEDDING_DIM))
-		unit_dict = _load_embedding_dict(DICT_UNIT_AUTOENCODER_PATH, target_dim=int(IK_EMBEDDING_DIM))
+		account_dict = _load_embedding_dict(DICT_ACCOUNT_AUTOENCODER_PATH, target_dim=int(EMBEDDING_DIM_IK))
+		unit_dict = _load_embedding_dict(DICT_UNIT_AUTOENCODER_PATH, target_dim=int(EMBEDDING_DIM_IK))
 		pbar.set_postfix_str(
 			f"embeddings conta={account_dict['embedding_dim']}, area={unit_dict['embedding_dim']}"
 		)
@@ -289,7 +289,7 @@ def _cache_key_inputs() -> str:
 		str(DICT_ACCOUNT_AUTOENCODER_PATH.resolve()),
 		str(DICT_UNIT_AUTOENCODER_PATH.resolve()),
 		f"feature_abs_clip={FEATURE_ABS_CLIP}",
-		f"ik_embedding_dim={int(IK_EMBEDDING_DIM)}",
+		f"EMBEDDING_DIM_IK={int(EMBEDDING_DIM_IK)}",
 		"matrix_cache_schema=v1",
 	]
 	for path in (PANEL_SCORE_PATH, DICT_ACCOUNT_AUTOENCODER_PATH, DICT_UNIT_AUTOENCODER_PATH):
@@ -320,7 +320,7 @@ def _load_or_build_precomputed_matrices(
 				scalar_matrix = np.asarray(data["scalar_matrix"], dtype=np.float32)
 				model_matrix_unscaled = np.asarray(data["model_matrix_unscaled"], dtype=np.float32)
 			expected_scalar_cols = len(SCALAR_FEATURES)
-			expected_model_cols = len(SCALAR_FEATURES) + (2 * int(IK_EMBEDDING_DIM))
+			expected_model_cols = len(SCALAR_FEATURES) + (2 * int(EMBEDDING_DIM_IK))
 			if (
 				scalar_matrix.shape[0] == len(score_df)
 				and model_matrix_unscaled.shape[0] == len(score_df)
@@ -331,8 +331,12 @@ def _load_or_build_precomputed_matrices(
 					"scalar_matrix": scalar_matrix,
 					"model_matrix_unscaled": model_matrix_unscaled,
 				}, f"cache hit ({cache_path.name})"
-		except Exception:
-			pass
+		except Exception as exc:  # noqa: BLE001 - cache invalido cai para reconstrucao
+			get_general_logger(__file__).warning(
+				"cache de matrizes corrompido em %s (%s); reconstruindo",
+				cache_path.name,
+				exc,
+			)
 
 	scalar_matrix = _prepare_scalar_matrix(score_df)
 	model_matrix_unscaled = _prepare_model_matrix(score_df, account_dict, unit_dict, robust_scaler=None)
@@ -707,7 +711,15 @@ def _collect_scores_by_group(
 
 
 def _ordered_model_names() -> list[str]:
-	"""Executa ordered model names."""
+	"""Retorna a lista plana de nomes de modelos respeitando a ordem dos grupos.
+
+	Faz unrolling de `MODEL_GROUP_ORDER` (definido em `config.py`) preservando
+	a sequencia em que os grupos foram declarados. A ordem importa para
+	prefiltragem e para o painel HTML, que exibe modelos lado a lado.
+
+	Returns:
+		Lista de nomes de modelos na ordem canonica de execucao.
+	"""
 	ordered: list[str] = []
 	for _group_name, model_names, _group_cap in MODEL_GROUP_ORDER:
 		ordered.extend(model_names)
@@ -715,14 +727,40 @@ def _ordered_model_names() -> list[str]:
 
 
 def _to_float32_feature(series: pd.Series, fill_value: float) -> np.ndarray:
-	"""Executa to float32 feature."""
+	"""Converte serie para `np.ndarray` `float32` substituindo NaN/inf por `fill_value`.
+
+	Coerce numerico via `pd.to_numeric(errors='coerce')`, depois aplica
+	`np.nan_to_num` para normalizar NaN, +inf e -inf no mesmo `fill_value`.
+	O downcast para `float32` reduz pela metade o uso de memoria das matrizes
+	de feature passadas aos modelos PyOD.
+
+	Args:
+		series: Serie pandas com valores numericos ou textuais.
+		fill_value: Valor de substituicao para nulos/infinitos.
+
+	Returns:
+		Array `float32` 1D com mesmo comprimento da serie.
+	"""
 	values = pd.to_numeric(series, errors="coerce").to_numpy(dtype=np.float64, copy=False)
 	values = np.nan_to_num(values, nan=fill_value, posinf=fill_value, neginf=fill_value)
 	return values.astype(np.float32, copy=False)
 
 
 def _normalize_category(value: Any, fill_auto: bool) -> str:
-	"""Normaliza category."""
+	"""Normaliza valor categorico para token padronizado de feature.
+
+	Converte qualquer entrada nula/vazia em `AUTO_TOKEN` (modo automatico,
+	quando `fill_auto=True`) ou `OOV_TOKEN` (modo OOV explicito). Nao-nulos
+	sao convertidos para string e tem whitespace removido. Garante que toda
+	feature categorica tenha um valor canonico antes do label encoding.
+
+	Args:
+		value: Valor categorico bruto vindo do dataframe.
+		fill_auto: Se True, vazio/nulo vira `AUTO_TOKEN`; senao, `OOV_TOKEN`.
+
+	Returns:
+		String canonica para uso como chave de embedding/IK.
+	"""
 	if pd.isna(value):
 		return AUTO_TOKEN if fill_auto else OOV_TOKEN
 	text = str(value).strip()
@@ -1753,4 +1791,5 @@ if __name__ == "__main__":
 			end_time=step_end,
 			result=result,
 		)
+
 

@@ -47,21 +47,21 @@ VAL_TO_TRAIN_RATIO = 0.2
 
 # outcome_reader / analyze_ia
 MIN_MODELS_FOR_ANALYZE_IA = 9
-C_REAL = 0.25 # taxa de confirmados sobre falso_positivos
+C_REAL = 0.25
 
 # shared tokens and numeric guards
 OOV_TOKEN = "OOV"
 OOV_CUT = 30
+OOV_CUT_AREA_DEPTO = 15  # limiar exclusivo para treino de embeddings IK de area_depto
 AUTO_TOKEN = "AUTO"
-EMBEDDING_DIM = 12 # atualizar conforme análise de embeddings
 FEATURE_ABS_CLIP = 1_000_000.0 # apenas um guardrail contra valores infinitos - valores de features não chegam a essa ordem de grandeza (são padronizados)
 
 # Isolation Kernel Embeddings (IK) - Configuração
-IK_EMBEDDING_DIM = EMBEDDING_DIM
+EMBEDDING_DIM_IK = 10
 IK_N_ESTIMATORS = 200
 IK_PSI = 0.5
 IK_RANDOM_STATE = RANDOM_SEED
-IK_MIN_LANCAMENTOS = OOV_CUT
+IK_MIN_LANCAMENTOS = OOV_CUT_AREA_DEPTO
 IK_ANALYZE_EMBEDDING_KNN_SAMPLE_SIZE = 2_000
 IK_ANALYZE_EMBEDDING_KNN_NEIGHBORS = 10
 IK_ANALYZE_EMBEDDING_K_CANDIDATES = [5, 7, 10, 12, 15, 20]
@@ -294,7 +294,7 @@ class AutoencoderConfig:
     epochs: int = 200
 
     # Architecture: derived input -> 16 -> 8 -> 6 <- 8 <- 16 <- derived input
-    # Derived input is computed at runtime as scalar_dim + 2 * EMBEDDING_DIM.
+    # Derived input is computed at runtime as scalar_dim + 2 * EMBEDDING_DIM_IK.
     layer_dims: List[int] = field(default_factory=lambda: [16, 8])
     bottleneck_dim: int = 6
 
@@ -340,3 +340,30 @@ class TcnAutoencoderConfig:
 
 
 TCN_AUTOENCODER_CONFIG = TcnAutoencoderConfig()
+
+# ---------------------------------------------------------------------------
+# Monitoramento de Drift (drift_monitor.py)
+# ---------------------------------------------------------------------------
+
+# PSI - número de bins (decis do treino)
+DRIFT_PSI_BINS = 10
+
+# Fator de suavização de Laplace: eps = DRIFT_PSI_LAPLACE_EPS_FACTOR / (2 * n_treino)
+DRIFT_PSI_LAPLACE_EPS_FACTOR = 1.0
+
+# Limiares PSI global (por feature)
+DRIFT_PSI_GLOBAL_ATENCAO = 0.05
+DRIFT_PSI_GLOBAL_INVESTIGAR = 0.10
+DRIFT_PSI_GLOBAL_ALARME = 0.25
+
+# Limiares PSI por célula
+DRIFT_PSI_CELULA_ATENCAO = 0.10
+DRIFT_PSI_CELULA_INVESTIGAR = 0.25
+
+# Limiares estatística KS (D = supremo)
+DRIFT_KS_ATENCAO = 0.05
+DRIFT_KS_INVESTIGAR = 0.10
+DRIFT_KS_ALARME = 0.20
+
+# Mínimo de registros para análise de célula (alinhado com OOV_CUT)
+DRIFT_MIN_CELULA = OOV_CUT

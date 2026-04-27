@@ -191,8 +191,8 @@ Notas operacionais:
 ### 9.4 Uso do dicionario de embeddings IK
 
 1. Dicionarios carregados:
-    1. DICT_ACCOUNT_IK_PATH para destino.
-    2. DICT_UNIT_IK_PATH para area_depto.
+    1. DICT_DESTINO_IK_PATH para destino.
+    2. DICT_AREA_DEPTO_IK_PATH para area_depto.
 2. Estrutura esperada: category_to_vector com vetores de dimensao fixa.
 3. Tokens e fallback:
     1. OOV_TOKEN obrigatório.

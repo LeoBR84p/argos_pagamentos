@@ -166,20 +166,34 @@ def _connect_sap_session() -> Any:
 
 
 def _try_press(session: Any, control_id: str) -> bool:
-    """Tenta acionar um controle SAP por id e retorna True em caso de sucesso."""
+    """Tenta acionar um controle SAP por id e retorna True em caso de sucesso.
+
+    Falhas COM/AttributeError sao silenciadas (este helper e usado como sonda
+    para descobrir qual id existe na tela atual), mas a causa e registrada em
+    `debug` no logger geral para diagnostico de quebras de layout do SAP.
+    """
     try:
         session.findById(control_id).press()
         return True
-    except Exception:
+    except Exception as exc:  # noqa: BLE001 - sonda de id; loga e segue
+        get_general_logger(__file__).debug(
+            "_try_press falhou em %s: %s", control_id, exc
+        )
         return False
 
 
 def _try_select(session: Any, control_id: str) -> bool:
-    """Tenta selecionar um controle SAP por id e retorna True em caso de sucesso."""
+    """Tenta selecionar um controle SAP por id e retorna True em caso de sucesso.
+
+    Veja `_try_press` para a politica de logging em `debug`.
+    """
     try:
         session.findById(control_id).select()
         return True
-    except Exception:
+    except Exception as exc:  # noqa: BLE001 - sonda de id; loga e segue
+        get_general_logger(__file__).debug(
+            "_try_select falhou em %s: %s", control_id, exc
+        )
         return False
 
 
@@ -236,10 +250,18 @@ def _open_bp_selection(session: Any, retries: int = 3) -> None:
 
 
 def _try_set_field_text(session: Any, field_id: str, value: str) -> bool:
-    """Tenta preencher campo SAP por id e retorna True em caso de sucesso."""
+    """Tenta preencher campo SAP por id e retorna True em caso de sucesso.
+
+    Tenta tres estrategias: setattr direto em `text`/`Text`, e fallback com
+    `setFocus()` + `caretPosition`. Falhas em todas sao registradas em `debug`
+    com o `field_id` para diagnostico de mudancas de layout SAP.
+    """
     try:
         control = session.findById(field_id)
-    except pywintypes.com_error:
+    except pywintypes.com_error as exc:
+        get_general_logger(__file__).debug(
+            "_try_set_field_text findById falhou em %s: %s", field_id, exc
+        )
         return False
 
     for attr in ("text", "Text"):
@@ -254,7 +276,10 @@ def _try_set_field_text(session: Any, field_id: str, value: str) -> bool:
         control.caretPosition = len(value)
         control.text = value
         return True
-    except Exception:
+    except Exception as exc:  # noqa: BLE001 - todas as estrategias falharam
+        get_general_logger(__file__).debug(
+            "_try_set_field_text fallback falhou em %s: %s", field_id, exc
+        )
         return False
 
 
@@ -632,7 +657,10 @@ def update_bp_from_sap(
                 if txt_file.exists():
                     txt_file.unlink()
                     removed += 1
-            except Exception:
+            except Exception as exc:  # noqa: BLE001 - cleanup best-effort
+                get_general_logger(__file__).debug(
+                    "falha ao remover TXT de batch %s: %s", txt_file.name, exc
+                )
                 continue
         if removed > 0:
             print(f"Arquivos TXT de batch removidos ao final: {removed}")

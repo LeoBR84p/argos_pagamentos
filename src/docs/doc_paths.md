@@ -88,7 +88,7 @@ Documentar as constantes de caminhos de src/paths.py e seu papel no fluxo de dad
 | RULER_PATH | model_artifacts/ruler.json | src/features.py | src/features.py (build_score), modelos que referenciam padronização |
 | DICT_ACCOUNT_AUTOENCODER_PATH / DICT_UNIT_AUTOENCODER_PATH | model_artifacts/dict_account_autoencoder.json, dict_unit_autoencoder.json | src/models/_autoencoder.py | src/models/_autoencoder.py, src/models/_isoforest.py |
 | DICT_ACCOUNT_TCN_AUTOENCODER_PATH / DICT_UNIT_TCN_AUTOENCODER_PATH | model_artifacts/dict_account_tcnautoencoder.json, dict_unit_tcnautoencoder.json | src/models/_tcnautoencoder.py | src/models/_tcnautoencoder.py |
-| DICT_ACCOUNT_IK_PATH / DICT_UNIT_IK_PATH | model_artifacts/dict_account_ik.json, dict_unit_ik.json | src/train_embedding_ik.py | Modelos com embeddings IK (ex.: _isoforest.py,_eif.py, _knn.py,_lof.py) |
+| DICT_DESTINO_IK_PATH / DICT_AREA_DEPTO_IK_PATH | model_artifacts/dict_destino_ik.json, dict_area_depto_ik.json | src/train_embedding_ik.py | Modelos com embeddings IK (ex.: _isoforest.py,_eif.py, _knn.py,_lof.py) |
 | IK_META_PATH | model_artifacts/ik_meta.json | src/train_embedding_ik.py | Auditoria e análise de qualidade de embedding |
 
 ### Logs

@@ -10,7 +10,7 @@
 
 Os lançamentos do pipeline de pagamentos possuem uma estrutura de aninhamento natural em quatro níveis:
 
-```
+```text
 emp            (nível 4 — empresa)
 └── area       (nível 3 — área sem subárea, extraída de area_depto)
     └── area_depto   (nível 2 — área com departamento)
@@ -19,7 +19,7 @@ emp            (nível 4 — empresa)
 
 Adicionalmente, o mesmo conjunto de lançamentos pode ser lido pelo prisma do **receptor**:
 
-```
+```text
 destino        (nível 2′ — receptor do pagamento)
 └── lancamento_t  (nível 1′ — lançamento no tempo)
 ```
@@ -159,6 +159,7 @@ O MERF (Hajjem et al., 2014; Capitaine et al., 2021) generaliza o LME substituin
 $$y_{ijk} = f(\mathbf{x}_{ijk}) + Z_{ijk}\,\mathbf{u}_k + \varepsilon_{ijk}$$
 
 com:
+
 - $f(\cdot)$: Random Forest não-paramétrico (captura interações e não-linearidades)
 - $Z_{ijk}\,\mathbf{u}_k$: efeitos aleatórios por grupos (mesmo que LME)
 - $\varepsilon_{ijk} \sim \mathcal{N}(0, \sigma^2)$
@@ -247,7 +248,7 @@ $$\lambda^* = \arg\min_\lambda \sum_k \sum_{i \in k} \left(y_i - \hat{\mu}_k^{\t
 **Parâmetros novos** (a adicionar em `config.py`):
 
 | Parâmetro | Valor proposto | Justificativa |
-|---|---|---|
+| --- | --- | --- |
 | `GMMHIER_N_MIN_LOCAL` | 30 | Alinhado com `OOV_CUT` — grupos com < 30 obs usam pooling total |
 | `GMMHIER_LAMBDA_POOL` | 30 | $\lambda = n_{\min}$ garante peso 0,5 exatamente no limite |
 | `GMMHIER_MAX_COMPONENTS_PER_GROUP` | 5 | Limite para evitar overfitting em grupos médios |
@@ -256,6 +257,7 @@ $$\lambda^* = \arg\min_\lambda \sum_k \sum_{i \in k} \left(y_i - \hat{\mu}_k^{\t
 | `GMMHIER_TRAINING_ROWS_CAP` | 150_000 | +50% do atual para acomodar múltiplos grupos |
 
 **Seleção de grupos**: agrupar por `destino` é preferível a `area_depto` porque:
+
 1. `destino` tem granularidade mais estável (não muda com turnover de pessoal)
 2. O KDE adaptativo já usa `destino` como chave — consistência do ensemble
 3. Grupos de `destino` com grande volume representam fornecedores recorrentes com perfil próprio mais informativo
@@ -269,6 +271,7 @@ $$\lambda^* = \arg\min_\lambda \sum_k \sum_{i \in k} \left(y_i - \hat{\mu}_k^{\t
 **Fundamentação**: captura não-linearidades (tipo_doc, sin/cos, dias_ultimo) simultaneamente com efeitos de grupo. O resíduo hierarquicamente ajustado $r^{\text{MERF}}$ é o score de anomalia mais poderoso teoricamente (seção 2.4).
 
 **Grupos de efeito aleatório**: dois níveis de clustering simultaneamente:
+
 - `area_depto` (L2): intercepto aleatório por departamento
 - `emp` (L4): intercepto aleatório por empresa (relevante se dataset multi-empresa)
 
@@ -305,7 +308,7 @@ Então $\widehat{F}_{kl}^{\text{new}} = \hat{w}_k^{\text{new}\,\top} H_{l\cdot}$
 ## 4. Comparativo de Abordagens
 
 | Critério | A — Shrinkage | B — GMM Hier. | C — MERF | D — Bipartida |
-|---|---|---|---|---|
+| --- | --- | --- | --- | --- |
 | Resolve Paradoxo de Simpson | ✓ (parcial) | ✓ | ✓ | ✓ (prisma cruzado) |
 | Complexidade de implementação | Baixa | Média | Alta | Média |
 | Novo arquivo `.py` necessário | Não | Sim | Sim | Sim |
@@ -317,6 +320,7 @@ Então $\widehat{F}_{kl}^{\text{new}} = \hat{w}_k^{\text{new}\,\top} H_{l\cdot}$
 | Detecta fluxo cruzado | Não | Parcial | Não | Sim |
 
 **Recomendação de sequência de implementação**: A → B → D → C, pois:
+
 - A é pré-condição de melhoria para todo o ensemble e tem custo mínimo
 - B expande o ensemble com GMM hierárquico mantendo a interface existente
 - D adiciona perspectiva bipartida sem dependências novas
@@ -331,9 +335,11 @@ Então $\widehat{F}_{kl}^{\text{new}} = \hat{w}_k^{\text{new}\,\top} H_{l\cdot}$
 **Arquivos afetados**: `src/features.py`, `src/config.py`, `src/paths.py`
 
 **Novos artefatos**:
+
 - `model_artifacts/dict_hier_stats.json` — dicionário de $(\hat{\mu}_k, \hat{\sigma}_k, n_k)$ por chave de grupo
 
 **Mudanças em `config.py`**:
+
 ```python
 HIER_SHRINKAGE_KEY = "area_depto"       # chave de agrupamento
 HIER_SHRINKAGE_LAMBDA = None            # None = calibrar por LOGO; int = fixo
@@ -342,6 +348,7 @@ HIER_SHRINKAGE_FALLBACK = "global"      # "global" | "oov_token"
 ```
 
 **Mudanças em `features.py`**:
+
 1. Adicionar etapa `6/6 — shrinkage hierárquico` após a etapa atual de winsorização
 2. Função `_compute_hier_shrinkage_stats(df, key, lambda_)` retorna o dicionário de parâmetros
 3. Função `_apply_hier_z_score(df, dict_stats)` produz coluna `mont_mi_z_hier`
@@ -350,6 +357,7 @@ HIER_SHRINKAGE_FALLBACK = "global"      # "global" | "oov_token"
 **Mudanças em features dos modelos**: adicionar `mont_mi_z_hier` ao `SCALAR_FEATURES` de todos os modelos que usam `mont_mi_z` (todos exceto `_iqr.py` e `_benford.py`). A opção `mont_mi_z` permanece como fallback de compatibilidade.
 
 **Teste**: `tests/test_features.py` — adicionar casos cobrindo:
+
 - grupo com $n_k > n_{\min}$: verifica que $z^{\text{hier}}$ diverge de $z^{\text{global}}$
 - grupo com $n_k = 0$ (novo): verifica fallback para global
 - grupo com $n_k = 1$: verifica contração próxima de 100%
@@ -361,6 +369,7 @@ HIER_SHRINKAGE_FALLBACK = "global"      # "global" | "oov_token"
 **Arquivos afetados**: `src/models/_gmmhier.py` (novo), `src/config.py`, `src/paths.py`, `src/outcome_reader.py`
 
 **Estrutura de `_gmmhier.py`**:
+
 - `GMMHierDetector` — wrapper com `fit(X_train, groups)` e `decision_function(X, groups)`
 - Interface compatível com `BayesianGMMDetector` atual
 - Armazena `{grupo → BayesianGaussianMixture treinado}` em dicionário serializado via joblib
@@ -368,6 +377,7 @@ HIER_SHRINKAGE_FALLBACK = "global"      # "global" | "oov_token"
 - Interpolação $w_k$ conforme seção 2.3.2
 
 **Novos artefatos**:
+
 - `model_artifacts/gmmhier.joblib`
 - `model_artifacts/gmmhier_meta.json`
 - `output/gmmhier.parquet` / `output/gmmhier.csv`
@@ -375,6 +385,7 @@ HIER_SHRINKAGE_FALLBACK = "global"      # "global" | "oov_token"
 **Mudanças em `outcome_reader.py`**: adicionar `"gmmhier"` à lista `ENSEMBLE_MODELS` com contaminação `GMMHIER_CONTAMINATION`.
 
 **Teste**: `tests/test_gmmhier.py` — cobrir:
+
 - grupo com dados suficientes: threshold local diferente do global
 - grupo com $n_k < n_{\min}$: pooling total com global
 - grupo ausente no fit: fallback sem exceção
@@ -387,6 +398,7 @@ HIER_SHRINKAGE_FALLBACK = "global"      # "global" | "oov_token"
 **Arquivos afetados**: `src/models/_bipartite.py` (novo), `src/config.py`, `src/paths.py`, `src/outcome_reader.py`
 
 **Estrutura de `_bipartite.py`**:
+
 - Agregação `(area_depto, destino, period_ym) → volume` via `groupby`
 - Pivotagem para matriz $F$
 - `NMF(n_components=r).fit(F_treino)`
@@ -394,11 +406,13 @@ HIER_SHRINKAGE_FALLBACK = "global"      # "global" | "oov_token"
 - Join de volta para nível de lançamento por `(area_depto, destino, period_ym)`
 
 **Novos artefatos**:
+
 - `model_artifacts/bipartite.joblib` — NMF com $W$, $H$ e estatísticas de treino
 - `model_artifacts/bipartite_meta.json`
 - `output/bipartite.parquet` / `output/bipartite.csv`
 
 **Teste**: `tests/test_bipartite.py` — cobrir:
+
 - par existente no treino com fluxo normal: degree < 1
 - par inexistente no treino (par novo): score máximo (fallback cold-start)
 - par com volume 10× acima do histórico: degree > threshold
@@ -416,7 +430,7 @@ Os três novos votantes (`gmmhier`, `bipartite` e eventualmente `merf`) são int
 ### Cronograma estimado de implementação
 
 | Fase | Complexidade | Arquivos novos | Arquivos modificados |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | 1 — Shrinkage | Baixa | 0 | 3 (`features.py`, `config.py`, `paths.py`) |
 | 2 — GMM Hierárquico | Média | 2 (`_gmmhier.py`, `test_gmmhier.py`) | 3 |
 | 3 — Fluxo Bipartido | Média | 2 (`_bipartite.py`, `test_bipartite.py`) | 3 |

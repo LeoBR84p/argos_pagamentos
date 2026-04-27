@@ -234,7 +234,7 @@ def main() -> None:
         )
         pbar.update(1)
 
-    print(f"\nRecomendacao: IK_EMBEDDING_DIM = {recommended_k}")
+    print(f"\nRecomendacao: EMBEDDING_DIM_IK = {recommended_k}")
     print(f"JSON: {analysis_json}")
     print(f"HTML: {html_report}")
     print(f"Template: {decisions_template}")

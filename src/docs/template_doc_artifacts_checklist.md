@@ -17,7 +17,7 @@
 | A5 | Meta JSON com campos base + deltas do modelo | conferir em `*_meta.json` |
 | A6 | Dependencias transversais citadas (`dict_iqr`, `ruler`, embeddings, benford/ik) | conferir imports/paths do modelo |
 | A7 | Nome de arquivo canonico alinhado com runtime | conferir `src/paths.py` |
-| A8 | Para modelos IK (IF/EIF/LOF/kNN), dicts IK explicitados | conferir uso de `DICT_ACCOUNT_IK_PATH` e `DICT_UNIT_IK_PATH` |
+| A8 | Para modelos IK (IF/EIF/LOF/kNN), dicts IK explicitados | conferir uso de `DICT_DESTINO_IK_PATH` e `DICT_AREA_DEPTO_IK_PATH` |
 | A9 | Para TCN, `.npy` técnicos documentados (quando usados) | conferir persistência no `_tcnautoencoder.py` |
 | A10 | Gaps as-is claramente marcados | procurar tag `GAP_AS_IS` |
 

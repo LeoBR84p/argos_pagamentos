@@ -35,9 +35,9 @@ from config import (
 )
 from helpers import get_drift_logger, get_general_logger, log_drift_event, log_execution_event, _format_brl_series
 from paths import (
-    DICT_ACCOUNT_IK_PATH,
+    DICT_DESTINO_IK_PATH,
     DICT_IQR_PATH,
-    DICT_UNIT_IK_PATH,
+    DICT_AREA_DEPTO_IK_PATH,
     ISOFOREST_META_PATH,
     ISOFOREST_MODEL_PATH,
     ISOFOREST_OUTPUT_CSV_PATH,
@@ -145,8 +145,8 @@ def main() -> None:
         pbar.update(1)
 
         step_start = datetime.now()
-        account_dict = _load_embedding_dictionary(DICT_ACCOUNT_IK_PATH, "destino")
-        unit_dict = _load_embedding_dictionary(DICT_UNIT_IK_PATH, "area_depto")
+        account_dict = _load_embedding_dictionary(DICT_DESTINO_IK_PATH, "destino")
+        unit_dict = _load_embedding_dictionary(DICT_AREA_DEPTO_IK_PATH, "area_depto")
         embedding_meta = {
             "account_dim": int(account_dict["embedding_dim"]),
             "unit_dim": int(unit_dict["embedding_dim"]),
@@ -254,7 +254,7 @@ def main() -> None:
 
 def _load_panels() -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
     """Carrega os paineis de treino, teste e score a partir dos caminhos configurados."""
-    for path in [TRAIN_PATH, TEST_PATH, SCORE_PATH, DICT_IQR_PATH, DICT_ACCOUNT_IK_PATH, DICT_UNIT_IK_PATH]:
+    for path in [TRAIN_PATH, TEST_PATH, SCORE_PATH, DICT_IQR_PATH, DICT_DESTINO_IK_PATH, DICT_AREA_DEPTO_IK_PATH]:
         if not path.exists():
             raise FileNotFoundError(f"Arquivo nao encontrado: {path}")
 
@@ -668,8 +668,8 @@ def _persist_model(
         "category_features": CATEGORY_FEATURES,
         "embedding_sizes": embedding_sizes,
         "embedding_source": {
-            "dict_account": str(DICT_ACCOUNT_IK_PATH),
-            "dict_unit": str(DICT_UNIT_IK_PATH),
+            "dict_account": str(DICT_DESTINO_IK_PATH),
+            "dict_unit": str(DICT_AREA_DEPTO_IK_PATH),
             "account_dim": embedding_meta["account_dim"],
             "unit_dim": embedding_meta["unit_dim"],
         },
@@ -695,8 +695,8 @@ def _persist_model(
             "test": str(TEST_PATH),
             "score": str(SCORE_PATH),
             "dict_iqr": str(DICT_IQR_PATH),
-            "dict_account": str(DICT_ACCOUNT_IK_PATH),
-            "dict_unit": str(DICT_UNIT_IK_PATH),
+            "dict_account": str(DICT_DESTINO_IK_PATH),
+            "dict_unit": str(DICT_AREA_DEPTO_IK_PATH),
         },
         "output_files": {
             "model": str(MODEL_PATH),

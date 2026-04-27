@@ -51,3 +51,14 @@ Este grupo concentra parametros transversais usados por multiplos componentes: e
 - EMBEDDING_DIM: requer retreino do autoencoder e reexecucao dos modelos que dependem dos dicts gerados por ele.
 - FEATURE_ABS_CLIP: requer reexecucao dos scripts/modelos que aplicam clip numerico (ex.: analyze_contamination, train_embedding_ik, autoencoder).
 - OOV_TOKEN e AUTO_TOKEN: requer regenerar dicionarios e reexecutar modelos que usam embeddings categoricos para evitar incompatibilidade de chaves.
+- OOV_CUT_AREA_DEPTO: requer reexecucao de train_embedding_ik.py para regenerar dict_area_depto_ik.json e dict_destino_ik.json e retreino dos modelos IK (IF, EIF, kNN, LOF).
+
+#### OOV_CUT_AREA_DEPTO = 15
+
+**Intuição:** limiar exclusivo para treino de embeddings IK de area_depto — areas com menos de 15 lançamentos no painel de treino não geram embedding IK próprio e são tratadas como OOV.
+**Efeito de aumentar:** menos areas incluídas no treino IK, mais destinos usando centroide como fallback; maior risco de perda de sinal semântico para áreas medianas.
+**Efeito de diminuir:** mais areas incluídas, mas embeddings baseados em amostras muito pequenas podem ser instáveis e prejudicar a qualidade dos embeddings derivados de destino.
+**Premissa subjacente:** 15 lançamentos representam o ponto de equilíbrio entre cobertura e estabilidade estatística dos perfis de area_depto.
+
+**Referência (ABNT):**
+> TING, Kai Ming; ZHU, Yue; ZHOU, Zhi-Hua. Isolation Kernel and Its Effect on SVM. In: KDD 2018. Disponivel em: <https://doi.org/10.1145/3219819.3219990>. Acesso em: 25 abr. 2026.

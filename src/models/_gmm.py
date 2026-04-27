@@ -16,7 +16,7 @@ import numpy as np
 import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
-from sklearn.mixture import BayesianGaussianMixture
+from sklearn.mixture import BayesianGaussianMixture, GaussianMixture
 from tqdm import tqdm
 
 from config import (
@@ -176,7 +176,7 @@ def main() -> None:
 
 		step_start = datetime.now()
 		X_train, feature_names = _prepare_scalar_matrix(train_fit_df)
-		model = _fit_gmm(X_train)
+		model, selected_n_components, bic_sweep = _fit_gmm(X_train)
 		threshold_train_model = float(getattr(model, "threshold_", 0.0))
 		train_scores = np.asarray(getattr(model, "decision_scores_", np.asarray([], dtype=np.float64)), dtype=np.float64)
 		anomaly_rate_train = float((train_scores > threshold_train_model).mean()) if train_scores.size > 0 else 0.0
@@ -212,11 +212,13 @@ def main() -> None:
 			(
 				f"threshold_train_model={threshold_train_model:.6f}; "
 				f"anomaly_rate_train={anomaly_rate_train:.6f}; "
+				f"n_components_selected_bic={selected_n_components}; "
 				f"n_components_max={weights.size}; "
 				f"n_components_effective={effective_components}; "
 				f"converged={converged}; "
 				f"n_iter_em={n_iter_em}; "
-				f"bic={bic:.6f}; aic={aic:.6f}"
+				f"bic={bic:.6f}; aic={aic:.6f}; "
+				f"bic_sweep={[round(b, 3) if np.isfinite(b) else None for b in bic_sweep]}"
 			),
 		)
 		pbar.update(1)
@@ -305,6 +307,8 @@ def main() -> None:
 			lower_bound=lower_bound,
 			bic=bic,
 			aic=aic,
+			selected_n_components=int(selected_n_components),
+			bic_sweep=bic_sweep,
 			score_rows=int(len(score_df)),
 			anomaly_rows=anomaly_rows,
 			drift_stats_all=all_stats,
@@ -475,11 +479,57 @@ def _prepare_scalar_matrix(df: pd.DataFrame) -> tuple[np.ndarray, list[str]]:
 	return matrix, list(SCALAR_FEATURES)
 
 
-def _fit_gmm(X_train: np.ndarray) -> BayesianGMMDetector:
-	"""Ajusta gmm."""
-	max_components = int(max(GMM_MAX_COMPONENTS, GMM_N_COMPONENTS, 1))
+def _select_n_components_by_bic(X_train: np.ndarray, k_min: int, k_max: int) -> tuple[int, list[float]]:
+	"""Seleciona o numero de componentes do GMM minimizando BIC.
+
+	Ajusta uma `GaussianMixture` para cada k em `[k_min, k_max]` e devolve o k
+	com menor BIC, garantindo selecao estatistica do numero de modos. Em caso
+	de falha de convergencia ou erro numerico, esse k recebe BIC=+inf e fica
+	descartado da selecao. Retorna tambem a lista de BICs computados (na ordem
+	dos k testados) para registro nos metadados.
+	"""
+	k_min = int(max(1, k_min))
+	k_max = int(max(k_min, k_max))
+	bics: list[float] = []
+	best_k = k_min
+	best_bic = float("inf")
+	for k in range(k_min, k_max + 1):
+		try:
+			probe = GaussianMixture(
+				n_components=k,
+				covariance_type=GMM_COVARIANCE_TYPE,
+				tol=float(GMM_TOL),
+				reg_covar=float(GMM_REG_COVAR),
+				max_iter=int(GMM_MAX_ITER),
+				n_init=int(GMM_N_INIT),
+				random_state=int(GMM_RANDOM_STATE),
+			)
+			probe.fit(X_train)
+			bic = float(probe.bic(X_train))
+		except Exception:
+			bic = float("inf")
+		bics.append(bic)
+		if np.isfinite(bic) and bic < best_bic:
+			best_bic = bic
+			best_k = k
+	return best_k, bics
+
+
+def _fit_gmm(X_train: np.ndarray) -> tuple[BayesianGMMDetector, int, list[float]]:
+	"""Ajusta o BayesianGMM com k selecionado por BIC.
+
+	Primeiro varre k em [GMM_N_COMPONENTS, GMM_MAX_COMPONENTS] com `GaussianMixture`
+	para escolher o k que minimiza BIC (criterio classico de selecao). Em seguida
+	ajusta o `BayesianGaussianMixture` com esse k, mantendo a regularizacao do
+	prior Dirichlet/Dirichlet-process.
+
+	Retorna o detector treinado, o k selecionado e a lista de BICs por k.
+	"""
+	k_min = int(max(GMM_N_COMPONENTS, 1))
+	k_max = int(max(GMM_MAX_COMPONENTS, k_min))
+	selected_k, bics = _select_n_components_by_bic(X_train, k_min=k_min, k_max=k_max)
 	base_kwargs = {
-		"n_components": max_components,
+		"n_components": selected_k,
 		"covariance_type": GMM_COVARIANCE_TYPE,
 		"tol": float(GMM_TOL),
 		"reg_covar": float(GMM_REG_COVAR),
@@ -500,7 +550,7 @@ def _fit_gmm(X_train: np.ndarray) -> BayesianGMMDetector:
 		)
 	model = BayesianGMMDetector(detector=detector, contamination=float(GMM_CONTAMINATION))
 	model.fit(X_train)
-	return model
+	return model, selected_k, bics
 
 
 def _quantile_threshold(values: np.ndarray, contamination: float) -> float:
@@ -665,6 +715,8 @@ def _persist_model(
 	lower_bound: float,
 	bic: float,
 	aic: float,
+	selected_n_components: int,
+	bic_sweep: list[float],
 	score_rows: int,
 	anomaly_rows: int,
 	drift_stats_all: dict[str, float],
@@ -738,6 +790,8 @@ def _persist_model(
 		"lower_bound": float(lower_bound),
 		"bic": float(bic),
 		"aic": float(aic),
+		"selected_n_components": int(selected_n_components),
+		"bic_sweep": [None if (b is None or not np.isfinite(b)) else float(b) for b in bic_sweep],
 		"threshold_train_model": float(threshold_train_model),
 		"threshold_test_calibrated": float(threshold_test_calibrated),
 		"n_test_calibrated": int(n_test_calibrated),

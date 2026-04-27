@@ -288,11 +288,19 @@ def _parse_mont_mi_and_natureza(series: pd.Series) -> tuple[pd.Series, pd.Series
 
 
 def _is_xlsx_zip(path: Path) -> bool:
-    """Retorna True quando o arquivo possui assinatura ZIP (xlsx real)."""
+    """Retorna True quando o arquivo possui assinatura ZIP (xlsx real).
+
+    Le os 4 primeiros bytes e compara com a assinatura PK\x03\x04 (formato ZIP,
+    base do XLSX). Em caso de erro de IO o arquivo e considerado nao-XLSX e a
+    causa e registrada em log para diagnostico.
+    """
     try:
         with path.open("rb") as f:
             return f.read(4) == b"PK\x03\x04"
-    except Exception:
+    except Exception as exc:  # noqa: BLE001 - falha de IO trata como nao-xlsx
+        get_general_logger(__file__).warning(
+            "_is_xlsx_zip falhou em %s: %s", path.name, exc
+        )
         return False
 
 
@@ -388,7 +396,10 @@ def _read_sap_export(path: Path) -> tuple[pd.DataFrame, dict[str, object]]:
     if _is_xlsx_zip(path):
         try:
             df = pd.read_excel(path, dtype=str, engine="openpyxl")
-        except Exception:
+        except Exception as exc:  # noqa: BLE001 - tenta engine alternativa
+            get_general_logger(__file__).warning(
+                "openpyxl falhou em %s (%s); tentando engine padrao", path.name, exc
+            )
             df = pd.read_excel(path, dtype=str)
         stats = {
             "source_type": "xlsx",
@@ -416,7 +427,7 @@ def _stat_to_int(value: object) -> int:
     if isinstance(value, str):
         try:
             return int(value.strip())
-        except Exception:
+        except Exception:  # noqa: BLE001 - estatistica string mal-formada vira 0
             return 0
     return 0
 

@@ -92,8 +92,8 @@ BENFORDREGRESSION_OUTPUT_CSV_PATH = OUTPUT_DIR / "benfordregression.csv"
 BENFORDREGRESSION_OUTPUT_PARQUET_PATH = OUTPUT_DIR / "benfordregression.parquet"
 
 # Isolation Kernel Embeddings (IK) artifacts
-DICT_ACCOUNT_IK_PATH = MODEL_ARTIFACTS_DIR / "dict_account_ik.json"
-DICT_UNIT_IK_PATH = MODEL_ARTIFACTS_DIR / "dict_unit_ik.json"
+DICT_DESTINO_IK_PATH = MODEL_ARTIFACTS_DIR / "dict_destino_ik.json"
+DICT_AREA_DEPTO_IK_PATH = MODEL_ARTIFACTS_DIR / "dict_area_depto_ik.json"
 IK_META_PATH = MODEL_ARTIFACTS_DIR / "ik_meta.json"
 
 # KDEAdaptive artifacts

@@ -286,6 +286,18 @@ def _save_iqr_dictionary(
         pd.to_numeric(stats_df["n_unique_mont_mi"], errors="coerce").fillna(0).astype("int64")
     )
 
+    # Auditoria estatistica: grupos com IQR=0 ou amostragem pequena (n<10) tem
+    # estimativas de quartis instaveis. Registra em log para visibilidade — o
+    # consumidor (_iqr.py) ja exclui IQR<=0 do criterio de atipico.
+    n_iqr_zero = int((stats_df["iqr"] == 0).sum())
+    n_low_volume = int(((stats_df["n_obs"] < 10) & (stats_df["iqr"] > 0)).sum())
+    if n_iqr_zero > 0 or n_low_volume > 0:
+        LOGGER.warning(
+            "dict_iqr: %d grupos com IQR=0 (atipicos suprimidos) e %d grupos com n<10 (IQR potencialmente instavel)",
+            n_iqr_zero,
+            n_low_volume,
+        )
+
     rows = stats_df[
         [
             "area_depto",

@@ -3,6 +3,10 @@
 Set-ExecutionPolicy -ExecutionPolicy RemoteSigned -Scope CurrentUser
 .venv\Scripts\activate
 
+Executar dashboard (Argos):
+
+uv run dashboard.py
+
 python -m pytest --cov=src
 
 1. Ajustar src/config.py
