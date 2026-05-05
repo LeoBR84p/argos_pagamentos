@@ -13,7 +13,7 @@ SRC_LOCAL = Path(__file__).resolve().parents[2]
 if str(SRC_LOCAL) not in sys.path:
     sys.path.insert(0, str(SRC_LOCAL))
 
-from config import EMBEDDING_DIM, END_TRAIN, START_TRAIN  # noqa: E402
+from config import EMBEDDING_DIM_IK, END_TRAIN, START_TRAIN  # noqa: E402
 from paths import ANALYZE_DIR, GENERAL_LOG_PATH, MODEL_ARTIFACTS_DIR, PROJ_DIR, SRC_DIR  # noqa: E402
 
 from dashboard.components.control_tower import render_stage_side_panel  # noqa: E402
@@ -214,7 +214,7 @@ def _render_embedding_advanced_section(st: Any, state: dict[str, Any]) -> None:
             "Dimensao embedding",
             min_value=2,
             max_value=256,
-            value=int(EMBEDDING_DIM),
+            value=int(EMBEDDING_DIM_IK),
             step=1,
             key="training_embedding_dim",
         )
