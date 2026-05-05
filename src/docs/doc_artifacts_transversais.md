@@ -72,7 +72,7 @@ Nota: dict_iqr.json e ruler.json sao artifacts distintos e ambos ativos.
 ### 4.1 Families ativas
 
 - AE: dict_account_autoencoder.json, dict_unit_autoencoder.json
-- IK: dict_account_ik.json, dict_unit_ik.json
+- IK: dict_destino_ik.json, dict_area_depto_ik.json
 - TCN: dict_account_tcnautoencoder.json, dict_unit_tcnautoencoder.json
 
 ### 4.2 Schema comum observado

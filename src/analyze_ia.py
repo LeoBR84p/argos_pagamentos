@@ -19,7 +19,6 @@ from botocore.exceptions import ProxyConnectionError
 import proxy as proxy_helper
 from tqdm import tqdm
 
-from config import END_SCORE, START_TRAIN
 from helpers import get_general_logger, log_execution_event
 
 from paths import (
@@ -27,15 +26,15 @@ from paths import (
     AWS_KEY_PATH,
     BASE_BP_PATH,
     DICT_ACCOUNT_AUTOENCODER_PATH,
-    DICT_ACCOUNT_IK_PATH,
+    DICT_DESTINO_IK_PATH,
     DICT_ACCOUNT_TCN_AUTOENCODER_PATH,
     DICT_UNIT_AUTOENCODER_PATH,
-    DICT_UNIT_IK_PATH,
+    DICT_AREA_DEPTO_IK_PATH,
     DICT_UNIT_TCN_AUTOENCODER_PATH,
-    INPUT_DIR,
     OUTPUT_DIR,
     PANEL_SCORE_PATH,
     RAW_LEDGER_PATH,
+    RAW_PAYMENTS_PATH,
 )
 
 DEFAULT_MODEL_ID = "mistral.mistral-large-3-675b-instruct"
@@ -420,7 +419,20 @@ def _resolve_input_csv_path(explicit_csv: str | None, *, non_interactive: bool =
 
 
 def _parse_brl_number(value: Any) -> float | None:
-    """Interpreta brl number."""
+    """Converte string em formato BR (`1.234,56`) ou numero nativo para `float`.
+
+    Aceita tres entradas: `None` (retorna `None`), numero (`int`/`float`,
+    convertido direto e protegido contra `NaN`), ou string com separadores BR.
+    A conversao remove pontos de milhar e troca virgula decimal por ponto
+    antes de `float(...)`. Retorna `None` para entradas vazias ou nao
+    interpretaveis em vez de levantar excecao.
+
+    Args:
+        value: Valor numerico ou texto a ser convertido.
+
+    Returns:
+        `float` interpretado, ou `None` quando a conversao nao e possivel.
+    """
     if value is None:
         return None
     if isinstance(value, (int, float)):
@@ -471,7 +483,19 @@ def _round_2(value: Any) -> float | int | None:
 
 
 def _normalize_prompt_value(value: Any) -> Any:
-    """Normaliza prompt value."""
+    """Normaliza valor para insercao em prompt textual da LLM.
+
+    Strings vazias viram `None`; strings que parecem numero BR sao convertidas
+    via `_parse_brl_number` e arredondadas a duas casas; numeros nativos sao
+    arredondados; demais tipos sao retornados sem alteracao. O objetivo e
+    minimizar tokens e padronizar o formato numerico apresentado a LLM.
+
+    Args:
+        value: Valor bruto vindo do dataframe ou da regua.
+
+    Returns:
+        Valor normalizado (numero arredondado, string limpa ou `None`).
+    """
     if value is None:
         return None
 
@@ -491,7 +515,19 @@ def _normalize_prompt_value(value: Any) -> Any:
 
 
 def _prune_empty_dict(payload: dict[str, Any]) -> dict[str, Any]:
-    """Executa prune empty dict."""
+    """Remove recursivamente chaves com valores nulos/vazios de um dicionario.
+
+    Considera vazios: `None`, strings com whitespace, listas vazias e
+    sub-dicts que ficam vazios apos a poda recursiva. Util para reduzir o
+    payload enviado a LLM, evitando ruido em `motivo_atipicidade` e economia
+    de tokens.
+
+    Args:
+        payload: Dicionario potencialmente com chaves vazias.
+
+    Returns:
+        Novo dicionario contendo apenas chaves com valores nao-vazios.
+    """
     out: dict[str, Any] = {}
     for key, value in payload.items():
         if value is None:
@@ -560,14 +596,17 @@ def _ensure_destino_column(df: pd.DataFrame) -> pd.DataFrame:
 
 
 def _attach_destino_from_score_panel(df: pd.DataFrame) -> pd.DataFrame:
-    """Enriquece destino a partir do painel_score pelas chaves de emp/no_doc/data_lancto."""
+    """Enriquece destino a partir do PAINEL_FIT pelas chaves de emp/no_doc/data_lancto."""
     out = _ensure_destino_column(df)
     if not PANEL_SCORE_PATH.exists():
         return out
 
     try:
         score_df = pd.read_parquet(PANEL_SCORE_PATH, columns=["emp", "no_doc", "data_lancto", "destino"])
-    except Exception:
+    except Exception as exc:  # noqa: BLE001 - log e segue sem enriquecimento
+        get_general_logger(__file__).warning(
+            "falha ao ler PANEL_SCORE para enriquecer destino: %s", exc
+        )
         return out
 
     score_df["emp_key"] = _norm_emp(score_df["emp"])
@@ -798,8 +837,8 @@ def _load_base_bp_by_destino(destinos: pd.Series) -> pd.DataFrame:
 
 
 def _resolve_source_sap_path() -> Path:
-    """Resolve caminho do parquet bruto SAP no padrao configurado do projeto."""
-    return INPUT_DIR / f"sap_fbl1n_{START_TRAIN}_{END_SCORE}.parquet"
+    """Resolve caminho da base consolidada de pagamentos (base_pagamentos_raw.parquet)."""
+    return RAW_PAYMENTS_PATH
 
 
 def _load_payment_info_by_doc_keys(df: pd.DataFrame) -> pd.DataFrame:
@@ -950,7 +989,18 @@ def _extract_feature_context(row: pd.Series) -> dict[str, Any]:
 
 
 def _safe_float(value: Any) -> float | None:
-    """Executa safe float."""
+    """Converte `value` em `float`, retornando `None` para falhas e `NaN`.
+
+    Captura `TypeError`/`ValueError` de `float(...)` e trata `NaN` como
+    indisponivel. Util para serializar campos opcionais de `payload_score`
+    sem propagar erros para o JSON enviado a LLM.
+
+    Args:
+        value: Valor a converter.
+
+    Returns:
+        `float` valido (nao-NaN) ou `None`.
+    """
     try:
         num = float(value)
     except (TypeError, ValueError):
@@ -1072,12 +1122,12 @@ def _build_embedding_context_for_rows(df: pd.DataFrame) -> pd.DataFrame:
         return pd.DataFrame(columns=["id", "area_depto", "destino", "embedding_context"])
 
     unit_lookups = {
-        "ik": _load_embedding_lookup(DICT_UNIT_IK_PATH, "ik"),
+        "ik": _load_embedding_lookup(DICT_AREA_DEPTO_IK_PATH, "ik"),
         "autoencoder": _load_embedding_lookup(DICT_UNIT_AUTOENCODER_PATH, "autoencoder"),
         "tcnautoencoder": _load_embedding_lookup(DICT_UNIT_TCN_AUTOENCODER_PATH, "tcnautoencoder"),
     }
     account_lookups = {
-        "ik": _load_embedding_lookup(DICT_ACCOUNT_IK_PATH, "ik"),
+        "ik": _load_embedding_lookup(DICT_DESTINO_IK_PATH, "ik"),
         "autoencoder": _load_embedding_lookup(DICT_ACCOUNT_AUTOENCODER_PATH, "autoencoder"),
         "tcnautoencoder": _load_embedding_lookup(DICT_ACCOUNT_TCN_AUTOENCODER_PATH, "tcnautoencoder"),
     }
@@ -1208,7 +1258,20 @@ def prompts_aws(record: dict[str, Any]) -> tuple[str, str]:
 
 
 def _extract_text_from_bedrock_response(response: dict[str, Any]) -> str:
-    """Executa extract text from bedrock response."""
+    """Extrai o texto da primeira parte de conteudo de uma resposta do Bedrock.
+
+    O Bedrock Converse API retorna `output.message.content` como lista de
+    partes; cada parte pode ser texto direto (`{"text": "..."}`) ou conteudo
+    de raciocinio (`{"reasoningContent": {"reasoningText": {"text": "..."}}}`).
+    Esta funcao trata os dois casos e cai para `str(part)` em formatos
+    desconhecidos para evitar `KeyError`.
+
+    Args:
+        response: Dicionario completo retornado pelo Bedrock Converse API.
+
+    Returns:
+        String com o texto extraido (vazia quando `content` esta vazio).
+    """
     content = response.get("output", {}).get("message", {}).get("content", [])
     if not content:
         return ""
@@ -1245,7 +1308,10 @@ def _parse_llm_json(raw_text: str) -> LLMOutput:
             except Exception:
                 conf_num = None
         return LLMOutput(motivo=motivo, confianca=conf_num, bruto=text)
-    except Exception:
+    except Exception as exc:  # noqa: BLE001 - degrada para texto bruto e registra causa
+        get_general_logger(__file__).warning(
+            "falha ao parsear JSON da LLM (%s); usando texto bruto", exc
+        )
         return LLMOutput(motivo=_format_motivo_for_display(text[:2000]), confianca=None, bruto=text)
 
 

@@ -28,8 +28,9 @@ BASE_USERS = PROCESSED_DIR / "base_users.parquet"
 GENERAL_LEDGER_PATH = PROCESSED_DIR / "general_ledger.parquet"
 PANEL_TRAIN_PATH = PROCESSED_DIR / "painel_train.parquet"
 PANEL_TEST_PATH = PROCESSED_DIR / "painel_test.parquet"
-PANEL_SCORE_PATH = PROCESSED_DIR / "painel_score.parquet"
+PANEL_SCORE_PATH = PROCESSED_DIR / "painel_fit.parquet"
 BASE_BP_PATH = PROCESSED_DIR / "base_bp.parquet"
+RAW_PAYMENTS_PATH = INPUT_DIR / "base_pagamentos_raw.parquet"
 
 # Shared dictionaries/config artifacts
 DICT_IQR_PATH = MODEL_ARTIFACTS_DIR / "dict_iqr.json"
@@ -92,8 +93,8 @@ BENFORDREGRESSION_OUTPUT_CSV_PATH = OUTPUT_DIR / "benfordregression.csv"
 BENFORDREGRESSION_OUTPUT_PARQUET_PATH = OUTPUT_DIR / "benfordregression.parquet"
 
 # Isolation Kernel Embeddings (IK) artifacts
-DICT_ACCOUNT_IK_PATH = MODEL_ARTIFACTS_DIR / "dict_account_ik.json"
-DICT_UNIT_IK_PATH = MODEL_ARTIFACTS_DIR / "dict_unit_ik.json"
+DICT_DESTINO_IK_PATH = MODEL_ARTIFACTS_DIR / "dict_destino_ik.json"
+DICT_AREA_DEPTO_IK_PATH = MODEL_ARTIFACTS_DIR / "dict_area_depto_ik.json"
 IK_META_PATH = MODEL_ARTIFACTS_DIR / "ik_meta.json"
 
 # KDEAdaptive artifacts

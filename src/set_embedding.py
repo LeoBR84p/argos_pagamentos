@@ -23,7 +23,7 @@ from paths import ANALYZE_DIR, AUDIT_DIR, CONFIG_PATH, PROJ_DIR as PATHS_PROJ_DI
 __version__ = "1.0.0"
 
 PROJ_DIR = PATHS_PROJ_DIR
-CONFIG_KEY = "IK_EMBEDDING_DIM"
+CONFIG_KEY = "EMBEDDING_DIM_IK"
 
 
 def _load_json(path: Path) -> dict[str, Any]:
@@ -51,7 +51,7 @@ def _is_number(value: Any) -> bool:
 
 
 def _parse_current_value(config_text: str) -> int:
-    """Extrai o valor atual de IK_EMBEDDING_DIM do arquivo de configuracao."""
+    """Extrai o valor atual de EMBEDDING_DIM_IK do arquivo de configuracao."""
     pattern = rf"^{re.escape(CONFIG_KEY)}\s*=\s*([0-9eE+\-.]+)\s*(?:#.*)?$"
     match = re.search(pattern, config_text, flags=re.MULTILINE)
     if match is None:
@@ -67,7 +67,7 @@ def _parse_current_value(config_text: str) -> int:
 
 
 def _update_config_value(content: str, key: str, new_value: int) -> str:
-    """Atualiza o valor de IK_EMBEDDING_DIM no texto de configuracao."""
+    """Atualiza o valor de EMBEDDING_DIM_IK no texto de configuracao."""
     pattern = rf"^({re.escape(key)}\s*=\s*)([0-9]+)([ \t]*(?:#[^\n]*)?$)"
     replacement = rf"\g<1>{int(new_value)}\g<3>"
     new_content, n_subs = re.subn(pattern, replacement, content, flags=re.MULTILINE)
@@ -195,7 +195,7 @@ def _build_audit_record(
             "after": int(dim_after),
         },
         "no_change": no_change,
-        "next_step": "Rodar train_embedding_ik.py para gerar dicts IK com o novo IK_EMBEDDING_DIM.",
+        "next_step": "Rodar train_embedding_ik.py para gerar dicts IK com o novo EMBEDDING_DIM_IK.",
         "hashes_sha256": {
             "analysis_file": _sha256_bytes(analysis_file.read_bytes()),
             "decisions_file": _sha256_bytes(decisions_file.read_bytes()),
@@ -280,7 +280,7 @@ def apply_embedding_set(
         return 1
 
     if curr_dim is None:
-        print("ERRO: valor atual de IK_EMBEDDING_DIM nao disponivel")
+        print("ERRO: valor atual de EMBEDDING_DIM_IK nao disponivel")
         return 1
 
     new_dim = int(float(decisions_doc["ik_embedding_dim"]))
@@ -374,7 +374,7 @@ def _run_interactive() -> int:
 
 def _run_cli() -> int:
     """Executa o fluxo de linha de comando para aplicar a decisao de embedding."""
-    parser = argparse.ArgumentParser(description="Apply IK_EMBEDDING_DIM decision to config.py")
+    parser = argparse.ArgumentParser(description="Apply EMBEDDING_DIM_IK decision to config.py")
     parser.add_argument("--analysis-file", type=str, default=None)
     parser.add_argument("--decisions-file", type=str, default=None)
     parser.add_argument("--no-confirm", action="store_true")

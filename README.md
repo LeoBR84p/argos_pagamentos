@@ -3,11 +3,15 @@
 Set-ExecutionPolicy -ExecutionPolicy RemoteSigned -Scope CurrentUser
 .venv\Scripts\activate
 
+Executar dashboard (Argos):
+
+uv run dashboard.py
+
 python -m pytest --cov=src
 
 1. Ajustar src/config.py
     > START_TRAIN + END_TRAIN
-    > START_SCORE + END_SCORE
+    > START_FIT + END_FIT
     > ajustar CONTAMINATION em todos os modelos (exceto redes neurais): sugestão inicial 0.0025
 
 2. Executar ingestion.py

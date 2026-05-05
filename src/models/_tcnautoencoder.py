@@ -775,7 +775,7 @@ def _run_preprocessing(
 	"""Executa o pre-processamento completo e retorna artefatos para treino e score."""
 	_validate_required_columns(train_df, "painel_train")
 	_validate_required_columns(test_df, "painel_test")
-	_validate_required_columns(score_df, "painel_score")
+	_validate_required_columns(score_df, "PAINEL_FIT")
 
 	train_df = _prepare_reference_keys(train_df)
 	test_df = _prepare_reference_keys(test_df)

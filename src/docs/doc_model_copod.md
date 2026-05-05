@@ -65,7 +65,7 @@ Como o score depende da ECDF do conjunto processado, a avaliacao em batches pode
 | Dataset | Colunas utilizadas | Motivo |
 | --- | --- | --- |
 | painel_train.parquet + painel_test.parquet | mont_mi_z/mont_mi_wz, tipo_doc_hot, sin_data, cos_data, dias_ultimo, e_primeiro, log1p_var_median_3m | Treino |
-| painel_score.parquet | mesmas + campos base | Inferencia |
+| painel_fit.parquet | mesmas + campos base | Inferencia |
 | dict_iqr.json | avg/median por par destino-area_depto | Enriquecimento |
 
 ## 8. Saídas produzidas
@@ -154,4 +154,3 @@ As secoes 8.1+ deste arquivo registram os deltas as-is do modelo sobre esse cont
 2. Comparar threshold e percentis de atipico_degree entre rodadas consecutivas para detectar degradacao.
 3. Monitorar variação de volume de atipicos e drift_stats (quando disponivel) por período.
 4. Revisar casos top degree com apoio de avg/median e campos de explicabilidade (quando houver SHAP).
-

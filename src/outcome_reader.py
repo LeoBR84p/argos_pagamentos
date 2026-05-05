@@ -10,10 +10,7 @@ import re
 import numpy as np
 import pandas as pd
 from config import (
-    ENSEMBLER_ENABLE_DEGREE_PERCENTILES,
-    ENSEMBLER_MIN_MODELS,
     MIN_MODELS_FOR_ANALYZE_IA,
-    TOTALLY_ATYPICAL,
 )
 from helpers import _format_brl_series
 import pyarrow.parquet as pq
@@ -159,7 +156,7 @@ def main() -> None:
     print("=" * 130)
     print("OUTCOME READER - REGISTROS ATIPICOS POR MODELO")
     print("=" * 130)
-    print(f"Total de registros no painel_score: {total_score_rows:,}")
+    print(f"Total de registros no PAINEL_FIT: {total_score_rows:,}")
     print()
 
     COL = {
@@ -233,18 +230,14 @@ def main() -> None:
             score_r_by_no_doc,
             min_models=min_models,
         )
-        analysis_parquet, analysis_csv, analysis_rows = _export_analise_outputs(
-            min_models=ENSEMBLER_MIN_MODELS,
-            enable_degree_percentiles=bool(ENSEMBLER_ENABLE_DEGREE_PERCENTILES),
-            totally_atypical=bool(TOTALLY_ATYPICAL),
-        )
+        analysis_parquet, analysis_csv, analysis_rows = _export_analise_outputs()
         print(
             f"Gerado: {output_path} | criterio: registros com voto atipico em >= {min_models} modelos | "
             f"no_doc selecionados: {selected_no_doc:,} | score_r_phi={phi:.2f}"
         )
         print(
             f"Gerado: {analysis_parquet} e {analysis_csv} | "
-            f"criterio ensemble >= {ENSEMBLER_MIN_MODELS} modelo(s) | linhas={analysis_rows:,}"
+            f"criterio ensemble >= 4 modelo(s) | linhas={analysis_rows:,}"
         )
 
 
@@ -337,7 +330,7 @@ def _load_output_rows_and_no_doc_counts(path: Path) -> tuple[int, pd.Series, pd.
 
 
 def _load_score_baseline() -> tuple[int, pd.Series, pd.DataFrame]:
-    """Carrega o painel_score e calcula as contagens base por no_doc."""
+    """Carrega o PAINEL_FIT e calcula as contagens base por no_doc."""
     if not SCORE_PATH.exists():
         raise FileNotFoundError(f"Arquivo de score nao encontrado: {SCORE_PATH}")
 
@@ -389,23 +382,17 @@ def _export_analyze_ia_csv(
     return output_path, int(len(qualified_no_doc))
 
 
-def _export_analise_outputs(
-    *,
-    min_models: int,
-    enable_degree_percentiles: bool,
-    totally_atypical: bool,
-) -> tuple[Path, Path, int]:
+def _export_analise_outputs() -> tuple[Path, Path, int]:
     """Gera output/analise_[periodo].parquet e csv consolidando sinais de todos os modelos."""
     score_df = _load_score_analysis_frame()
     model_frames = _load_all_model_frames()
-    qualified_keys = _select_qualified_keys_for_analysis(model_frames, min_models=min_models)
+    qualified_keys = _select_qualified_keys_for_analysis(model_frames, min_models=4)
     scoped_score_df = _filter_by_keys(score_df, qualified_keys)
     scoped_models = {name: _filter_by_keys(df, qualified_keys) for name, df in model_frames.items()}
 
     consolidated = _assemble_analysis_output(scoped_score_df, scoped_models)
-    consolidated, _ = _apply_totally_atypical_rule(consolidated, enabled=totally_atypical)
-    if enable_degree_percentiles:
-        consolidated = _add_degree_percentiles(consolidated)
+    consolidated, _ = _apply_totally_atypical_rule(consolidated)
+    consolidated = _add_degree_percentiles(consolidated)
     consolidated = _sort_analysis_output(consolidated)
 
     period = _build_period_tag(score_df)
@@ -418,7 +405,7 @@ def _export_analise_outputs(
 
 
 def _load_score_analysis_frame() -> pd.DataFrame:
-    """Carrega e normaliza o painel_score para uso na montagem da análise consolidada."""
+    """Carrega e normaliza o PAINEL_FIT para uso na montagem da análise consolidada."""
     if not SCORE_PATH.exists():
         raise FileNotFoundError(f"Arquivo de score nao encontrado: {SCORE_PATH}")
 
@@ -427,7 +414,7 @@ def _load_score_analysis_frame() -> pd.DataFrame:
     required_min = {"id", "emp", "no_doc", "data_lancto", "destino", "area_depto", "mont_mi"}
     if not required_min.issubset(set(desired)):
         missing = sorted(required_min - set(desired))
-        raise KeyError(f"painel_score sem colunas minimas para analise consolidada: {missing}")
+        raise KeyError(f"PAINEL_FIT sem colunas minimas para analise consolidada: {missing}")
 
     df = pd.read_parquet(SCORE_PATH, columns=desired)
     df["id"] = df["id"].apply(_canonical_doc_number)
@@ -597,9 +584,9 @@ def _build_iqr_bounds_by_id(iqr_df: pd.DataFrame) -> pd.DataFrame:
     return out.groupby("id", as_index=False).max()
 
 
-def _apply_totally_atypical_rule(df: pd.DataFrame, *, enabled: bool) -> tuple[pd.DataFrame, int]:
-    """Mantém apenas grupos onde todos os registros têm signal=1 quando a regra estiver habilitada."""
-    if len(df) == 0 or not enabled:
+def _apply_totally_atypical_rule(df: pd.DataFrame) -> tuple[pd.DataFrame, int]:
+    """Mantém apenas grupos onde todos os registros têm signal=1."""
+    if len(df) == 0:
         return df, 0
 
     group_cols = ["emp", "no_doc", "data_lancto"]

@@ -10,17 +10,18 @@ from tqdm import tqdm
 
 from config import (
     DOC_AUTO,
-    END_SCORE,
+    END_FIT,
     END_TRAIN,
     IQR_MULTIPLIER_LOWER_BOUND,
     IQR_MULTIPLIER_UPPER_BOUND,
     RANDOM_SEED,
-    START_SCORE,
+    START_FIT,
     START_TRAIN,
-    TEST_TO_TRAIN_RATIO,
+    VAL_TO_TRAIN_RATIO,
+    WINSOR_CLIP,
 )
 from helpers import get_general_logger, log_execution_event
-from paths import BASE_USERS, DICT_IQR_PATH, INPUT_DIR, PANEL_SCORE_PATH, PANEL_TEST_PATH, PANEL_TRAIN_PATH, PROCESSED_DIR, RULER_PATH
+from paths import BASE_USERS, DICT_IQR_PATH, PANEL_SCORE_PATH, PANEL_TEST_PATH, PANEL_TRAIN_PATH, PROCESSED_DIR, RAW_PAYMENTS_PATH, RULER_PATH
 
 TRAIN_COLS = [
     "id", "emp", "destino", "data_lancto", "no_doc", "mont_mi_w", "mont_mi_wz",
@@ -28,7 +29,7 @@ TRAIN_COLS = [
     "dias_ultimo", "e_primeiro", "log1p_var_median_3m",
 ]
 
-SCORE_COLS = [
+FIT_COLS = [
     "id", "emp", "destino", "data_lancto", "no_doc", "mont_mi", "mont_mi_z",
     "tipo_doc", "tipo_doc_hot", "area_depto", "sin_data", "cos_data",
     "dias_ultimo", "e_primeiro", "log1p_var_median_3m",
@@ -43,14 +44,13 @@ STRING_COLS = {"id", "no_doc"}
 
 
 def _resolve_source_path() -> Path:
-    """Retorna o parquet principal no padrão sap_fbl1n_{START_TRAIN}_{END_SCORE}.parquet."""
-    preferred = INPUT_DIR / f"sap_fbl1n_{START_TRAIN}_{END_SCORE}.parquet"
-    if preferred.exists():
-        return preferred
-    raise FileNotFoundError(
-        f"Arquivo de entrada não encontrado: {preferred}. "
-        "Gere o parquet no padrão sap_fbl1n_{START_TRAIN}_{END_SCORE}.parquet antes de rodar features.py"
-    )
+    """Retorna o caminho da base consolidada de pagamentos (base_pagamentos_raw.parquet)."""
+    if not RAW_PAYMENTS_PATH.exists():
+        raise FileNotFoundError(
+            f"Arquivo de entrada não encontrado: {RAW_PAYMENTS_PATH}. "
+            "Execute ingestion.py para gerar a base consolidada antes de rodar features.py"
+        )
+    return RAW_PAYMENTS_PATH
 
 def main() -> None:
     """Executa o fluxo principal deste modulo."""
@@ -285,6 +285,18 @@ def _save_iqr_dictionary(
         pd.to_numeric(stats_df["n_unique_mont_mi"], errors="coerce").fillna(0).astype("int64")
     )
 
+    # Auditoria estatistica: grupos com IQR=0 ou amostragem pequena (n<10) tem
+    # estimativas de quartis instaveis. Registra em log para visibilidade — o
+    # consumidor (_iqr.py) ja exclui IQR<=0 do criterio de atipico.
+    n_iqr_zero = int((stats_df["iqr"] == 0).sum())
+    n_low_volume = int(((stats_df["n_obs"] < 10) & (stats_df["iqr"] > 0)).sum())
+    if n_iqr_zero > 0 or n_low_volume > 0:
+        LOGGER.warning(
+            "dict_iqr: %d grupos com IQR=0 (atipicos suprimidos) e %d grupos com n<10 (IQR potencialmente instavel)",
+            n_iqr_zero,
+            n_low_volume,
+        )
+
     rows = stats_df[
         [
             "area_depto",
@@ -418,7 +430,7 @@ def _add_tipo_doc_hot(df: pd.DataFrame) -> pd.DataFrame:
     return df
 
 
-def _windsorize_series(s: pd.Series, lower_quantile: float = 0.01, upper_quantile: float = 0.99) -> pd.Series:
+def _windsorize_series(s: pd.Series, lower_quantile: float = WINSOR_CLIP, upper_quantile: float = (1 - WINSOR_CLIP)) -> pd.Series:
     """Aplica winsorização a uma série, limitando pelos quantis informados."""
     lower = s.quantile(lower_quantile)
     upper = s.quantile(upper_quantile)
@@ -428,8 +440,8 @@ def _windsorize_series(s: pd.Series, lower_quantile: float = 0.01, upper_quantil
 def _add_winsorized_column(
     df: pd.DataFrame,
     column: str = "mont_mi",
-    lower_quantile: float = 0.01,
-    upper_quantile: float = 0.99,
+    lower_quantile: float = WINSOR_CLIP,
+    upper_quantile: float = 1 - WINSOR_CLIP,
 ) -> pd.DataFrame:
     """Adiciona coluna winsorizada ({column}_w) calculada exclusivamente sobre df.
 
@@ -522,7 +534,7 @@ def build_train(df: pd.DataFrame, dias_lookup: pd.DataFrame, var_3m_lookup: pd.D
     LOGGER.info("Dicionario IQR salvo em %s", DICT_IQR_PATH)
 
     # Split estratificado por (area_depto, destino).
-    ratio = float(TEST_TO_TRAIN_RATIO)
+    ratio = float(VAL_TO_TRAIN_RATIO)
     train_df["destino"] = train_df["destino"].astype("string").fillna("AUTO")
     train_df["split_key"] = train_df["area_depto"].astype("string").str.cat(train_df["destino"], sep="||")
     train_parts: list[pd.DataFrame] = []
@@ -626,11 +638,11 @@ def build_train(df: pd.DataFrame, dias_lookup: pd.DataFrame, var_3m_lookup: pd.D
 
 
 def build_score(df: pd.DataFrame, dias_lookup: pd.DataFrame, var_3m_lookup: pd.DataFrame) -> Path:
-    """Filtra START_SCORE..END_SCORE, adiciona features cíclicas e salva painel_score.parquet."""
+    """Filtra START_FIT..END_FIT, adiciona features cíclicas e salva painel_fit.parquet."""
     date_values = pd.to_datetime(df["data_lancto"], errors="coerce")
     mask = (
-        (date_values >= pd.Timestamp(START_SCORE))
-        & (date_values <= pd.Timestamp(END_SCORE))
+        (date_values >= pd.Timestamp(START_FIT))
+        & (date_values <= pd.Timestamp(END_FIT))
     )
     score_df = df.loc[mask].copy().reset_index(drop=True)
     score_df["data_lancto"] = pd.to_datetime(score_df["data_lancto"], errors="coerce")
@@ -650,14 +662,14 @@ def build_score(df: pd.DataFrame, dias_lookup: pd.DataFrame, var_3m_lookup: pd.D
     score_df = _fill_area_depto(score_df)
     score_df = _add_tipo_doc_hot(score_df)
 
-    cols = [c for c in SCORE_COLS if c in score_df.columns]
+    cols = [c for c in FIT_COLS if c in score_df.columns]
     subset = _apply_output_dtypes(score_df[cols])
 
     PROCESSED_DIR.mkdir(parents=True, exist_ok=True)
     out_path = PANEL_SCORE_PATH
     table = pa.Table.from_pandas(subset, preserve_index=False)
     pq.write_table(table, out_path, compression="snappy")
-    LOGGER.info("painel_score.parquet: %s registros -> %s", f"{len(subset):,}", out_path)
+    LOGGER.info("painel_fit.parquet: %s registros -> %s", f"{len(subset):,}", out_path)
 
     return out_path
 

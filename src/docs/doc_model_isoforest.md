@@ -81,7 +81,7 @@ Assim, o sinal fica padronizado para ensemble: maior degree implica maior anomal
 | Dataset | Colunas utilizadas | Motivo |
 | --- | --- | --- |
 | painel_train.parquet + painel_test.parquet | mont_mi_wz/mont_mi_z, tipo_doc_hot, sin_data, cos_data, dias_ultimo, e_primeiro, log1p_var_median_3m, destino, area_depto | Ajuste do modelo |
-| painel_score.parquet | mesmas features + campos base de output | Inferencia |
+| painel_fit.parquet | mesmas features + campos base de output | Inferencia |
 | dict_account_ik.json | category_to_vector de destino | Embedding de destino |
 | dict_unit_ik.json | category_to_vector de area_depto | Embedding de area |
 | dict_iqr.json | avg/median por par destino-area_depto | Contexto de referência no output |
@@ -239,4 +239,3 @@ $$
 2. Comparar threshold e percentis de atipico_degree entre rodadas consecutivas para detectar degradacao.
 3. Monitorar variação de volume de atipicos e drift_stats (quando disponivel) por período.
 4. Revisar casos top degree com apoio de avg/median e campos de explicabilidade (quando houver SHAP).
-

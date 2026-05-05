@@ -1,0 +1,773 @@
+@import url('https://fonts.googleapis.com/css2?family=Rajdhani:wght@500;600;700&family=Titillium+Web:wght@400;600&display=swap');
+
+:root {
+    --argos-bg: #07111e;
+    --argos-bg-alt: #0b1a2d;
+    --argos-card: rgba(8, 26, 45, 0.82);
+    --argos-border: rgba(56, 209, 220, 0.22);
+    --argos-text: #d9edff;
+    --argos-text-soft: #8fa6bc;
+    --argos-teal: #00f0dc;
+    --argos-info: #2dc7ff;
+    --argos-warn: #ffb347;
+    --argos-critical: #ff5d5d;
+    --argos-purple: #7d72ff;
+    --argos-success: #00d793;
+}
+
+.stApp {
+    font-family: 'Titillium Web', sans-serif;
+}
+
+.stApp {
+    color: var(--argos-text);
+    background:
+        radial-gradient(circle at 15% 0%, rgba(0, 240, 220, 0.08), transparent 34%),
+        radial-gradient(circle at 90% 0%, rgba(45, 199, 255, 0.09), transparent 30%),
+        linear-gradient(180deg, #050d19 0%, #081325 55%, #070f1d 100%);
+}
+
+[data-testid="stHeader"],
+[data-testid="stToolbar"],
+[data-testid="stDecoration"] {
+    background: transparent !important;
+}
+
+[data-testid="stAppViewContainer"] {
+    background: transparent;
+}
+
+
+h1, h2, h3 {
+    font-family: 'Rajdhani', sans-serif !important;
+    letter-spacing: 0.06em;
+    font-weight: 700 !important;
+    text-transform: uppercase;
+    color: #f2f8ff !important;
+}
+
+p, label, div, small {
+    color: var(--argos-text-soft);
+}
+
+.material-symbols-rounded,
+.material-icons {
+    font-family: "Material Symbols Rounded", "Material Icons" !important;
+}
+
+.argos-tab-hero {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    margin-bottom: 12px;
+    padding: 10px 12px;
+    border: 1px solid var(--argos-border);
+    border-radius: 12px;
+    background: linear-gradient(135deg, rgba(5, 22, 38, 0.92), rgba(8, 28, 48, 0.9));
+}
+
+.hero-icon {
+    width: 34px;
+    height: 34px;
+    border-radius: 999px;
+    border: 1px solid rgba(0, 240, 220, 0.5);
+    background: radial-gradient(circle at 35% 35%, rgba(0, 240, 220, 0.7), rgba(0, 240, 220, 0.08));
+}
+
+.hero-title {
+    margin: 0;
+    color: #f1f8ff;
+    font-family: 'Rajdhani', sans-serif !important;
+    letter-spacing: 0.08em;
+    font-size: 1rem;
+    text-transform: uppercase;
+}
+
+.hero-sub {
+    margin: 0;
+    color: var(--argos-text-soft);
+    font-size: 0.82rem;
+}
+
+.tab-setup { border-left: 4px solid #2dc7ff; }
+.tab-etl { border-left: 4px solid #00d793; }
+.tab-training { border-left: 4px solid #ffb347; }
+.tab-drift { border-left: 4px solid #ff5d5d; }
+.tab-score { border-left: 4px solid #7d72ff; }
+
+.argos-section-title {
+    margin: 12px 0 8px 0;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-family: 'Rajdhani', sans-serif !important;
+    font-size: 0.92rem;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: #dff2ff;
+}
+
+.section-icon {
+    width: 8px;
+    height: 8px;
+    border-radius: 999px;
+    background: currentColor;
+    box-shadow: 0 0 8px color-mix(in srgb, currentColor 70%, transparent);
+}
+
+.sec-setup { color: #2dc7ff; }
+.sec-etl { color: #00d793; }
+.sec-training { color: #ffb347; }
+.sec-drift { color: #ff5d5d; }
+.sec-score { color: #7d72ff; }
+
+.argos-header-block {
+    margin-bottom: 10px;
+}
+
+.argos-header-block h1 {
+    margin: 0;
+    font-size: 2.0rem !important;
+    line-height: 1.08;
+}
+
+.argos-header-block p {
+    margin: 0.35rem 0 0 0;
+    font-size: 0.95rem;
+    color: var(--argos-text-soft);
+}
+
+.argos-mini-card {
+    min-height: 98px;
+    display: flex;
+    flex-direction: column;
+    background: var(--argos-card);
+    border: 1px solid var(--argos-border);
+    border-radius: 12px;
+    padding: 12px;
+    box-shadow: 0 12px 30px rgba(0, 0, 0, 0.2);
+    backdrop-filter: blur(4px);
+}
+
+.mini-label {
+    display: block;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    font-size: 0.66rem;
+    color: var(--argos-text-soft);
+}
+
+.argos-mini-card strong {
+    display: block;
+    margin-top: 6px;
+    color: #ecf8ff;
+    font-size: 1.05rem;
+    line-height: 1.2;
+}
+
+.mini-sub {
+    display: block;
+    margin-top: auto;
+    font-size: 0.75rem;
+    color: var(--argos-text-soft);
+}
+
+.status-ok { color: var(--argos-success) !important; }
+.status-running { color: var(--argos-warn) !important; }
+.status-fail { color: var(--argos-critical) !important; }
+.status-pending { color: var(--argos-purple) !important; }
+
+[data-testid="baseButton-secondary"],
+[data-testid="baseButton-primary"] {
+    border-radius: 10px !important;
+    border: 1px solid #c6d0db !important;
+    background: #eef2f6 !important;
+    color: #000000 !important;
+}
+
+[data-testid="baseButton-secondary"]:hover,
+[data-testid="baseButton-primary"]:hover {
+    border-color: rgba(0, 240, 220, 0.75) !important;
+    box-shadow: 0 0 0 1px rgba(0, 240, 220, 0.22), 0 0 20px rgba(0, 240, 220, 0.15) !important;
+}
+
+.argos-workflow {
+    margin: 0.3rem 0 1.4rem 0;
+}
+
+.argos-step-card {
+    position: relative;
+    border-radius: 12px;
+    background: linear-gradient(180deg, rgba(10, 27, 48, 0.92), rgba(6, 21, 39, 0.9));
+    border: 1px solid var(--argos-border);
+    min-height: 110px;
+    padding: 12px 12px 10px 12px;
+    box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.02), 0 8px 26px rgba(0, 0, 0, 0.24);
+}
+
+.step-top {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin-bottom: 6px;
+}
+
+.step-top strong {
+    color: #f0f8ff;
+    letter-spacing: 0.07em;
+    font-size: 0.95rem;
+    font-family: 'Rajdhani', sans-serif !important;
+}
+
+.step-icon {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 34px;
+    height: 22px;
+    border-radius: 999px;
+    padding: 0 8px;
+    background: rgba(255, 255, 255, 0.04);
+    border: 1px solid rgba(255, 255, 255, 0.15);
+    font-size: 0.65rem;
+    letter-spacing: 0.04em;
+    font-weight: 700;
+}
+
+.step-status {
+    font-weight: 600;
+    font-size: 0.84rem;
+}
+
+.step-ts {
+    margin-top: 7px;
+    color: var(--argos-text-soft);
+    font-size: 0.74rem;
+}
+
+.step-connector {
+    position: absolute;
+    top: 50%;
+    right: -15px;
+    width: 15px;
+    height: 1px;
+    background: rgba(98, 146, 180, 0.7);
+}
+
+[data-testid="column"]:last-child .step-connector {
+    display: none;
+}
+
+.argos-tabs-shell {
+    background: rgba(5, 20, 37, 0.75);
+    border: 1px solid var(--argos-border);
+    border-radius: 14px;
+    padding: 14px;
+}
+
+button[role="tab"] {
+    background: transparent !important;
+    color: #a4b8cb !important;
+    border-bottom: 2px solid transparent !important;
+    font-family: 'Rajdhani', sans-serif !important;
+    font-size: 1.18rem !important;
+    font-weight: 600 !important;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    padding-top: 0.35rem !important;
+    padding-bottom: 0.45rem !important;
+}
+
+button[role="tab"][aria-selected="true"] {
+    color: var(--argos-teal) !important;
+    border-bottom-color: var(--argos-teal) !important;
+}
+
+.argos-panel-title-row {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    margin-bottom: 0.45rem;
+}
+
+.argos-panel-title-row h3 {
+    margin: 0;
+    font-size: 1rem !important;
+}
+
+.argos-chip {
+    border-radius: 999px;
+    border: 1px solid rgba(0, 240, 220, 0.32);
+    color: var(--argos-teal);
+    padding: 2px 10px;
+    font-size: 0.7rem;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+}
+
+.argos-radar-shell {
+    border: 1px solid var(--argos-border);
+    border-radius: 14px;
+    background: radial-gradient(circle at 50% 50%, rgba(0, 240, 220, 0.09), rgba(10, 29, 50, 0.45));
+    padding: 10px;
+}
+
+.argos-radar-shell svg {
+    width: 100%;
+    height: auto;
+    display: block;
+}
+
+.radar-ring, .radar-axis {
+    fill: none;
+    stroke: rgba(0, 236, 216, 0.35);
+    stroke-width: 1;
+}
+
+.radar-beam {
+    fill: url(#beam);
+    transform-origin: 160px 160px;
+    animation: radarSweep 8s linear infinite;
+}
+
+.radar-point-ok { fill: #00e39f; stroke: rgba(0, 227, 159, 0.35); }
+.radar-point-warn { fill: #ffb347; stroke: rgba(255, 179, 71, 0.35); }
+.radar-point-critical { fill: #ff5d5d; stroke: rgba(255, 93, 93, 0.35); }
+
+.argos-mini-anomaly {
+    width: 100%;
+    height: 92px;
+    border-radius: 10px;
+    border: 1px solid var(--argos-border);
+    background: rgba(6, 21, 38, 0.75);
+}
+
+.argos-mini-anomaly polyline {
+    fill: none;
+    stroke: rgba(0, 240, 220, 0.8);
+    stroke-width: 2;
+}
+
+.argos-mini-anomaly circle {
+    fill: var(--argos-critical);
+}
+
+[data-testid='stMetric'] {
+    background: rgba(11, 30, 50, 0.78);
+    border: 1px solid var(--argos-border);
+    border-radius: 10px;
+    padding: 6px 10px;
+}
+
+[data-testid='stMetricLabel'] {
+    white-space: normal !important;
+    line-height: 1.2;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--argos-text-soft) !important;
+}
+
+[data-testid='stMetricValue'] {
+    color: #f1fbff !important;
+    font-family: 'Rajdhani', sans-serif !important;
+}
+
+[data-testid="stTextInputRootElement"],
+[data-testid="stNumberInputContainer"],
+[data-baseweb="select"] > div {
+    background: #eef2f6 !important;
+    border-radius: 10px !important;
+    border-color: #c6d0db !important;
+}
+
+[data-testid="stTextInputRootElement"] input,
+[data-testid="stNumberInputContainer"] input,
+[data-baseweb="select"] input {
+    color: #000000 !important;
+    -webkit-text-fill-color: #000000 !important;
+    font-weight: 600;
+}
+
+[data-testid="baseButton-secondary"]:disabled,
+[data-testid="baseButton-primary"]:disabled {
+    color: #000000 !important;
+    opacity: 1 !important;
+}
+
+[data-testid="stNumberInputStepUp"],
+[data-testid="stNumberInputStepDown"] {
+    color: #000000 !important;
+}
+
+[data-testid="stCodeBlock"] pre,
+[data-testid="stCode"] pre,
+[data-testid="stCodeBlock"] code,
+[data-testid="stCode"] code {
+    color: rgba(0, 0, 0, 0.88) !important;
+}
+
+[data-testid="stCodeBlock"] pre,
+[data-testid="stCode"] pre {
+    background: #edf2f7 !important;
+    border: 1px solid #c6d0db !important;
+    border-radius: 10px !important;
+}
+
+.argos-embedding-shell {
+    border: 1px solid var(--argos-border);
+    border-radius: 12px;
+    background: linear-gradient(180deg, rgba(9, 25, 41, 0.9), rgba(6, 19, 33, 0.88));
+    padding: 12px;
+    margin-bottom: 2px;
+}
+
+.argos-group-shell {
+    border: 1px solid var(--argos-border);
+    border-radius: 12px;
+    background: linear-gradient(180deg, rgba(8, 23, 39, 0.9), rgba(6, 17, 30, 0.86));
+    padding: 10px 12px 12px 12px;
+    margin-bottom: 12px;
+}
+
+.argos-embedding-details {
+    margin-top: 10px;
+    padding-top: 10px;
+    border-top: 1px dashed rgba(110, 145, 168, 0.35);
+}
+
+.emb-status-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin: 8px 0 14px 0;
+}
+
+.emb-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 4px 12px;
+    border-radius: 999px;
+    font-size: 0.74rem;
+    letter-spacing: 0.03em;
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    font-family: 'Titillium Web', sans-serif;
+}
+
+.emb-badge strong {
+    font-family: 'Rajdhani', sans-serif !important;
+    font-weight: 700;
+    font-size: 0.8rem;
+    letter-spacing: 0.05em;
+}
+
+.emb-badge-pending {
+    background: rgba(125, 114, 255, 0.1);
+    border-color: rgba(125, 114, 255, 0.4);
+    color: #b4aeff;
+}
+
+.emb-badge-ok {
+    background: rgba(0, 215, 147, 0.1);
+    border-color: rgba(0, 215, 147, 0.45);
+    color: #7eedca;
+}
+
+.emb-badge-error {
+    background: rgba(255, 93, 93, 0.1);
+    border-color: rgba(255, 93, 93, 0.45);
+    color: #ffaaaa;
+}
+
+.emb-oov-pct { font-weight: 600; }
+.emb-oov-ok  { color: var(--argos-success) !important; }
+.emb-oov-mid { color: var(--argos-warn) !important; }
+.emb-oov-warn { color: var(--argos-critical) !important; }
+
+.argos-chart-title {
+    margin: 6px 0 8px 0;
+    font-family: 'Rajdhani', sans-serif !important;
+    font-size: 0.84rem;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: #dff2ff;
+}
+
+.argos-events-panel {
+    border: 1px solid var(--argos-border);
+    border-radius: 14px;
+    background: rgba(8, 24, 41, 0.82);
+    padding: 8px;
+    max-height: 760px;
+    overflow-y: auto;
+}
+
+.argos-event-row {
+    display: grid;
+    grid-template-columns: 66px 1fr 48px;
+    align-items: start;
+    gap: 8px;
+    border-bottom: 1px dashed rgba(110, 145, 168, 0.28);
+    padding: 9px 4px;
+}
+
+.argos-event-row:last-child {
+    border-bottom: 0;
+}
+
+.event-dot {
+    min-width: 58px;
+    text-align: center;
+    border-radius: 999px;
+    border: 1px solid rgba(255, 255, 255, 0.2);
+    font-size: 0.63rem;
+    letter-spacing: 0.03em;
+    padding: 2px 6px;
+    color: #ffffff;
+    margin-top: 2px;
+}
+
+.sev-sucesso { background: rgba(0, 215, 147, 0.22); border-color: rgba(0, 215, 147, 0.6); }
+.sev-info { background: rgba(45, 199, 255, 0.2); border-color: rgba(45, 199, 255, 0.6); }
+.sev-atencao { background: rgba(255, 179, 71, 0.2); border-color: rgba(255, 179, 71, 0.6); }
+.sev-critico { background: rgba(255, 93, 93, 0.2); border-color: rgba(255, 93, 93, 0.6); }
+
+.event-title {
+    color: #e6f3ff;
+    font-size: 0.87rem;
+    font-weight: 600;
+}
+
+.event-detail {
+    color: var(--argos-text-soft);
+    font-size: 0.75rem;
+    line-height: 1.35;
+}
+
+.event-time {
+    color: #7f96aa;
+    font-size: 0.74rem;
+    text-align: right;
+    padding-top: 2px;
+}
+
+.argos-footer {
+    margin-top: 14px;
+    border-top: 1px solid rgba(56, 209, 220, 0.2);
+    display: grid;
+    grid-template-columns: 1.2fr 2fr 1fr;
+    gap: 10px;
+    align-items: center;
+    padding: 10px 12px;
+    background: rgba(5, 16, 29, 0.85);
+    border-radius: 8px;
+}
+
+.footer-brand,
+.footer-version {
+    color: #8de6f6;
+    font-family: 'Rajdhani', sans-serif !important;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    font-size: 0.8rem;
+}
+
+.footer-mid {
+    text-align: center;
+    color: var(--argos-text-soft);
+    font-size: 0.76rem;
+    text-transform: uppercase;
+    letter-spacing: 0.045em;
+}
+
+.footer-version {
+    text-align: right;
+}
+
+.footer-dot {
+    display: inline-block;
+    width: 8px;
+    height: 8px;
+    border-radius: 999px;
+    margin-left: 5px;
+    background: var(--argos-success);
+    box-shadow: 0 0 10px rgba(0, 215, 147, 0.8);
+}
+
+.argos-sidebar-brand {
+    margin: 0 0 16px 0;
+    padding: 10px 12px;
+    border: 1px solid var(--argos-border);
+    border-radius: 12px;
+    background: rgba(10, 25, 42, 0.8);
+}
+
+.argos-brand-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    margin-bottom: 4px;
+}
+
+.argos-radar-icon {
+    width: 30px;
+    height: 30px;
+    border-radius: 999px;
+    border: 1px solid rgba(0, 240, 220, 0.45);
+    position: relative;
+    box-shadow: 0 0 10px rgba(0, 240, 220, 0.2) inset;
+}
+
+.argos-radar-icon::after {
+    content: "";
+    position: absolute;
+    width: 6px;
+    height: 6px;
+    border-radius: 999px;
+    background: var(--argos-teal);
+    top: 50%;
+    left: 50%;
+    transform: translate(-50%, -50%);
+}
+
+.argos-sidebar-brand h3 {
+    margin: 0;
+    font-size: 1.05rem !important;
+    line-height: 1;
+}
+
+.argos-sidebar-brand p {
+    margin: 0;
+    font-size: 0.72rem;
+    text-transform: uppercase;
+    color: var(--argos-teal);
+    letter-spacing: 0.07em;
+}
+
+.argos-sidebar-nav-title,
+.argos-sidebar-control-title {
+    margin-top: 8px;
+    margin-bottom: 8px;
+    font-size: 0.72rem;
+    color: #7f98ad;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+}
+
+.argos-nav-item {
+    border: 1px solid rgba(73, 114, 139, 0.45);
+    border-radius: 10px;
+    padding: 8px 10px;
+    margin-bottom: 6px;
+    color: #b9d3ea;
+    background: rgba(9, 23, 39, 0.55);
+}
+
+.argos-nav-item.is-active {
+    background: rgba(0, 240, 220, 0.12);
+    border-color: rgba(0, 240, 220, 0.78);
+    color: #e6fdff;
+    box-shadow: inset 0 0 0 1px rgba(0, 240, 220, 0.22);
+}
+
+.argos-control-box {
+    border: 1px solid rgba(84, 129, 157, 0.34);
+    border-radius: 10px;
+    background: rgba(6, 18, 31, 0.7);
+    padding: 10px;
+    margin-bottom: 10px;
+}
+
+.argos-control-status {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin-bottom: 6px;
+}
+
+.argos-pulse {
+    width: 10px;
+    height: 10px;
+    border-radius: 999px;
+    background: var(--argos-success);
+    box-shadow: 0 0 0 rgba(0, 215, 147, 0.6);
+    animation: pulse 2s infinite;
+}
+
+.argos-model-card {
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    min-height: 172px;
+    border-radius: 12px;
+    border: 1px solid var(--argos-border);
+    background: rgba(9, 25, 42, 0.84);
+    padding: 10px;
+    margin-bottom: 8px;
+}
+
+.argos-model-card h4 {
+    margin: 0;
+    min-height: 2.6rem;
+    color: #d0e8ff;
+    font-size: 0.79rem;
+    letter-spacing: 0.02em;
+    word-break: break-word;
+}
+
+.argos-model-value {
+    font-family: 'Rajdhani', sans-serif !important;
+    font-size: 1.55rem;
+    line-height: 1;
+    margin: 6px 0;
+    color: #f3fbff;
+}
+
+.argos-model-card svg {
+    width: 100%;
+    height: 44px;
+    margin-bottom: 4px;
+}
+
+.spark-ok { color: var(--argos-success); }
+.spark-warn { color: var(--argos-warn); }
+.spark-critical { color: var(--argos-critical); }
+
+@keyframes radarSweep {
+    from { transform: rotate(0deg); }
+    to { transform: rotate(360deg); }
+}
+
+@keyframes pulse {
+    0% { box-shadow: 0 0 0 0 rgba(0, 215, 147, 0.6); }
+    70% { box-shadow: 0 0 0 8px rgba(0, 215, 147, 0); }
+    100% { box-shadow: 0 0 0 0 rgba(0, 215, 147, 0); }
+}
+
+@media (max-width: 1200px) {
+    .argos-event-row {
+        grid-template-columns: 58px 1fr 40px;
+    }
+}
+
+@media (max-width: 992px) {
+    .argos-footer {
+        grid-template-columns: 1fr;
+        text-align: left;
+    }
+
+    .footer-mid,
+    .footer-version {
+        text-align: left;
+    }
+}
+
+@media (max-width: 768px) {
+    .argos-mini-card {
+        min-height: 70px;
+    }
+
+    .argos-step-card {
+        min-height: 94px;
+    }
+}

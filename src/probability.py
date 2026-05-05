@@ -191,7 +191,7 @@ def main() -> None:
     print("PROBABILIDADES - METRICAS DE CONFIABILIDADE POR MODELO")
     print("=" * total_width)
     print(
-        f"Total de registros no painel_score : {total_score_rows:,}  |  "
+        f"Total de registros no PAINEL_FIT : {total_score_rows:,}  |  "
         f"Total de no_doc unicos: {total_unique_no_doc:,}  |  "
         f"C_real (media contaminacoes): {c_real * 100:.4f}%  |  "
         f"pct_k2: {pct_k2 * 100:.4f}%"
@@ -307,7 +307,21 @@ def _load_config_contamination() -> dict[str, float | None]:
 
 
 def _compute_k_for_confidence(wi_scores: list[float], threshold: float) -> int:
-    """Menor k (usando os melhores modelos primeiro) tal que product(1-wi) < threshold."""
+    """Calcula o menor `k` que reduz a probabilidade de erro abaixo de `threshold`.
+
+    Ordena os escores `wi` (interpretados como probabilidade de acerto de cada
+    votante) em ordem decrescente e acumula `product = prod(1 - wi)`, parando
+    quando `product < threshold`. Equivale a quantos votantes do topo precisam
+    concordar para garantir confianca >= `1 - threshold` sob independencia.
+
+    Args:
+        wi_scores: Lista de escores `wi` em [0, 1] (um por modelo/voto).
+        threshold: Limiar superior tolerado para a probabilidade conjunta de erro.
+
+    Returns:
+        Inteiro `k` >= 1 com o numero minimo de votantes; quando nenhum subset
+        atinge o threshold, retorna `len(wi_scores)`.
+    """
     sorted_wi = sorted(wi_scores, reverse=True)
     product = 1.0
     for k, wi in enumerate(sorted_wi, 1):
@@ -318,12 +332,39 @@ def _compute_k_for_confidence(wi_scores: list[float], threshold: float) -> int:
 
 
 def _clamp01(value: float) -> float:
-    """Executa clamp01."""
+    """Restringe `value` ao intervalo fechado [0, 1].
+
+    Util para sanitizar probabilidades vindas de fontes externas (config,
+    serializacao JSON) antes de operacoes que exigem dominio probabilistico
+    valido. Converte para `float` antes do clip para tolerar `int`/`Decimal`.
+
+    Args:
+        value: Valor numerico a ser confinado.
+
+    Returns:
+        `float` em [0.0, 1.0].
+    """
     return min(1.0, max(0.0, float(value)))
 
 
 def _compute_dynamic_blind_k(avg_p_err: float, phi: float, target_error: float, min_voters: int) -> int:
-    """Calcula k dinamico cego por phi com piso de votantes e limitacao numerica segura."""
+    """Calcula `k` dinamico no regime cego (sem rotulos) usando taxa de erro media.
+
+    Resolve `phi * p_err^k <= target_error` para o menor `k` inteiro, onde
+    `p_err` e a taxa media de erro dos votantes e `phi` modula o impacto da
+    saida positiva. Aplica salvaguardas: piso de votantes, clamp em [0, 1]
+    para `p_err`/`phi`, e fallback para `min_voters` quando o calculo nao e
+    finito (e.g. `p_err == 0` ou divisao por zero em `log`).
+
+    Args:
+        avg_p_err: Estimativa media de erro dos votantes (em [0, 1]).
+        phi: Fator de modulacao do alvo de erro (em [0, 1]).
+        target_error: Limite superior desejado para a probabilidade de erro.
+        min_voters: Piso minimo de votantes a retornar.
+
+    Returns:
+        Inteiro `k` >= `min_voters`.
+    """
     p_err = _clamp01(avg_p_err)
     phi = _clamp01(phi)
     min_voters = max(1, int(min_voters))

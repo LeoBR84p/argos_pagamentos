@@ -1,4 +1,4 @@
-from __future__ import annotations
+﻿from __future__ import annotations
 
 import argparse
 import json
@@ -81,7 +81,7 @@ def _build_single_model_analysis(
 		"timestamp": timestamp,
 		"analysis_mode": "single_model",
 		"selected_model": model_name,
-		"painel_score_path": str(ac.PANEL_SCORE_PATH),
+		"PAINEL_FIT_path": str(ac.PANEL_SCORE_PATH),
 		"n_records_scored": int(n_records_scored),
 		"method": "ratio_of_percentiles_mad_detection",
 		"method_description": (
@@ -119,7 +119,22 @@ def _build_single_model_analysis(
 
 
 def _compute_elbow_candidates_with_fallback(scores: np.ndarray) -> dict[str, Any]:
-	"""Calcula elbow candidates with fallback."""
+	"""Calcula candidatos de elbow para `contamination` com fallback heuristico.
+
+	Usa `analyze_contamination.compute_elbow_candidates` como caminho primario.
+	Quando algum dos rotulos (`conservador`, `central`, `agressivo`) nao tem
+	`contamination_suggested`, deriva por escala do valor central
+	(`{0.75, 1.00, 1.25}`) sobre uma base segura (clamped em [0.0001, 0.10]).
+	Marca cada entrada gerada por fallback com `fallback_used=True` para
+	auditoria.
+
+	Args:
+		scores: Array 1D de scores do modelo unico em analise.
+
+	Returns:
+		Dicionario `{candidates: {label: {...}}, scores_stats: {...}}` com os
+		tres rotulos sempre populados.
+	"""
 	elbow = ac.compute_elbow_candidates(scores)
 	candidates = elbow.get("candidates", {}) if isinstance(elbow, dict) else {}
 	if not isinstance(candidates, dict):
@@ -223,7 +238,23 @@ def _save_single_decisions_template(analysis: dict[str, Any], model_name: str, t
 
 
 def _generate_single_html_report(analysis: dict[str, Any], model_name: str, model_data: dict[str, Any], timestamp: str) -> Path:
-	"""Gera single html report."""
+	"""Gera relatorio HTML auto-contido para um unico modelo de analise.
+
+	Produz um arquivo `contamination_elbow_report_single_{model}_{timestamp}.html`
+	no diretorio `OUTPUT_DIR` contendo o painel de elbow renderizado em base64
+	(figura matplotlib via `analyze_contamination._plot_model_panel`),
+	estatisticas dos scores e os candidatos de contaminacao. Permite revisao
+	offline sem necessidade de executar o pipeline completo de analise.
+
+	Args:
+		analysis: Dicionario completo de analise (com `models`, `period`, etc.).
+		model_name: Identificador canonico do modelo (e.g. `gmm`, `lof`).
+		model_data: Sub-dict do modelo contendo `scores`, `candidates`.
+		timestamp: String `YYYYMMDD_HHMMSS` para versionamento do arquivo.
+
+	Returns:
+		Caminho absoluto do HTML gerado.
+	"""
 	output_path = OUTPUT_DIR / f"contamination_elbow_report_single_{model_name}_{timestamp}.html"
 	model_info = analysis["models"][model_name]
 	score_array = np.asarray(model_data.get("scores", np.array([], dtype=np.float64)), dtype=np.float64)
@@ -270,7 +301,7 @@ def _generate_single_html_report(analysis: dict[str, Any], model_name: str, mode
   <div class=\"meta\">
 	<p><strong>Generated at:</strong> {analysis['generated_at']}</p>
 	<p><strong>Selected model:</strong> {model_name}</p>
-	<p><strong>Painel score path:</strong> {analysis['painel_score_path']}</p>
+	<p><strong>Painel score path:</strong> {analysis['PAINEL_FIT_path']}</p>
 	<p><strong>Records scored:</strong> {analysis['n_records_scored']}</p>
 	<p><strong>Prefilter enabled:</strong> False</p>
   </div>
@@ -342,15 +373,15 @@ def main(logger: Any | None = None, model_name: str | None = None) -> None:
 		log_execution_event(
 			active_logger,
 			executed_file=__file__,
-			process_step="2/9 - carregar e preparar painel_score",
+			process_step="2/9 - carregar e preparar PAINEL_FIT",
 			start_time=step_start,
 			end_time=datetime.now(),
 			result=f"rows={len(score_df)}",
 		)
 
 		step_start = datetime.now()
-		account_dict = ac._load_embedding_dict(ac.DICT_ACCOUNT_AUTOENCODER_PATH, target_dim=int(ac.IK_EMBEDDING_DIM))
-		unit_dict = ac._load_embedding_dict(ac.DICT_UNIT_AUTOENCODER_PATH, target_dim=int(ac.IK_EMBEDDING_DIM))
+		account_dict = ac._load_embedding_dict(ac.DICT_ACCOUNT_AUTOENCODER_PATH, target_dim=int(ac.EMBEDDING_DIM_IK))
+		unit_dict = ac._load_embedding_dict(ac.DICT_UNIT_AUTOENCODER_PATH, target_dim=int(ac.EMBEDDING_DIM_IK))
 		pbar.update(1)
 		log_execution_event(
 			active_logger,

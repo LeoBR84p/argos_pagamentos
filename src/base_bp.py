@@ -15,9 +15,8 @@ import pywintypes
 import win32com.client
 from tqdm import tqdm
 
-from config import END_SCORE, START_TRAIN
 from helpers import get_general_logger, log_execution_event
-from paths import BASE_BP_PATH, INPUT_DIR, PROCESSED_DIR
+from paths import BASE_BP_PATH, INPUT_DIR, PROCESSED_DIR, RAW_PAYMENTS_PATH
 
 
 SAP_MAX_INTERVAL_DISTANCE = 1000
@@ -166,20 +165,34 @@ def _connect_sap_session() -> Any:
 
 
 def _try_press(session: Any, control_id: str) -> bool:
-    """Tenta acionar um controle SAP por id e retorna True em caso de sucesso."""
+    """Tenta acionar um controle SAP por id e retorna True em caso de sucesso.
+
+    Falhas COM/AttributeError sao silenciadas (este helper e usado como sonda
+    para descobrir qual id existe na tela atual), mas a causa e registrada em
+    `debug` no logger geral para diagnostico de quebras de layout do SAP.
+    """
     try:
         session.findById(control_id).press()
         return True
-    except Exception:
+    except Exception as exc:  # noqa: BLE001 - sonda de id; loga e segue
+        get_general_logger(__file__).debug(
+            "_try_press falhou em %s: %s", control_id, exc
+        )
         return False
 
 
 def _try_select(session: Any, control_id: str) -> bool:
-    """Tenta selecionar um controle SAP por id e retorna True em caso de sucesso."""
+    """Tenta selecionar um controle SAP por id e retorna True em caso de sucesso.
+
+    Veja `_try_press` para a politica de logging em `debug`.
+    """
     try:
         session.findById(control_id).select()
         return True
-    except Exception:
+    except Exception as exc:  # noqa: BLE001 - sonda de id; loga e segue
+        get_general_logger(__file__).debug(
+            "_try_select falhou em %s: %s", control_id, exc
+        )
         return False
 
 
@@ -236,10 +249,18 @@ def _open_bp_selection(session: Any, retries: int = 3) -> None:
 
 
 def _try_set_field_text(session: Any, field_id: str, value: str) -> bool:
-    """Tenta preencher campo SAP por id e retorna True em caso de sucesso."""
+    """Tenta preencher campo SAP por id e retorna True em caso de sucesso.
+
+    Tenta tres estrategias: setattr direto em `text`/`Text`, e fallback com
+    `setFocus()` + `caretPosition`. Falhas em todas sao registradas em `debug`
+    com o `field_id` para diagnostico de mudancas de layout SAP.
+    """
     try:
         control = session.findById(field_id)
-    except pywintypes.com_error:
+    except pywintypes.com_error as exc:
+        get_general_logger(__file__).debug(
+            "_try_set_field_text findById falhou em %s: %s", field_id, exc
+        )
         return False
 
     for attr in ("text", "Text"):
@@ -254,7 +275,10 @@ def _try_set_field_text(session: Any, field_id: str, value: str) -> bool:
         control.caretPosition = len(value)
         control.text = value
         return True
-    except Exception:
+    except Exception as exc:  # noqa: BLE001 - todas as estrategias falharam
+        get_general_logger(__file__).debug(
+            "_try_set_field_text fallback falhou em %s: %s", field_id, exc
+        )
         return False
 
 
@@ -632,18 +656,20 @@ def update_bp_from_sap(
                 if txt_file.exists():
                     txt_file.unlink()
                     removed += 1
-            except Exception:
+            except Exception as exc:  # noqa: BLE001 - cleanup best-effort
+                get_general_logger(__file__).debug(
+                    "falha ao remover TXT de batch %s: %s", txt_file.name, exc
+                )
                 continue
         if removed > 0:
             print(f"Arquivos TXT de batch removidos ao final: {removed}")
 
 
 def _resolve_source_path() -> Path:
-    """Resolve caminho do parquet de entrada no padrÃ£o sap_fbl1n_{START_TRAIN}_{END_SCORE}.parquet."""
-    source_path = INPUT_DIR / f"sap_fbl1n_{START_TRAIN}_{END_SCORE}.parquet"
-    if not source_path.exists():
-        raise FileNotFoundError(f"Parquet de entrada nao encontrado: {source_path}")
-    return source_path
+    """Resolve caminho da base consolidada de pagamentos (base_pagamentos_raw.parquet)."""
+    if not RAW_PAYMENTS_PATH.exists():
+        raise FileNotFoundError(f"Base consolidada nao encontrada: {RAW_PAYMENTS_PATH}")
+    return RAW_PAYMENTS_PATH
 
 
 def _canonical_destino(value: Any) -> str:
@@ -664,7 +690,7 @@ def build_base_bp_from_parquet(source_path: Path | None = None) -> tuple[Path, i
     """Le parquet SAP consolidado e atualiza base_bp.parquet de forma incremental.
 
     Regras:
-    - Fonte: input/sap_fbl1n_{START_TRAIN}_{END_SCORE}.parquet
+    - Fonte: input/base_pagamentos_raw.parquet
     - Coluna obrigatoria: destino
     - Remove nulos/vazios e normaliza representacao textual
     - Unicidade final por destino

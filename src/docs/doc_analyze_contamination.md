@@ -14,7 +14,7 @@ Gerar recomendacoes assistidas (conservador/central/agressivo) de contamination 
 
 ## 3. Metodologia
 
-1. Carrega painel_score e artefatos de todos os modelos.
+1. Carrega PAINEL_FIT e artefatos de todos os modelos.
 2. Executa prefilter opcional em dois blocos:
     - bloco full (modelos rápidos) no painel completo;
     - bloco candidato (modelos lentos) apenas na mascara candidata.
@@ -98,7 +98,7 @@ Observacoes importantes:
 
 | Fonte | Conteúdo |
 | --- | --- |
-| painel_score.parquet | base para score |
+| painel_fit.parquet | base para score |
 | dict_account_autoencoder.json + dict_unit_autoencoder.json | embeddings para modelos com IK |
 | artefatos de modelos (joblib/pt/meta) | scoring por detector |
 
@@ -106,7 +106,7 @@ Observacoes importantes:
 
 | Arquivo | Formato | Conteúdo |
 | --- | --- | --- |
-| output/analyze/scores_raw_{timestamp}.parquet | Parquet snappy | colunas score_{modelo} alinhadas ao painel_score (exceto COPOD) |
+| output/analyze/scores_raw_{timestamp}.parquet | Parquet snappy | colunas score_{modelo} alinhadas ao PAINEL_FIT (exceto COPOD) |
 | output/analyze/contamination_elbow_analysis.json | JSON | candidatos por modelo, estatísticas e metadados |
 | output/analyze/contamination_decisions_template_{timestamp}.json | JSON | template para set_contamination.py |
 | output/analyze/contamination_elbow_report_{timestamp}.html | HTML | relatorio visual dos cotovelos/histogramas + resumo operacional do prefilter |
@@ -114,7 +114,7 @@ Observacoes importantes:
 ## 6. Pipeline técnico
 
 1. Validar inputs.
-2. Carregar painel_score e embeddings.
+2. Carregar PAINEL_FIT e embeddings.
 3. Carregar/construir matrizes precomputadas (cache NPY).
 4. Coletar scores por grupos de modelos (A, B, C), com prefilter em dois blocos quando habilitado.
 5. Montar parquet de scores alinhados.

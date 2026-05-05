@@ -143,7 +143,7 @@ def main() -> None:
 		step_start = datetime.now()
 		_validate_required_columns(train_df, "painel_train")
 		_validate_required_columns(test_df, "painel_test")
-		_validate_required_columns(score_df, "painel_score")
+		_validate_required_columns(score_df, "PAINEL_FIT")
 		_log_step(2, "validar colunas obrigatorias", step_start, "validacao_ok")
 		pbar.update(1)
 
@@ -695,12 +695,18 @@ def _fit_kde_account(X_train: np.ndarray, alpha: float, h_clip_min: float, h_cli
 	lambda_local = np.exp(-float(alpha) * (log_f_pilot - log_g))
 
 	h_local = h_global * lambda_local
+	# Floor garante h_local > 0 (evita underflow no kernel gaussiano) mesmo com
+	# h_clip_min == 0; usa-se o mesmo piso global aplicado a h_global.
 	h_local_floor = max(h_global * float(h_clip_min), float(KDEADAPTIVE_H_GLOBAL_MIN))
 	h_local = np.clip(
 		h_local,
 		h_local_floor,
 		h_global * float(h_clip_max),
 	).astype(np.float64, copy=False)
+	# Sanity check final: substitui non-finite por h_global e garante > 0.
+	bad_mask = ~np.isfinite(h_local) | (h_local <= 0.0)
+	if bool(bad_mask.any()):
+		h_local[bad_mask] = h_global
 	return X_scaled.astype(np.float32, copy=False), h_local.astype(np.float32, copy=False), scaler_mean, scaler_scale, h_global
 
 

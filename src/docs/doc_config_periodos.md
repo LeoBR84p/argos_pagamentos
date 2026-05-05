@@ -28,16 +28,16 @@ Este grupo controla o recorte temporal do pipeline (treino e score), a marcacao 
 **Referência (ABNT):**
 > Decisão de dominio. O corte final de treino segue segmentacao temporal definida para o ciclo de análise do projeto. Referência mais proxima: SCIKIT-LEARN DEVELOPERS. Time-related feature engineering. scikit-learn User Guide, 2025. Disponivel em: <https://scikit-learn.org/stable/auto_examples/applications/plot_cyclical_feature_engineering.html>. Acesso em: 15 mar. 2026.
 
-#### START_SCORE = "2025-10-01"
+#### START_FIT = "2025-10-01"
 
-**Intuição:** data inicial do período de score para gerar painel_score e consolidado analítico final.
+**Intuição:** data inicial do período de score para gerar PAINEL_FIT e consolidado analítico final.
 **Efeito de aumentar:** reduz o volume avaliado no score e pode perder eventos no inicio da janela.
 **Efeito de diminuir:** amplia volume avaliado e pode incluir meses mais antigos que nao sao foco da rodada.
 **Premissa subjacente:** a janela de score corresponde ao período operacional sob análise da rodada.
 **Referência (ABNT):**
 > Decisão de dominio. Janela de aplicacao definida para avaliacao de anomalias no período-alvo do negocio. Referência mais proxima: PANDAS DEVELOPERS. pandas.to_datetime. pandas API reference, 2025. Disponivel em: <https://pandas.pydata.org/docs/reference/api/pandas.to_datetime.html>. Acesso em: 15 mar. 2026.
 
-#### END_SCORE = "2025-12-31"
+#### END_FIT = "2025-12-31"
 
 **Intuição:** data final da janela de score e base para sufixo de período no arquivo analítico final.
 **Efeito de aumentar:** estende horizonte de análise e aumenta volume processado.
@@ -55,7 +55,7 @@ Este grupo controla o recorte temporal do pipeline (treino e score), a marcacao 
 **Referência (ABNT):**
 > Lista de códigos determinada por regra de negocio e taxonomia interna de tipo de documento.
 
-#### TEST_TO_TRAIN_RATIO = 0.2
+#### VAL_TO_TRAIN_RATIO = 0.2
 
 **Intuição:** fracao de holdout local dentro do período de treino para produzir painel_test estratificado por primeiro digito da conta.
 **Efeito de aumentar:** aumenta tamanho do teste local e reduz massa de treino.
@@ -67,6 +67,6 @@ Este grupo controla o recorte temporal do pipeline (treino e score), a marcacao 
 ### Como modificar com segurança
 
 - START_TRAIN e END_TRAIN: exigem reexecucao de src/features.py para regenerar painel_train/painel_test, regua (ruler.json) e dict_iqr.json; depois, reexecutar todos os modelos e a camada de consolidacao/análise.
-- START_SCORE e END_SCORE: exigem reexecucao de src/features.py para regenerar painel_score e, em seguida, reexecucao de todos os modelos e da camada de consolidacao/análise; tambem alteram o nome do arquivo final em output/analise_[YYYYMM]-[YYYYMM].
+- START_FIT e END_FIT: exigem reexecucao de src/features.py para regenerar PAINEL_FIT e, em seguida, reexecucao de todos os modelos e da camada de consolidacao/análise; tambem alteram o nome do arquivo final em output/analise_[YYYYMM]-[YYYYMM].
 - DOC_AUTO: exige reexecucao de src/features.py para recalcular tipo_doc_hot em treino/teste/score; como a feature e consumida por multiplos modelos, requer reexecucao completa dos detectores e da camada de consolidacao/análise.
-- TEST_TO_TRAIN_RATIO: altera apenas o split local de treino/teste em features; requer reexecucao de src/features.py e retreino/recalibracao dos modelos para manter comparabilidade.
+- VAL_TO_TRAIN_RATIO: altera apenas o split local de treino/teste em features; requer reexecucao de src/features.py e retreino/recalibracao dos modelos para manter comparabilidade.

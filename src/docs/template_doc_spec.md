@@ -149,7 +149,7 @@ Scripts de pipeline, orquestração e utilitários:
 | --- | --- | --- |
 | `painel_train.parquet` | [lista] | [motivo] |
 | `painel_test.parquet` | [lista ou "idem"] | [motivo] |
-| `painel_score.parquet` | [lista ou "idem"] | [motivo] |
+| `painel_fit.parquet` | [lista ou "idem"] | [motivo] |
 | [outros arquivos] | [colunas] | [motivo] |
 
 ## 8. Saídas produzidas
@@ -199,7 +199,7 @@ Scripts de pipeline, orquestração e utilitários:
 
 [Descrever como este modelo participa do ensemble:]
 
-**Campo de voto:** `atipico_[nome]` (int8, 0 ou 1) — contribui para a contagem de votos na consolidação analítica. O lançamento é marcado como anômalo quando a soma dos votos de todos os modelos atinge o limiar `ENSEMBLER_MIN_MODELS` (ver `doc_config_global.md`).
+**Campo de voto:** `atipico_[nome]` (int8, 0 ou 1) — contribui para a contagem de votos na consolidação analítica. O lançamento é marcado como anômalo quando a soma dos votos de todos os modelos atinge o limiar de 4 modelos.
 
 **Campo de grau:** `atipico_degree_[nome]` (float32) — score bruto preservado no output para a camada analítica de percentis. Permite ordenar lançamentos por intensidade da anomalia segundo este modelo específico.
 
@@ -504,8 +504,8 @@ A documentação de `config.py` é dividida em **18 arquivos**, um por grupo de 
 
 | Arquivo | Parâmetros cobertos |
 | --- | --- |
-| `doc_config_global.md` | EMBEDDING_DIM, FEATURE_ABS_CLIP, OOV_TOKEN, AUTO_TOKEN, TOTALLY_ATYPICAL, ENSEMBLER_MIN_MODELS *(deprecated)*, ENSEMBLER_ENABLE_DEGREE_PERCENTILES *(deprecated)* |
-| `doc_config_periodos.md` | START_TRAIN, END_TRAIN, START_SCORE, END_SCORE, DOC_AUTO, TEST_TO_TRAIN_RATIO |
+| `doc_config_global.md` | EMBEDDING_DIM, FEATURE_ABS_CLIP, OOV_TOKEN, AUTO_TOKEN |
+| `doc_config_periodos.md` | START_TRAIN, END_TRAIN, START_FIT, END_FIT, DOC_AUTO, VAL_TO_TRAIN_RATIO |
 | `doc_config_embeddings.md` | IK_EMBEDDING_DIM, IK_N_ESTIMATORS, IK_PSI, IK_RANDOM_STATE, IK_MIN_LANCAMENTOS |
 | `doc_config_iqr.md` | IQR_MULTIPLIER_UPPER_BOUND, IQR_MULTIPLIER_LOWER_BOUND |
 | `doc_config_isoforest.md` | ISOFOR_* |

@@ -36,9 +36,9 @@ from config import (
 )
 from helpers import get_drift_logger, get_general_logger, log_drift_event, log_execution_event, _format_brl_series
 from paths import (
-	DICT_ACCOUNT_IK_PATH,
+	DICT_DESTINO_IK_PATH,
 	DICT_IQR_PATH,
-	DICT_UNIT_IK_PATH,
+	DICT_AREA_DEPTO_IK_PATH,
 	KNN_META_PATH,
 	KNN_MODEL_PATH,
 	KNN_OUTPUT_CSV_PATH,
@@ -127,13 +127,13 @@ def main() -> None:
 		step_start = datetime.now()
 		_validate_required_columns(train_df, "painel_train")
 		_validate_required_columns(test_df, "painel_test")
-		_validate_required_columns(score_df, "painel_score")
+		_validate_required_columns(score_df, "PAINEL_FIT")
 		_log_step(2, "validar colunas obrigatorias", step_start, "validacao_ok")
 		pbar.update(1)
 
 		step_start = datetime.now()
-		account_dict = _load_embedding_dictionary(DICT_ACCOUNT_IK_PATH, "destino")
-		unit_dict = _load_embedding_dictionary(DICT_UNIT_IK_PATH, "area_depto")
+		account_dict = _load_embedding_dictionary(DICT_DESTINO_IK_PATH, "destino")
+		unit_dict = _load_embedding_dictionary(DICT_AREA_DEPTO_IK_PATH, "area_depto")
 		embedding_meta = {
 			"account_dim": int(account_dict["embedding_dim"]),
 			"unit_dim": int(unit_dict["embedding_dim"]),
@@ -292,7 +292,7 @@ def main() -> None:
 
 def _load_panels() -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
 	"""Carrega os paineis de treino, teste e score a partir dos caminhos configurados."""
-	for path in [TRAIN_PATH, TEST_PATH, SCORE_PATH, DICT_IQR_PATH, DICT_ACCOUNT_IK_PATH, DICT_UNIT_IK_PATH]:
+	for path in [TRAIN_PATH, TEST_PATH, SCORE_PATH, DICT_IQR_PATH, DICT_DESTINO_IK_PATH, DICT_AREA_DEPTO_IK_PATH]:
 		if not path.exists():
 			raise FileNotFoundError(f"Arquivo nao encontrado: {path}")
 	return _read_panel(TRAIN_PATH), _read_panel(TEST_PATH), _read_panel(SCORE_PATH)
@@ -757,8 +757,8 @@ def _persist_model(
 			"test": str(TEST_PATH),
 			"score": str(SCORE_PATH),
 			"dict_iqr": str(DICT_IQR_PATH),
-			"dict_account": str(DICT_ACCOUNT_IK_PATH),
-			"dict_unit": str(DICT_UNIT_IK_PATH),
+			"dict_account": str(DICT_DESTINO_IK_PATH),
+			"dict_unit": str(DICT_AREA_DEPTO_IK_PATH),
 		},
 		"output_files": {
 			"model": str(MODEL_PATH),

@@ -25,7 +25,7 @@ from torch.optim.lr_scheduler import ReduceLROnPlateau
 from torch.utils.data import DataLoader, TensorDataset
 from tqdm import tqdm
 
-from config import AUTOENCODER_CONFIG, AUTO_TOKEN, EMBEDDING_DIM, FEATURE_ABS_CLIP, OOV_TOKEN
+from config import AUTOENCODER_CONFIG, AUTO_TOKEN, EMBEDDING_DIM_IK, FEATURE_ABS_CLIP, OOV_TOKEN
 from helpers import _format_brl_series, get_drift_logger, get_general_logger, log_drift_event, log_execution_event
 from paths import (
     AUTOENCODER_META_PATH,
@@ -112,7 +112,7 @@ class Autoencoder(nn.Module):
         """Executa a rotina init da etapa."""
         super().__init__()
         self.scalar_dim = int(scalar_dim)
-        self.embedding_dim = int(EMBEDDING_DIM)
+        self.embedding_dim = int(EMBEDDING_DIM_IK)
         self.account_embedding = nn.Embedding(account_vocab_size, self.embedding_dim)
         self.unit_embedding = nn.Embedding(unit_vocab_size, self.embedding_dim)
         self.input_dim = self.scalar_dim + (2 * self.embedding_dim)
@@ -203,7 +203,7 @@ def main() -> None:
         step_start = datetime.now()
         _validate_required_columns(train_df, "painel_train")
         _validate_required_columns(test_df, "painel_test")
-        _validate_required_columns(score_df, "painel_score")
+        _validate_required_columns(score_df, "PAINEL_FIT")
         _log_step(2, "validar colunas obrigatorias", step_start, "validacao_ok")
         pbar.update(1)
 

@@ -36,7 +36,7 @@ Documentar as constantes de caminhos de src/paths.py e seu papel no fluxo de dad
 | RAW_LEDGER_PATH | input/lanc_contabeis_sap.parquet | src/ingestion.py | src/features.py, src/models/_benford.py |
 | PANEL_TRAIN_PATH | input/processed/painel_train.parquet | src/features.py | src/train_embedding_ik.py, src/models/_*.py, src/analyze_embedding.py |
 | PANEL_TEST_PATH | input/processed/painel_test.parquet | src/features.py | src/models/_*.py (modelos que usam teste) |
-| PANEL_SCORE_PATH | input/processed/painel_score.parquet | src/features.py | src/models/_*.py, src/outcome_reader.py, src/probability.py, src/analyze_contamination.py |
+| PANEL_SCORE_PATH | input/processed/painel_fit.parquet | src/features.py | src/models/_*.py, src/outcome_reader.py, src/probability.py, src/analyze_contamination.py |
 
 ### Modelos e metadados
 
@@ -88,7 +88,7 @@ Documentar as constantes de caminhos de src/paths.py e seu papel no fluxo de dad
 | RULER_PATH | model_artifacts/ruler.json | src/features.py | src/features.py (build_score), modelos que referenciam padronização |
 | DICT_ACCOUNT_AUTOENCODER_PATH / DICT_UNIT_AUTOENCODER_PATH | model_artifacts/dict_account_autoencoder.json, dict_unit_autoencoder.json | src/models/_autoencoder.py | src/models/_autoencoder.py, src/models/_isoforest.py |
 | DICT_ACCOUNT_TCN_AUTOENCODER_PATH / DICT_UNIT_TCN_AUTOENCODER_PATH | model_artifacts/dict_account_tcnautoencoder.json, dict_unit_tcnautoencoder.json | src/models/_tcnautoencoder.py | src/models/_tcnautoencoder.py |
-| DICT_ACCOUNT_IK_PATH / DICT_UNIT_IK_PATH | model_artifacts/dict_account_ik.json, dict_unit_ik.json | src/train_embedding_ik.py | Modelos com embeddings IK (ex.: _isoforest.py,_eif.py, _knn.py,_lof.py) |
+| DICT_DESTINO_IK_PATH / DICT_AREA_DEPTO_IK_PATH | model_artifacts/dict_destino_ik.json, dict_area_depto_ik.json | src/train_embedding_ik.py | Modelos com embeddings IK (ex.: _isoforest.py,_eif.py, _knn.py,_lof.py) |
 | IK_META_PATH | model_artifacts/ik_meta.json | src/train_embedding_ik.py | Auditoria e análise de qualidade de embedding |
 
 ### Logs

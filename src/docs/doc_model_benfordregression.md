@@ -82,7 +82,7 @@ Intuição: o modelo separa "desvio estrutural" (mudanca real de padrão) de "de
 | Dataset | Colunas utilizadas | Motivo |
 | --- | --- | --- |
 | painel_train.parquet + painel_test.parquet | id, emp, no_doc, tipo_doc, destino, area_depto, data_lancto, mont_mi/mont_mi_w, mont_mi_z/mont_mi_wz, tipo_doc_hot | treino e calibração |
-| painel_score.parquet | mesmas + chaves para merge por grupo | inferencia |
+| painel_fit.parquet | mesmas + chaves para merge por grupo | inferencia |
 | dict_iqr.json | avg/median por par destino-area_depto | enriquecimento de saída |
 
 ## 8. Saídas produzidas
@@ -141,7 +141,7 @@ As secoes 8.1+ deste arquivo registram os deltas as-is do modelo sobre esse cont
 3. Construi datasets de regressao (train/test) por grupo.
 4. Treina modelos 1d e 2d (Ridge vs RF) e seleciona por R2.
 5. Calibra thresholds por quantil em train e mede estabilidade em test.
-6. Calcula score por grupo no painel_score e propaga para linhas.
+6. Calcula score por grupo no PAINEL_FIT e propaga para linhas.
 7. Enriquece com dict_iqr, filtra atipicos e persiste artefatos.
 
 ### 9.2 Sinal e threshold
@@ -177,4 +177,3 @@ As secoes 8.1+ deste arquivo registram os deltas as-is do modelo sobre esse cont
 2. Comparar threshold e percentis de atipico_degree entre rodadas consecutivas para detectar degradacao.
 3. Monitorar variação de volume de atipicos e drift_stats (quando disponivel) por período.
 4. Revisar casos top degree com apoio de avg/median e campos de explicabilidade (quando houver SHAP).
-
