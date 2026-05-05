@@ -27,15 +27,15 @@ def _load_latest_output() -> pd.DataFrame:
 def analyse_page():
     build_layout(page_title="Análise")
     with ui.column().classes("w-full q-pa-lg gap-md"):
-        ui.label("Análise — Anomalias Detectadas").classes("text-h5 text-weight-bold")
+        ui.label("Análise — Situações Atípicas Detectadas").classes("text-h5 text-weight-bold")
         ui.separator()
 
-        with ui.expansion("🔍 Listar Anomalias", value=True).classes("w-full"):
+        with ui.expansion("Listar Situações Atípicas", icon="search", value=True).classes("w-full"):
             df = _load_latest_output()
             if df.empty:
                 ui.label("Nenhum resultado encontrado em data/output/").classes("text-caption text-grey")
             else:
-                # mostra top 100 linhas com maior score de anomalia
+                # mostra top 100 linhas com maior score de situação atípica
                 score_col = next((c for c in df.columns if "atipico" in c.lower() or "score" in c.lower()), None)
                 if score_col:
                     df = df.sort_values(score_col, ascending=False)
@@ -47,7 +47,7 @@ def analyse_page():
                     rows=sample.fillna("").astype(str).to_dict(orient="records"),
                 ).classes("w-full")
 
-        with ui.expansion("📜 Ver Histórico", value=False).classes("w-full"):
+        with ui.expansion("Ver Histórico", icon="history", value=False).classes("w-full"):
             if not _OUTPUT_DIR.exists():
                 ui.label("Diretório data/output/ não encontrado.").classes("text-caption text-grey")
             else:

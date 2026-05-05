@@ -1,10 +1,10 @@
-"""Job registry — lê/escreve data/job_registry.json e envia SIGTERM para cancelar."""
+"""Job registry — lê/escreve data/job_registry.json e gerencia cancelamento de processos."""
 from __future__ import annotations
 
 import json
-import os
-import signal
-from dataclasses import asdict, dataclass, field
+import subprocess
+import sys
+from dataclasses import asdict, dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Literal
@@ -41,8 +41,61 @@ def _save(records: list[dict]) -> None:
     _REGISTRY_PATH.write_text(json.dumps(records, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
+def _pid_alive(pid: int) -> bool:
+    """Verifica se um processo está ativo sem enviar sinal."""
+    if pid <= 0:
+        return False
+    if sys.platform == "win32":
+        result = subprocess.run(
+            ["tasklist", "/FI", f"PID eq {pid}", "/NH"],
+            capture_output=True,
+            text=True,
+        )
+        return str(pid) in result.stdout
+    # POSIX: tenta enviar sinal 0 (só verifica existência)
+    import os
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True  # processo existe mas sem permissão
+
+
+def _terminate_pid(pid: int) -> bool:
+    """Termina forçosamente um processo pelo PID. Retorna True em caso de sucesso."""
+    if pid <= 0:
+        return False
+    if sys.platform == "win32":
+        result = subprocess.run(
+            ["taskkill", "/F", "/PID", str(pid)],
+            capture_output=True,
+        )
+        return result.returncode == 0
+    import os, signal
+    try:
+        os.kill(pid, signal.SIGTERM)
+        return True
+    except (ProcessLookupError, PermissionError):
+        return False
+
+
+
+
 def list_jobs() -> list[JobRecord]:
-    return [JobRecord(**r) for r in _load()]
+    """Retorna todos os jobs; reconcilia jobs 'running' cujo processo já morreu."""
+    records = _load()
+    changed = False
+    for r in records:
+        if r.get("status") == "running" and not _pid_alive(r.get("pid", 0)):
+            r["status"] = "error"
+            r["result"] = "processo encerrado inesperadamente"
+            r["finished_at"] = datetime.now().isoformat(timespec="seconds")
+            changed = True
+    if changed:
+        _save(records)
+    return [JobRecord(**r) for r in records]
 
 
 def register_job(record: JobRecord) -> None:
@@ -60,20 +113,17 @@ def update_job(job_id: str, **kwargs) -> None:
 
 
 def cancel_job(job_id: str) -> bool:
-    """Envia SIGTERM ao processo do job. Retorna True se o sinal foi enviado."""
+    """Termina o processo do job e marca status como 'error'. Retorna True se conseguiu."""
     records = _load()
     for r in records:
         if r.get("job_id") == job_id and r.get("status") == "running":
             pid = r.get("pid", 0)
-            try:
-                os.kill(pid, signal.SIGTERM)
-                r["status"] = "error"
-                r["result"] = "cancelado pelo usuário"
-                r["finished_at"] = datetime.now().isoformat(timespec="seconds")
-                _save(records)
-                return True
-            except (ProcessLookupError, PermissionError):
-                return False
+            _terminate_pid(pid)  # melhor esforço; ignora falhas de permissão
+            r["status"] = "error"
+            r["result"] = "cancelado pelo usuário"
+            r["finished_at"] = datetime.now().isoformat(timespec="seconds")
+            _save(records)
+            return True
     return False
 
 

@@ -9,6 +9,7 @@ import argos.pages.etl  # noqa: F401
 import argos.pages.train  # noqa: F401
 import argos.pages.score  # noqa: F401
 import argos.pages.analyse  # noqa: F401
+import argos.pages.jobs  # noqa: F401
 
 
 def run() -> None:
