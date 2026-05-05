@@ -15,9 +15,8 @@ import pywintypes
 import win32com.client
 from tqdm import tqdm
 
-from config import END_FIT, START_TRAIN
 from helpers import get_general_logger, log_execution_event
-from paths import BASE_BP_PATH, INPUT_DIR, PROCESSED_DIR
+from paths import BASE_BP_PATH, INPUT_DIR, PROCESSED_DIR, RAW_PAYMENTS_PATH
 
 
 SAP_MAX_INTERVAL_DISTANCE = 1000
@@ -667,11 +666,10 @@ def update_bp_from_sap(
 
 
 def _resolve_source_path() -> Path:
-    """Resolve caminho do parquet de entrada no padrÃ£o sap_fbl1n_{START_TRAIN}_{END_FIT}.parquet."""
-    source_path = INPUT_DIR / f"sap_fbl1n_{START_TRAIN}_{END_FIT}.parquet"
-    if not source_path.exists():
-        raise FileNotFoundError(f"Parquet de entrada nao encontrado: {source_path}")
-    return source_path
+    """Resolve caminho da base consolidada de pagamentos (base_pagamentos_raw.parquet)."""
+    if not RAW_PAYMENTS_PATH.exists():
+        raise FileNotFoundError(f"Base consolidada nao encontrada: {RAW_PAYMENTS_PATH}")
+    return RAW_PAYMENTS_PATH
 
 
 def _canonical_destino(value: Any) -> str:
@@ -692,7 +690,7 @@ def build_base_bp_from_parquet(source_path: Path | None = None) -> tuple[Path, i
     """Le parquet SAP consolidado e atualiza base_bp.parquet de forma incremental.
 
     Regras:
-    - Fonte: input/sap_fbl1n_{START_TRAIN}_{END_FIT}.parquet
+    - Fonte: input/base_pagamentos_raw.parquet
     - Coluna obrigatoria: destino
     - Remove nulos/vazios e normaliza representacao textual
     - Unicidade final por destino

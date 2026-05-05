@@ -19,7 +19,6 @@ from botocore.exceptions import ProxyConnectionError
 import proxy as proxy_helper
 from tqdm import tqdm
 
-from config import END_FIT, START_TRAIN
 from helpers import get_general_logger, log_execution_event
 
 from paths import (
@@ -32,10 +31,10 @@ from paths import (
     DICT_UNIT_AUTOENCODER_PATH,
     DICT_AREA_DEPTO_IK_PATH,
     DICT_UNIT_TCN_AUTOENCODER_PATH,
-    INPUT_DIR,
     OUTPUT_DIR,
     PANEL_SCORE_PATH,
     RAW_LEDGER_PATH,
+    RAW_PAYMENTS_PATH,
 )
 
 DEFAULT_MODEL_ID = "mistral.mistral-large-3-675b-instruct"
@@ -838,8 +837,8 @@ def _load_base_bp_by_destino(destinos: pd.Series) -> pd.DataFrame:
 
 
 def _resolve_source_sap_path() -> Path:
-    """Resolve caminho do parquet bruto SAP no padrao configurado do projeto."""
-    return INPUT_DIR / f"sap_fbl1n_{START_TRAIN}_{END_FIT}.parquet"
+    """Resolve caminho da base consolidada de pagamentos (base_pagamentos_raw.parquet)."""
+    return RAW_PAYMENTS_PATH
 
 
 def _load_payment_info_by_doc_keys(df: pd.DataFrame) -> pd.DataFrame:

@@ -6,9 +6,9 @@ RANDOM_SEED = 67
 
 # início e fim do período de interesse
 START_TRAIN = "2024-01-01"
-END_TRAIN = "2025-12-31"
-START_FIT = "2026-01-01"
-END_FIT = "2026-01-31"
+END_TRAIN = "2026-03-31"
+START_FIT = "2026-04-01"
+END_FIT = "2026-04-30"
 
 # parâmetros SAP
 VARIANTE = "DECOIPAG"

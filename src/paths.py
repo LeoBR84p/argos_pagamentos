@@ -30,6 +30,7 @@ PANEL_TRAIN_PATH = PROCESSED_DIR / "painel_train.parquet"
 PANEL_TEST_PATH = PROCESSED_DIR / "painel_test.parquet"
 PANEL_SCORE_PATH = PROCESSED_DIR / "painel_fit.parquet"
 BASE_BP_PATH = PROCESSED_DIR / "base_bp.parquet"
+RAW_PAYMENTS_PATH = INPUT_DIR / "base_pagamentos_raw.parquet"
 
 # Shared dictionaries/config artifacts
 DICT_IQR_PATH = MODEL_ARTIFACTS_DIR / "dict_iqr.json"

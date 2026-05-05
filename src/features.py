@@ -21,7 +21,7 @@ from config import (
     WINSOR_CLIP,
 )
 from helpers import get_general_logger, log_execution_event
-from paths import BASE_USERS, DICT_IQR_PATH, INPUT_DIR, PANEL_SCORE_PATH, PANEL_TEST_PATH, PANEL_TRAIN_PATH, PROCESSED_DIR, RULER_PATH
+from paths import BASE_USERS, DICT_IQR_PATH, PANEL_SCORE_PATH, PANEL_TEST_PATH, PANEL_TRAIN_PATH, PROCESSED_DIR, RAW_PAYMENTS_PATH, RULER_PATH
 
 TRAIN_COLS = [
     "id", "emp", "destino", "data_lancto", "no_doc", "mont_mi_w", "mont_mi_wz",
@@ -44,14 +44,13 @@ STRING_COLS = {"id", "no_doc"}
 
 
 def _resolve_source_path() -> Path:
-    """Retorna o parquet principal no padrão sap_fbl1n_{START_TRAIN}_{END_FIT}.parquet."""
-    preferred = INPUT_DIR / f"sap_fbl1n_{START_TRAIN}_{END_FIT}.parquet"
-    if preferred.exists():
-        return preferred
-    raise FileNotFoundError(
-        f"Arquivo de entrada não encontrado: {preferred}. "
-        "Gere o parquet no padrão sap_fbl1n_{START_TRAIN}_{END_FIT}.parquet antes de rodar features.py"
-    )
+    """Retorna o caminho da base consolidada de pagamentos (base_pagamentos_raw.parquet)."""
+    if not RAW_PAYMENTS_PATH.exists():
+        raise FileNotFoundError(
+            f"Arquivo de entrada não encontrado: {RAW_PAYMENTS_PATH}. "
+            "Execute ingestion.py para gerar a base consolidada antes de rodar features.py"
+        )
+    return RAW_PAYMENTS_PATH
 
 def main() -> None:
     """Executa o fluxo principal deste modulo."""

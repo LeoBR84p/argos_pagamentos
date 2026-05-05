@@ -1,4 +1,6 @@
 ﻿import argparse
+import hashlib
+import os
 import time
 import win32com.client
 import pyarrow as pa
@@ -10,10 +12,10 @@ from tqdm import tqdm
 
 from config import VARIANTE, DATA_DE, DATA_ATE
 from helpers import get_general_logger, log_execution_event
-from paths import MODEL_ARTIFACTS_DIR, LOG_DIR, INPUT_DIR, BASE_USERS, PROCESSED_DIR, OUTPUT_DIR, ANALYZE_DIR, TESTS_DIR, ETL_PATH
+from paths import MODEL_ARTIFACTS_DIR, LOG_DIR, INPUT_DIR, PROCESSED_DIR, OUTPUT_DIR, ANALYZE_DIR, TESTS_DIR, ETL_PATH, RAW_PAYMENTS_PATH
 
 
-def main() -> None:
+def main(overwrite: bool = False) -> None:
     """Extrai relatório FBL1N do SAP via GUI Scripting e salva como parquet.
 
     Fluxo:
@@ -22,13 +24,18 @@ def main() -> None:
         3. Preenche datas e flags de seleção.
         4. Executa e exporta como planilha XLSX.
         5. Converte o XLSX exportado para parquet snappy.
+        6. Consolida os registros em base_pagamentos_raw.parquet (zstd-15).
+
+    Args:
+        overwrite: Se True, registros já existentes na base com o mesmo record_hash
+            são substituídos (upsert). Se False, apenas registros novos são inseridos.
 
     Raises:
         RuntimeError: Se não houver sessão SAP disponível.
     """
     ensure_project_dirs()
     logger = get_general_logger(__file__)
-    total_steps = 7
+    total_steps = 8
 
     # converter datas ISO para formato SAP (DD.MM.AAAA)
     data_de_sap = datetime.strptime(DATA_DE, "%Y-%m-%d").strftime("%d.%m.%Y")
@@ -225,9 +232,29 @@ def main() -> None:
         pbar.set_postfix_str(f"linhas={len(df):,}")
         pbar.update(1)
 
+        # consolidar na base acumulada
+        step_start = datetime.now()
+        added, updated = _merge_into_base(table, overwrite)
+        step_end = datetime.now()
+        log_execution_event(
+            logger,
+            executed_file=__file__,
+            process_step=f"8/{total_steps} - consolidar base",
+            start_time=step_start,
+            end_time=step_end,
+            result=(
+                f"registros_adicionados={added}; registros_atualizados={updated}; "
+                f"base={RAW_PAYMENTS_PATH.name}; overwrite={overwrite}"
+            ),
+        )
+        pbar.set_postfix_str(f"base: +{added} ~{updated}")
+        pbar.update(1)
+
     print(f"XLSX salvo: {caminho_xlsx}")
     print(f"Parquet salvo: {caminho_parquet}")
     print(f"Total de registros processados: {len(df):,}")
+    print(f"Base consolidada: {RAW_PAYMENTS_PATH}")
+    print(f"  Adicionados: {added:,} | Atualizados: {updated:,}")
 
 COL_MAP = {
     "Empr": "emp",
@@ -260,10 +287,42 @@ RESIDUAL_TMP_SKIPPED_FILES = (
     "_tmp_spool_bad_segments_skipped.xlsx",
 )
 
+# Campos usados como chave de deduplicação na base acumulada (ordem importa para o hash)
+RECORD_HASH_COLS: tuple[str, ...] = ("emp", "no_doc", "ano_lancto", "doc_comp")
+
 def ensure_project_dirs() -> None:
     """Garante que os diretórios principais do projeto existam."""
-    for dir_path in (MODEL_ARTIFACTS_DIR, LOG_DIR, INPUT_DIR, BASE_USERS, PROCESSED_DIR, OUTPUT_DIR, ANALYZE_DIR, TESTS_DIR):
+    for dir_path in (MODEL_ARTIFACTS_DIR, LOG_DIR, INPUT_DIR, PROCESSED_DIR, OUTPUT_DIR, ANALYZE_DIR, TESTS_DIR):
         dir_path.mkdir(parents=True, exist_ok=True)
+
+
+def _build_record_hash(df: pd.DataFrame) -> pd.Series:
+    """Computa SHA-256 de (emp, no_doc, ano_lancto, doc_comp) para identificação única de registros.
+
+    A chave é construída concatenando os campos com separador '|' para evitar ambiguidades
+    entre valores que poderiam colidir por concatenação simples. O ano é derivado de
+    `data_lancto`, que deve estar como dtype datetime no DataFrame de entrada.
+
+    Args:
+        df: DataFrame com colunas `emp`, `no_doc`, `data_lancto` (datetime) e
+            `doc_comp` já normalizadas por `_normalize_and_type_df`.
+
+    Returns:
+        Série de strings hexadecimais SHA-256 (64 caracteres cada), indexada como `df`.
+    """
+    ano = pd.to_datetime(df["data_lancto"]).dt.year.astype(str)
+    chaves = (
+        df["emp"].astype(str).str.strip()
+        + "|" + df["no_doc"].astype(str).str.strip()
+        + "|" + ano
+        + "|" + df["doc_comp"].fillna("").astype(str).str.strip()
+    )
+    return pd.Series(
+        [hashlib.sha256(str(s).encode("utf-8")).hexdigest() for s in chaves],
+        index=df.index,
+        dtype="string",
+        name="record_hash",
+    )
 
 
 def _parse_mont_mi_and_natureza(series: pd.Series) -> tuple[pd.Series, pd.Series]:
@@ -484,6 +543,7 @@ def _normalize_and_type_df(df: pd.DataFrame, source_label: str, start_id: int = 
     ).dt.normalize()
 
     df.insert(0, "id", pd.Series(range(start_id, start_id + len(df)), dtype="int64").astype("string"))
+    df.insert(1, "record_hash", _build_record_hash(df))
     return df
 
 
@@ -492,6 +552,7 @@ def _output_schema() -> pa.Schema:
     return pa.schema(
         [
             pa.field("id", pa.string()),
+            pa.field("record_hash", pa.string()),
             pa.field("emp", pa.dictionary(pa.int32(), pa.string())),
             pa.field("no_doc", pa.string()),
             pa.field("tipo_doc", pa.dictionary(pa.int32(), pa.string())),
@@ -591,6 +652,130 @@ def _run_fix_mode() -> None:
         print(f"Parquet destino criado: {dst_parquet} com {len(normalized_df):,} linha(s)")
 
 
+def _merge_into_base(new_table: pa.Table, overwrite: bool) -> tuple[int, int]:
+    """Acumula registros em base_pagamentos_raw.parquet usando record_hash como chave de controle.
+
+    Sem a flag `overwrite`, apenas registros com `record_hash` ausente na base são inseridos.
+    Com `overwrite`, registros com hash coincidente são substituídos (upsert) e novos são
+    adicionados. A escrita final é atômica via rename de arquivo temporário.
+
+    Args:
+        new_table: Tabela PyArrow com schema completo, incluindo coluna `record_hash`.
+        overwrite: Se True, realiza upsert por `record_hash`; se False, insere somente
+            registros ainda ausentes.
+
+    Returns:
+        Tupla (registros_adicionados, registros_atualizados).
+
+    Raises:
+        KeyError: Se a coluna `record_hash` estiver ausente em `new_table` ou na base existente.
+    """
+    base_path = RAW_PAYMENTS_PATH
+
+    if not base_path.exists():
+        tmp_path = base_path.with_suffix(".tmp.parquet")
+        pq.write_table(new_table, tmp_path, compression="zstd", compression_level=15)
+        os.replace(tmp_path, base_path)
+        return new_table.num_rows, 0
+
+    existing = pq.read_table(base_path)
+
+    if "record_hash" not in existing.schema.names:
+        raise KeyError(
+            f"Base '{base_path.name}' não possui coluna 'record_hash'. "
+            "Recrie o arquivo base para usar o controle de chave."
+        )
+
+    existing_hash_set: set[str] = set(existing.column("record_hash").to_pylist())
+    new_hash_list: list[str] = new_table.column("record_hash").to_pylist()
+
+    if overwrite:
+        new_hash_set = set(new_hash_list)
+        keep_mask = pa.array([h not in new_hash_set for h in existing.column("record_hash").to_pylist()])
+        existing_filtered = existing.filter(keep_mask)
+        updated_count = existing.num_rows - existing_filtered.num_rows
+        combined = pa.concat_tables([existing_filtered, new_table.cast(existing.schema, safe=False)])
+        added_count = len(new_hash_list) - updated_count
+    else:
+        keep_new = pa.array([h not in existing_hash_set for h in new_hash_list])
+        new_filtered = new_table.filter(keep_new)
+        added_count = new_filtered.num_rows
+        updated_count = 0
+        if added_count == 0:
+            return 0, 0
+        combined = pa.concat_tables([existing, new_filtered.cast(existing.schema, safe=False)])
+
+    tmp_path = base_path.with_suffix(".tmp.parquet")
+    pq.write_table(combined, tmp_path, compression="zstd", compression_level=15)
+    os.replace(tmp_path, base_path)
+    return added_count, updated_count
+
+
+def _run_import_parquet_mode(overwrite: bool) -> None:
+    """Importa um parquet de extração SAP já existente para a base consolidada.
+
+    Lê um arquivo `sap_fbl1n_*.parquet` do diretório ETL_PATH (selecionado interativamente),
+    adiciona a coluna `record_hash` caso ausente e consolida em `base_pagamentos_raw.parquet`
+    usando `_merge_into_base`. É o modo de uso quando a extração do SAP já foi realizada
+    anteriormente e apenas a consolidação precisa ser executada.
+
+    Args:
+        overwrite: Repassado para `_merge_into_base`; quando True, realiza upsert por
+            `record_hash` em vez de apenas inserir registros novos.
+    """
+    ensure_project_dirs()
+    etl_dir = Path(ETL_PATH)
+    parquet_files = sorted(
+        p for p in etl_dir.glob("sap_fbl1n_*.parquet")
+        if not p.name.startswith("base_")
+    )
+
+    if not parquet_files:
+        print("Nenhum arquivo sap_fbl1n_*.parquet encontrado em ETL_PATH.")
+        return
+
+    src_parquet = _select_file_by_index(parquet_files, "arquivo parquet de extração SAP")
+
+    existing_tbl = pq.read_table(src_parquet)
+    print(f"\nArquivo selecionado: {src_parquet.name}")
+    print(f"Linhas: {existing_tbl.num_rows:,}")
+
+    overwrite_flag = "--overwrite" if overwrite else "(somente novos)"
+    confirm = input(f"Confirmar importação para a base consolidada? {overwrite_flag} [Y/n]: ").strip()
+    if confirm not in {"Y", "y", ""}:
+        print("Operação cancelada pelo usuário.")
+        return
+
+    # se record_hash já existe, usa diretamente; caso contrário, reconstrói via normalize
+    if "record_hash" in existing_tbl.schema.names:
+        table = existing_tbl.cast(_output_schema(), safe=False)
+    else:
+        df = existing_tbl.to_pandas()
+        # determina start_id a partir da base existente para evitar colisão de id
+        if RAW_PAYMENTS_PATH.exists():
+            base_ids = pd.to_numeric(
+                pq.read_table(RAW_PAYMENTS_PATH, columns=["id"]).column("id").to_pandas(),
+                errors="coerce",
+            )
+            start_id = int(base_ids.max()) + 1 if base_ids.notna().any() else 1
+        else:
+            start_id = 1
+        # verifica se já está no formato normalizado (tem coluna 'id' com sequencial)
+        if "id" in df.columns and all(c in df.columns for c in COL_MAP.values()):
+            df["data_lancto"] = pd.to_datetime(df["data_lancto"])
+            df["record_hash"] = _build_record_hash(df)
+            df["id"] = pd.Series(range(start_id, start_id + len(df)), dtype="int64").astype("string")
+            table = pa.Table.from_pandas(df, schema=_output_schema(), preserve_index=False)
+        else:
+            # parquet no formato bruto SAP (colunas em português)
+            normalized_df = _normalize_and_type_df(df, src_parquet.name, start_id=start_id)
+            table = pa.Table.from_pandas(normalized_df, schema=_output_schema(), preserve_index=False)
+
+    added, updated = _merge_into_base(table, overwrite)
+    print(f"Importação concluída: adicionados={added:,} | atualizados={updated:,}")
+    print(f"Base consolidada: {RAW_PAYMENTS_PATH}")
+
+
 def _cleanup_residual_tmp_spool_files() -> None:
     """Remove arquivos residuais de spool temporario gerados em cenarios de teste."""
     project_root = Path(__file__).resolve().parents[1]
@@ -616,12 +801,31 @@ def _cleanup_residual_tmp_spool_files() -> None:
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="ETL SAP FBL1N")
     parser.add_argument("--fix", action="store_true", help="Executa modo interativo de correcao e append em parquet")
+    parser.add_argument(
+        "--import-parquet",
+        action="store_true",
+        dest="import_parquet",
+        help=(
+            "Importa um sap_fbl1n_*.parquet ja existente para a base consolidada "
+            "sem precisar do SAP aberto. Util para acumulacoes mensais de arquivos ja extraidos."
+        ),
+    )
+    parser.add_argument(
+        "--overwrite",
+        action="store_true",
+        help=(
+            "Upsert na base acumulada: registros com record_hash coincidente sao substituidos. "
+            "Sem esta flag, apenas registros novos sao inseridos."
+        ),
+    )
     args = parser.parse_args()
 
     try:
         if args.fix:
             _run_fix_mode()
+        elif args.import_parquet:
+            _run_import_parquet_mode(overwrite=args.overwrite)
         else:
-            main()
+            main(overwrite=args.overwrite)
     finally:
         _cleanup_residual_tmp_spool_files()

@@ -17,11 +17,11 @@ from paths import (  # noqa: E402
     AWS_KEY_PATH,
     DICT_DESTINO_IK_PATH,
     DICT_AREA_DEPTO_IK_PATH,
-    INPUT_DIR,
     OUTPUT_DIR,
     PANEL_SCORE_PATH,
     PANEL_TRAIN_PATH,
     PROJ_DIR,
+    RAW_PAYMENTS_PATH,
     SRC_DIR,
 )
 
@@ -34,9 +34,8 @@ def check_prerequisites(script_rel: str) -> tuple[bool, list[str]]:
     if rel in {"ingestion.py", "base_users.py", "base_bp.py"}:
         paths_required = []
     elif rel == "features.py":
-        sap_files = list(INPUT_DIR.glob("sap_fbl1n_*.parquet"))
-        if not sap_files:
-            return False, ["input/sap_fbl1n_*.parquet"]
+        if not RAW_PAYMENTS_PATH.exists():
+            return False, ["input/base_pagamentos_raw.parquet"]
         return True, []
     elif rel in {"train_embedding_ik.py", "analyze_embedding.py"}:
         paths_required = [PANEL_TRAIN_PATH]

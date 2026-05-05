@@ -11,7 +11,7 @@ SRC_LOCAL = Path(__file__).resolve().parents[2]
 if str(SRC_LOCAL) not in sys.path:
     sys.path.insert(0, str(SRC_LOCAL))
 
-from paths import INPUT_DIR, OUTPUT_DIR, PANEL_TRAIN_PATH, PROJ_DIR  # noqa: E402
+from paths import OUTPUT_DIR, PANEL_TRAIN_PATH, PROJ_DIR, RAW_PAYMENTS_PATH  # noqa: E402
 
 
 def read_tail_text(path: Path, lines: int = 20) -> str:
@@ -52,10 +52,9 @@ def render_etl_validation_card(st: Any, script_rel: str) -> None:
         "features.py": PANEL_TRAIN_PATH,
     }
     if script_rel == "ingestion.py":
-        sap_files = sorted(INPUT_DIR.glob("sap_fbl1n_*.parquet"), key=lambda p: p.stat().st_mtime, reverse=True)
-        if not sap_files:
+        if not RAW_PAYMENTS_PATH.exists():
             return
-        target = sap_files[0]
+        target = RAW_PAYMENTS_PATH
     else:
         target = artifact_map.get(script_rel, Path())
         if not target.exists():
