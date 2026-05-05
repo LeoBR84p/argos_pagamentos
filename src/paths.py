@@ -23,7 +23,6 @@ AWS_KEY_PATH = PROJ_DIR / "aws.key"
 CONFIG_PATH = SRC_DIR / "config.py"
 
 # Shared input files
-RAW_LEDGER_PATH = INPUT_DIR / "lanc_contabeis_sap.parquet"
 BASE_USERS = PROCESSED_DIR / "base_users.parquet"
 GENERAL_LEDGER_PATH = PROCESSED_DIR / "general_ledger.parquet"
 PANEL_TRAIN_PATH = PROCESSED_DIR / "painel_train.parquet"
