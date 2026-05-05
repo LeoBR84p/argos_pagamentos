@@ -52,12 +52,15 @@ def _monitor(proc: subprocess.Popen[str], job_id: str) -> None:
     if current is not None and current.status != "running":
         return
 
+    output_text = "\n".join(lines)
+
     if proc.returncode == 0:
         job_registry.update_job(
             job_id,
             status="done",
             finished_at=finished_at,
             result="concluído com sucesso",
+            output=output_text,
         )
     else:
         # Filtra linhas em branco; mantém as mais recentes
@@ -68,6 +71,7 @@ def _monitor(proc: subprocess.Popen[str], job_id: str) -> None:
             status="error",
             finished_at=finished_at,
             result=error_text,
+            output=output_text,
         )
 
 

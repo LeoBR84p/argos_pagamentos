@@ -28,12 +28,9 @@ def _job_color(job) -> str:
     return _STATUS_COLOR.get(job.status, "#8899aa")
 
 
-def _job_icon(job) -> str:
-    """Retorna nome de ícone Material baseado no status do job."""
-    _icons = {"running": "sync", "done": "check_circle", "error": "cancel", "cancelled": "block"}
-    if job.status == "error" and "cancelado pelo usuário" in (job.result or ""):
-        return _icons["cancelled"]
-    return _icons.get(job.status, "help")
+def _job_icon(job) -> str:  # noqa: ARG001 — mantido para compatibilidade
+    """Retorna sempre 'circle'; cor definida por _job_color()."""
+    return "circle"
 
 _ARGOS_HEAD = """
 <link rel="preconnect" href="https://fonts.googleapis.com">

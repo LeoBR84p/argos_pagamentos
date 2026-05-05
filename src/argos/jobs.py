@@ -25,6 +25,7 @@ class JobRecord:
     started_at: str
     finished_at: str = ""
     result: str = ""
+    output: str = ""  # saída completa do terminal capturada durante a execução
 
 
 def _load() -> list[dict]:

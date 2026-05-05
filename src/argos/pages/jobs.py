@@ -1,6 +1,7 @@
 """Página Jobs — monitoramento de processos em execução e histórico com logs."""
 from __future__ import annotations
 
+import html as _html
 import json
 from datetime import datetime
 from pathlib import Path
@@ -27,26 +28,11 @@ _STATUS_LABEL: dict[str, str] = {
     "cancelled": "CANCELADO",
 }
 
-_STATUS_ICON: dict[str, str] = {
-    "running": "sync",
-    "done": "check_circle",
-    "error": "cancel",
-    "cancelled": "block",
-}
-
-
 def _job_color(job) -> str:
     """Retorna cor de acento baseada no status e, para erro, distingue cancelamento por usuário."""
     if job.status == "error" and "cancelado pelo usuário" in (job.result or ""):
         return _STATUS_COLOR["cancelled"]
     return _STATUS_COLOR.get(job.status, "#8899aa")
-
-
-def _job_icon(job) -> str:
-    """Retorna nome do ícone Material baseado no status do job."""
-    if job.status == "error" and "cancelado pelo usuário" in (job.result or ""):
-        return _STATUS_ICON["cancelled"]
-    return _STATUS_ICON.get(job.status, "help")
 
 
 def _job_label(job) -> str:
@@ -195,11 +181,24 @@ def _render_history_section(container) -> None:
         for job in reversed(finished):
             color = _job_color(job)
             status_label = _job_label(job)
-            icon_name = _job_icon(job)
-            with ui.expansion(job.name, icon=icon_name).classes("w-full").style(
+            # Saída do terminal: preferência por job.output; fallback para job.result multiline
+            terminal_output = job.output if job.output else (
+                job.result if "\n" in job.result else ""
+            )
+            exp = ui.expansion().classes("w-full").style(
                 "background: var(--argos-bg-card); border: 1px solid var(--argos-border); "
                 "border-radius: 8px; margin-bottom: 8px;"
-            ):
+            )
+            with exp.add_slot("header"):
+                with ui.row().classes("items-center full-width no-wrap q-py-xs"):
+                    ui.icon("circle").style(
+                        f"color: {color}; font-size: 0.75rem; flex-shrink: 0;"
+                    )
+                    ui.label(job.name).style(
+                        "color: var(--argos-text-primary); font-family: 'Rajdhani', sans-serif; "
+                        "font-size: 0.95rem; font-weight: 600; margin-left: 8px;"
+                    )
+            with exp:
                 # Metadados do job
                 with ui.row().classes("items-center q-mb-sm"):
                     ui.label(status_label).style(
@@ -217,34 +216,35 @@ def _render_history_section(container) -> None:
                         ui.label(f"FIM: {job.finished_at}").style(
                             "color: var(--argos-text-secondary); font-size: 0.75rem;"
                         )
-                if job.result:
-                    is_multiline = "\n" in job.result
-                    if is_multiline:
-                        ui.label("SAÍDA DO TERMINAL").style(
-                            "color: var(--argos-accent-teal); font-family: 'Rajdhani', sans-serif; "
-                            "font-size: 0.7rem; letter-spacing: 0.15em; font-weight: 600; "
-                            "margin-top: 4px; margin-bottom: 4px;"
-                        )
-                        ui.element("pre").style(
-                            "background: var(--argos-bg-deep); "
-                            "border: 1px solid var(--argos-border); "
-                            "border-radius: 4px; "
-                            "padding: 10px 14px; "
-                            "font-family: 'JetBrains Mono', monospace; "
-                            "font-size: 0.72rem; "
-                            "color: #ff4466; "
-                            "white-space: pre-wrap; "
-                            "word-break: break-all; "
-                            "max-height: 300px; "
-                            "overflow-y: auto; "
-                            "margin-bottom: 8px; "
-                            "width: 100%;"
-                        ).text = job.result
-                    else:
-                        ui.label(f"RESULTADO: {job.result}").style(
-                            "color: var(--argos-text-secondary); font-size: 0.75rem; "
-                            "font-style: italic; margin-bottom: 8px;"
-                        )
+                if terminal_output:
+                    ui.label("SAÍDA DO TERMINAL").style(
+                        "color: var(--argos-accent-teal); font-family: 'Rajdhani', sans-serif; "
+                        "font-size: 0.7rem; letter-spacing: 0.15em; font-weight: 600; "
+                        "margin-top: 4px; margin-bottom: 4px;"
+                    )
+                    ui.html(
+                        '<pre style="'
+                        "background:var(--argos-bg-deep);"
+                        "border:1px solid var(--argos-border);"
+                        "border-radius:4px;"
+                        "padding:10px 14px;"
+                        "font-family:'JetBrains Mono',monospace;"
+                        "font-size:0.72rem;"
+                        "color:#ff4466;"
+                        "white-space:pre-wrap;"
+                        "word-break:break-all;"
+                        "max-height:300px;"
+                        "overflow-y:auto;"
+                        "margin-bottom:8px;"
+                        'width:100%;">'
+                        + _html.escape(terminal_output)
+                        + "</pre>"
+                    )
+                elif job.result:
+                    ui.label(f"RESULTADO: {job.result}").style(
+                        "color: var(--argos-text-secondary); font-size: 0.75rem; "
+                        "font-style: italic; margin-bottom: 8px;"
+                    )
                 # Tabela de logs
                 ui.label("EVENTOS DO PIPELINE").style(
                     "color: var(--argos-accent-teal); font-family: 'Rajdhani', sans-serif; "
