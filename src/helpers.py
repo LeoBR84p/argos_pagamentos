@@ -1,8 +1,9 @@
 from __future__ import annotations
 
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Generator
 import getpass
 import json
 import logging
@@ -10,9 +11,90 @@ import numpy as np
 import pandas as pd
 import sys
 import time
+import traceback
 import unittest
 
+from pathlib import Path as _Path
+
 from paths import DRIFT_MONITOR_LOG_PATH, GENERAL_LOG_PATH, LOG_DIR, TESTS_LOG_PATH
+
+
+def ensure_project_dirs(*dirs: _Path) -> None:
+    """Garante que os diretórios informados existam criando-os recursivamente."""
+    for dir_path in dirs:
+        dir_path.mkdir(parents=True, exist_ok=True)
+
+
+def log_pipeline_step(
+    logger: logging.Logger,
+    *,
+    executed_file: str | _Path,
+    step_idx: int,
+    total_steps: int,
+    step_name: str,
+    step_start: datetime,
+    result: str,
+) -> None:
+    """Registra etapa de pipeline com formato padronizado, eliminando boilerplate."""
+    log_execution_event(
+        logger,
+        executed_file=executed_file,
+        process_step=f"{step_idx}/{total_steps} - {step_name}",
+        start_time=step_start,
+        end_time=datetime.now(),
+        result=result,
+    )
+
+
+class _StepContext:
+    """Contexto mutável passado ao bloco `with pipeline_step(...) as ctx`."""
+
+    result: str = "ok"
+
+
+@contextmanager
+def pipeline_step(
+    logger: logging.Logger,
+    executed_file: str | _Path,
+    pbar: Any | None,
+    step_idx: int,
+    total_steps: int,
+    step_name: str,
+    *,
+    postfix: str | None = None,
+) -> Generator[_StepContext, None, None]:
+    """Context manager que cronometra, loga e avança a barra de progresso de uma etapa.
+
+    Uso::
+
+        with pipeline_step(logger, __file__, pbar, 1, total, "carregar paineis") as ctx:
+            df = _load_data()
+            ctx.result = f"rows={len(df)}"
+
+    - ``ctx.result`` pode ser atribuído dentro do bloco; o valor final é gravado no log.
+    - Em caso de exceção, ``ctx.result`` recebe ``"erro: <tipo>: <msg>"`` automaticamente
+      e o traceback é anexado antes de relançar.
+    - ``postfix`` define o texto exibido na barra; se omitido usa ``step_name``.
+    """
+    ctx = _StepContext()
+    step_start = datetime.now()
+    try:
+        yield ctx
+    except Exception as exc:
+        ctx.result = f"erro: {type(exc).__name__}: {exc} | traceback={traceback.format_exc()}"
+        raise
+    finally:
+        log_execution_event(
+            logger,
+            executed_file=executed_file,
+            process_step=f"{step_idx}/{total_steps} - {step_name}",
+            start_time=step_start,
+            end_time=datetime.now(),
+            result=ctx.result,
+        )
+        if pbar is not None:
+            pbar.set_postfix_str(postfix if postfix is not None else step_name)
+            pbar.update(1)
 
 
 def get_general_logger(executed_file: str | Path, log_path: Path = GENERAL_LOG_PATH) -> logging.Logger:

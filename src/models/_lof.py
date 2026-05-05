@@ -36,7 +36,7 @@ from config import (
 	LOF_TRAINING_ROWS_CAP,
 	OOV_TOKEN,
 )
-from helpers import get_drift_logger, get_general_logger, log_drift_event, log_execution_event, _format_brl_series
+from helpers import get_drift_logger, get_general_logger, log_drift_event, pipeline_step, _format_brl_series
 from paths import (
 	DICT_DESTINO_IK_PATH,
 	DICT_IQR_PATH,
@@ -109,167 +109,126 @@ def main() -> None:
 	drift_logger = get_drift_logger()
 	total_steps = 9
 
-	def _log_step(step_idx: int, step_name: str, step_start: datetime, result: str) -> None:
-		"""Executa a rotina log step da etapa."""
-		log_execution_event(
-			logger,
-			executed_file=__file__,
-			process_step=f"{step_idx}/{total_steps} - {step_name}",
-			start_time=step_start,
-			end_time=datetime.now(),
-			result=result,
-		)
-
 	with tqdm(total=total_steps, desc="Pipeline LOF", unit="etapa") as pbar:
-		step_start = datetime.now()
-		train_df, test_df, score_df = _load_panels()
-		_log_step(1, "carregar paineis", step_start, f"train={len(train_df)}; test={len(test_df)}; score={len(score_df)}")
-		pbar.set_postfix_str(f"train={len(train_df):,} test={len(test_df):,} score={len(score_df):,}")
-		pbar.update(1)
+		with pipeline_step(logger, __file__, pbar, 1, total_steps, "carregar paineis") as ctx:
+			train_df, test_df, score_df = _load_panels()
+			ctx.result = f"train={len(train_df)}; test={len(test_df)}; score={len(score_df)}"
 
-		step_start = datetime.now()
-		_validate_required_columns(train_df, "painel_train")
-		_validate_required_columns(test_df, "painel_test")
-		_validate_required_columns(score_df, "PAINEL_FIT")
-		_log_step(2, "validar colunas obrigatorias", step_start, "validacao_ok")
-		pbar.update(1)
+		with pipeline_step(logger, __file__, pbar, 2, total_steps, "validar colunas obrigatorias") as ctx:
+			_validate_required_columns(train_df, "painel_train")
+			_validate_required_columns(test_df, "painel_test")
+			_validate_required_columns(score_df, "painel_score")
+			ctx.result = "validacao_ok"
 
-		step_start = datetime.now()
-		account_dict = _load_embedding_dictionary(DICT_DESTINO_IK_PATH, "destino")
-		unit_dict = _load_embedding_dictionary(DICT_AREA_DEPTO_IK_PATH, "area_depto")
-		embedding_meta = {
-			"account_dim": int(account_dict["embedding_dim"]),
-			"unit_dim": int(unit_dict["embedding_dim"]),
-			"account_categories": int(account_dict["total_categories"]),
-			"unit_categories": int(unit_dict["total_categories"]),
-		}
-		_log_step(3, "carregar dicionarios de embedding ik", step_start, f"account_dim={embedding_meta['account_dim']}; unit_dim={embedding_meta['unit_dim']}")
-		pbar.set_postfix_str(f"emb_account_dim={embedding_meta['account_dim']} emb_unit_dim={embedding_meta['unit_dim']}")
-		pbar.update(1)
+		with pipeline_step(logger, __file__, pbar, 3, total_steps, "carregar dicionarios de embedding ik") as ctx:
+			account_dict = _load_embedding_dictionary(DICT_DESTINO_IK_PATH, "destino")
+			unit_dict = _load_embedding_dictionary(DICT_AREA_DEPTO_IK_PATH, "area_depto")
+			embedding_meta = {
+				"account_dim": int(account_dict["embedding_dim"]),
+				"unit_dim": int(unit_dict["embedding_dim"]),
+				"account_categories": int(account_dict["total_categories"]),
+				"unit_categories": int(unit_dict["total_categories"]),
+			}
+			ctx.result = f"account_dim={embedding_meta['account_dim']}; unit_dim={embedding_meta['unit_dim']}"
 
-		step_start = datetime.now()
-		train_full = pd.concat([train_df, test_df], axis=0, ignore_index=True)
-		train_full = _prepare_reference_keys(train_full)
-		score_df = _prepare_reference_keys(score_df)
-		training_meta = _collect_training_metadata(train_full)
-		train_fit_df = _downsample_training_frame(train_full)
-		del train_df
-		del test_df
-		del train_full
-		_log_step(4, "preparar base de treino", step_start, f"treino_total={training_meta['training_rows_total']}; ajuste={len(train_fit_df)}")
-		pbar.set_postfix_str(f"treino_total={training_meta['training_rows_total']:,} ajuste={len(train_fit_df):,}")
-		pbar.update(1)
+		with pipeline_step(logger, __file__, pbar, 4, total_steps, "preparar base de treino") as ctx:
+			train_full = pd.concat([train_df, test_df], axis=0, ignore_index=True)
+			train_full = _prepare_reference_keys(train_full)
+			score_df = _prepare_reference_keys(score_df)
+			training_meta = _collect_training_metadata(train_full)
+			train_fit_df = _downsample_training_frame(train_full)
+			del train_df
+			del test_df
+			del train_full
+			ctx.result = f"treino_total={training_meta['training_rows_total']}; ajuste={len(train_fit_df)}"
 
-		step_start = datetime.now()
-		robust_scaler, scaling_info = _fit_log1p_robust_scaler(train_fit_df)
-		X_train, feature_names, embedding_sizes = _prepare_model_matrix(
-			train_fit_df,
-			account_dict,
-			unit_dict,
-			robust_scaler=robust_scaler,
-		)
-		X_train_fit = _deduplicate_training_matrix(X_train)
-		effective_n_neighbors = _resolve_effective_n_neighbors(X_train_fit.shape[0], int(LOF_N_NEIGHBORS))
-		del train_fit_df
-		_log_step(
-			5,
-			"montar matriz de treino",
-			step_start,
-			(
+		with pipeline_step(logger, __file__, pbar, 5, total_steps, "montar matriz de treino") as ctx:
+			robust_scaler, scaling_info = _fit_log1p_robust_scaler(train_fit_df)
+			X_train, feature_names, embedding_sizes = _prepare_model_matrix(
+				train_fit_df,
+				account_dict,
+				unit_dict,
+				robust_scaler=robust_scaler,
+			)
+			X_train_fit = _deduplicate_training_matrix(X_train)
+			effective_n_neighbors = _resolve_effective_n_neighbors(X_train_fit.shape[0], int(LOF_N_NEIGHBORS))
+			del train_fit_df
+			ctx.result = (
 				f"features={len(feature_names)}; "
 				f"robust_scaler_feature={ROBUST_SCALE_FEATURE}; "
 				f"center={scaling_info['center']:.6f}; "
 				f"scale={scaling_info['scale']:.6f}"
-			),
-		)
-		pbar.set_postfix_str(f"features={len(feature_names):,}")
-		pbar.update(1)
+			)
 
-		step_start = datetime.now()
-		model = _fit_lof(X_train_fit, n_neighbors=effective_n_neighbors)
-		threshold_degree, threshold_source = _resolve_lof_threshold(model)
-		del X_train
-		_log_step(
-			6,
-			"treinar local outlier factor",
-			step_start,
-			(
+		with pipeline_step(logger, __file__, pbar, 6, total_steps, "treinar local outlier factor") as ctx:
+			model = _fit_lof(X_train_fit, n_neighbors=effective_n_neighbors)
+			threshold_degree, threshold_source = _resolve_lof_threshold(model)
+			del X_train
+			ctx.result = (
 				f"novelty={LOF_NOVELTY}; algorithm={_resolve_algorithm_name()}; "
 				f"n_neighbors={effective_n_neighbors}; threshold_source={threshold_source}"
-			),
-		)
-		pbar.update(1)
+			)
 
-		step_start = datetime.now()
-		result_df, threshold_degree = _predict_lof(
-			model,
-			score_df,
-			account_dict,
-			unit_dict,
-			robust_scaler,
-			threshold_degree=threshold_degree,
-		)
-		all_stats = _compute_degree_stats(result_df["atipico_degree"].to_numpy(dtype=np.float32, copy=False))
-		anomaly_stats = _compute_degree_stats(
-			result_df.loc[result_df["atipico"] == 1, "atipico_degree"].to_numpy(dtype=np.float32, copy=False)
-		)
-		log_drift_event(
-			drift_logger,
-			executed_file=__file__,
-			model_name="lof",
-			stage="score",
-			stats_all=all_stats,
-			stats_anomalies=anomaly_stats,
-			extra={
-				"threshold_degree": threshold_degree,
-				"threshold_source": threshold_source,
-				"n_neighbors_effective": int(effective_n_neighbors),
-				"contamination": float(LOF_CONTAMINATION),
-				"score_rows": int(len(result_df)),
-				"anomaly_rows": int((result_df["atipico"] == 1).sum()),
-			},
-		)
-		_log_step(
-			7,
-			"pontuar score",
-			step_start,
-			(
+		with pipeline_step(logger, __file__, pbar, 7, total_steps, "pontuar score") as ctx:
+			result_df, threshold_degree = _predict_lof(
+				model,
+				score_df,
+				account_dict,
+				unit_dict,
+				robust_scaler,
+				threshold_degree=threshold_degree,
+			)
+			all_stats = _compute_degree_stats(result_df["atipico_degree"].to_numpy(dtype=np.float32, copy=False))
+			anomaly_stats = _compute_degree_stats(
+				result_df.loc[result_df["atipico"] == 1, "atipico_degree"].to_numpy(dtype=np.float32, copy=False)
+			)
+			log_drift_event(
+				drift_logger,
+				executed_file=__file__,
+				model_name="lof",
+				stage="score",
+				stats_all=all_stats,
+				stats_anomalies=anomaly_stats,
+				extra={
+					"threshold_degree": threshold_degree,
+					"threshold_source": threshold_source,
+					"n_neighbors_effective": int(effective_n_neighbors),
+					"contamination": float(LOF_CONTAMINATION),
+					"score_rows": int(len(result_df)),
+					"anomaly_rows": int((result_df["atipico"] == 1).sum()),
+				},
+			)
+			ctx.result = (
 				f"atipicos={int(result_df['atipico'].sum())}; "
 				f"threshold_degree={threshold_degree:.6f}; "
 				f"p50={all_stats['p50']:.6f}; p90={all_stats['p90']:.6f}; "
 				f"p95={all_stats['p95']:.6f}; p99={all_stats['p99']:.6f}; max={all_stats['max']:.6f}"
-			),
-		)
-		pbar.set_postfix_str(f"atipicos={int(result_df['atipico'].sum()):,}")
-		pbar.update(1)
+			)
 
-		step_start = datetime.now()
-		dict_pair_df = _load_iqr_dictionary(DICT_IQR_PATH)
-		result_df = _enrich_with_reference_stats(
-			result_df,
-			dict_pair_df,
-		)
-		result_df = result_df.loc[result_df["atipico"] == 1, OUTPUT_COLUMNS].copy()
-		_log_step(8, "enriquecer referencias e filtrar", step_start, f"saida_parquet={len(result_df)}")
-		pbar.set_postfix_str(f"saida={len(result_df):,}")
-		pbar.update(1)
+		with pipeline_step(logger, __file__, pbar, 8, total_steps, "enriquecer referencias e filtrar") as ctx:
+			dict_pair_df = _load_iqr_dictionary(DICT_IQR_PATH)
+			result_df = _enrich_with_reference_stats(
+				result_df,
+				dict_pair_df,
+			)
+			result_df = result_df.loc[result_df["atipico"] == 1, OUTPUT_COLUMNS].copy()
+			ctx.result = f"saida_parquet={len(result_df)}"
 
-		step_start = datetime.now()
-		_persist_model(
-			model,
-			feature_names,
-			embedding_sizes,
-			training_meta,
-			embedding_meta,
-			robust_scaler,
-			scaling_info,
-			n_neighbors_effective=effective_n_neighbors,
-			threshold_degree=threshold_degree,
-			threshold_source=threshold_source,
-		)
-		_save_outputs(result_df)
-		_log_step(9, "persistir modelo e saidas", step_start, f"parquet_registros={len(result_df)}")
-		pbar.update(1)
+		with pipeline_step(logger, __file__, pbar, 9, total_steps, "persistir modelo e saidas") as ctx:
+			_persist_model(
+				model,
+				feature_names,
+				embedding_sizes,
+				training_meta,
+				embedding_meta,
+				robust_scaler,
+				scaling_info,
+				n_neighbors_effective=effective_n_neighbors,
+				threshold_degree=threshold_degree,
+				threshold_source=threshold_source,
+			)
+			_save_outputs(result_df)
+			ctx.result = f"parquet_registros={len(result_df)}"
 
 	print(f"CSV salvo: {OUTPUT_CSV_PATH}")
 	print(f"Parquet salvo: {OUTPUT_PARQUET_PATH}")

@@ -119,8 +119,8 @@ def main() -> None:
     min_models = max(1, int(args.k))
     phi = _clamp01(float(args.phi))
 
-    models = _sorted_models_by_source_file(ENSEMBLE_MODELS)
-    total_score_rows, no_doc_total_counts, score_df = _load_score_baseline()
+    models = sorted_models_by_source_file(ENSEMBLE_MODELS)
+    total_score_rows, no_doc_total_counts, score_df = load_score_baseline()
     total_unique_no_doc = int(len(no_doc_total_counts))
 
     coverage_by_model = pd.Series(0, index=no_doc_total_counts.index, dtype="int16")
@@ -128,8 +128,8 @@ def main() -> None:
     summary_rows: list[dict[str, Any]] = []
 
     for spec in models:
-        output_path = _find_latest_model_output(spec.model_name)
-        atyp_rows, model_no_doc_counts, _model_ids = _load_output_rows_and_no_doc_counts(output_path)
+        output_path = find_latest_model_output(spec.model_name)
+        atyp_rows, model_no_doc_counts, _model_ids = load_output_rows_and_no_doc_counts(output_path)
         atyp_pct = (atyp_rows * 100.0 / total_score_rows) if total_score_rows > 0 else 0.0
 
         aligned_counts = model_no_doc_counts.reindex(no_doc_total_counts.index, fill_value=0)
@@ -272,7 +272,7 @@ def _validate_required_columns(available: set[str], required: tuple[str, ...], l
         )
 
 
-def _find_latest_model_output(model_name: str) -> Path:
+def find_latest_model_output(model_name: str) -> Path:
     """Localiza o arquivo de output mais recente de um modelo no diretorio de saida."""
     candidates = [
         OUTPUT_DIR / f"{model_name}.parquet",
@@ -284,7 +284,7 @@ def _find_latest_model_output(model_name: str) -> Path:
     return max(existing, key=lambda p: p.stat().st_mtime_ns)
 
 
-def _load_output_rows_and_no_doc_counts(path: Path) -> tuple[int, pd.Series, pd.Series]:
+def load_output_rows_and_no_doc_counts(path: Path) -> tuple[int, pd.Series, pd.Series]:
     """Carrega o output do modelo e retorna total de linhas atipicas e contagens por no_doc."""
     suffix = path.suffix.lower()
     if suffix == ".parquet":
@@ -329,8 +329,8 @@ def _load_output_rows_and_no_doc_counts(path: Path) -> tuple[int, pd.Series, pd.
     return row_count, no_doc_counts, atypical_ids
 
 
-def _load_score_baseline() -> tuple[int, pd.Series, pd.DataFrame]:
-    """Carrega o PAINEL_FIT e calcula as contagens base por no_doc."""
+def load_score_baseline() -> tuple[int, pd.Series, pd.DataFrame]:
+    """Carrega o painel_score e calcula as contagens base por no_doc."""
     if not SCORE_PATH.exists():
         raise FileNotFoundError(f"Arquivo de score nao encontrado: {SCORE_PATH}")
 
@@ -657,9 +657,30 @@ def _save_analysis_csv_brl(df: pd.DataFrame, path: Path) -> None:
     high_precision_cols = {col for col in out.columns if col.startswith("atipico_degree_") or col.endswith("_pct")}
     for col in float_cols:
         decimals = 6 if col in high_precision_cols else 2
-        out[col] = pd.to_numeric(out[col], errors="coerce").apply(lambda v: _format_brl_number(v, decimals=decimals))
+        out[col] = _format_brl_series_fixed(out[col], decimals=decimals)
 
     out.to_csv(path, sep=";", encoding="utf-8", index=False)
+
+
+def _format_brl_series_fixed(series: pd.Series, decimals: int = 2) -> pd.Series:
+    """Formata uma série numérica no padrão BR com precisão configurável, de forma vetorizada."""
+    dec = max(int(decimals), 0)
+    arr = pd.to_numeric(series, errors="coerce").to_numpy(dtype=float)
+    out = np.full(arr.shape, "", dtype=object)
+    finite_mask = np.isfinite(arr)
+    if not np.any(finite_mask):
+        return pd.Series(out, index=series.index, dtype=object)
+    vals = arr[finite_mask]
+    factor = 10 ** dec
+    scaled = np.rint(np.abs(vals) * factor).astype(np.int64)
+    int_part = scaled // factor
+    dec_part = scaled % factor
+    int_str = pd.Series(int_part, dtype="int64").astype(str).str.replace(r"(?<=\d)(?=(\d{3})+$)", ".", regex=True)
+    dec_str = pd.Series(dec_part, dtype="int64").astype(str).str.zfill(dec) if dec > 0 else pd.Series([""] * len(int_part))
+    sign_str = pd.Series(np.where((vals < 0.0) & (scaled != 0), "-", ""), dtype=object)
+    formatted = (sign_str + int_str + ("," + dec_str if dec > 0 else "")).to_numpy(dtype=object)
+    out[np.flatnonzero(finite_mask)] = formatted
+    return pd.Series(out, index=series.index, dtype=object)
 
 
 def _format_brl_number(value: Any, decimals: int = 2) -> str:
@@ -670,7 +691,7 @@ def _format_brl_number(value: Any, decimals: int = 2) -> str:
     dec = max(int(decimals), 0)
     us = f"{num:,.{dec}f}"
     return us.replace(",", "_").replace(".", ",").replace("_", ".")
-def _sorted_models_by_source_file(models: Iterable[ModelSpec]) -> list[ModelSpec]:
+def sorted_models_by_source_file(models: Iterable[ModelSpec]) -> list[ModelSpec]:
     """Ordena os modelos pelo nome do arquivo-fonte."""
     return sorted(models, key=lambda m: m.source_file)
 

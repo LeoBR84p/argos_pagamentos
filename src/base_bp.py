@@ -15,7 +15,8 @@ import pywintypes
 import win32com.client
 from tqdm import tqdm
 
-from helpers import get_general_logger, log_execution_event
+from config import END_SCORE, START_TRAIN
+from helpers import get_general_logger, log_execution_event, ensure_project_dirs
 from paths import BASE_BP_PATH, INPUT_DIR, PROCESSED_DIR, RAW_PAYMENTS_PATH
 
 
@@ -32,7 +33,7 @@ def main() -> None:
     logger = get_general_logger(__file__)
 
     step_start = datetime.now()
-    ensure_project_dirs()
+    ensure_project_dirs(INPUT_DIR, PROCESSED_DIR)
     step_end = datetime.now()
     log_execution_event(
         logger,
@@ -656,10 +657,8 @@ def update_bp_from_sap(
                 if txt_file.exists():
                     txt_file.unlink()
                     removed += 1
-            except Exception as exc:  # noqa: BLE001 - cleanup best-effort
-                get_general_logger(__file__).debug(
-                    "falha ao remover TXT de batch %s: %s", txt_file.name, exc
-                )
+            except OSError as exc:
+                active_logger.warning("Falha ao remover TXT de batch %s: %s", txt_file.name, exc)
                 continue
         if removed > 0:
             print(f"Arquivos TXT de batch removidos ao final: {removed}")
@@ -739,12 +738,6 @@ def build_base_bp_from_parquet(source_path: Path | None = None) -> tuple[Path, i
         f"(novos adicionados: {len(novos_destinos):,})"
     )
     return out_path, rows_written
-
-
-def ensure_project_dirs() -> None:
-    """Assegura existencia dos diretorios de input e processed usados pelo pipeline."""
-    INPUT_DIR.mkdir(parents=True, exist_ok=True)
-    PROCESSED_DIR.mkdir(parents=True, exist_ok=True)
 
 
 if __name__ == "__main__":

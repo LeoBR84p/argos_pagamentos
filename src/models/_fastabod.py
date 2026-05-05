@@ -32,7 +32,7 @@ from config import (
 	FABOD_TRAINING_ROWS_CAP,
 	FEATURE_ABS_CLIP,
 )
-from helpers import get_drift_logger, get_general_logger, log_drift_event, log_execution_event, _format_brl_series
+from helpers import get_drift_logger, get_general_logger, log_drift_event, pipeline_step, _format_brl_series
 from paths import (
 	DICT_IQR_PATH,
 	FABOD_META_PATH,
@@ -102,162 +102,124 @@ def main() -> None:
 	drift_logger = get_drift_logger()
 	total_steps = 7
 
-	def _log_step(step_idx: int, step_name: str, step_start: datetime, result: str) -> None:
-		"""Executa a rotina log step da etapa."""
-		log_execution_event(
-			logger,
-			executed_file=__file__,
-			process_step=f"{step_idx}/{total_steps} - {step_name}",
-			start_time=step_start,
-			end_time=datetime.now(),
-			result=result,
-		)
-
 	with tqdm(total=total_steps, desc="Pipeline FastABOD", unit="etapa") as pbar:
-		step_start = datetime.now()
-		train_df, test_df, score_df = _load_panels()
-		_log_step(1, "carregar paineis", step_start, f"train={len(train_df)}; test={len(test_df)}; score={len(score_df)}")
-		pbar.update(1)
+		with pipeline_step(logger, __file__, pbar, 1, total_steps, "carregar paineis") as ctx:
+			train_df, test_df, score_df = _load_panels()
+			ctx.result = f"train={len(train_df)}; test={len(test_df)}; score={len(score_df)}"
 
-		step_start = datetime.now()
-		_validate_required_columns(train_df, "painel_train")
-		_validate_required_columns(test_df, "painel_test")
-		_validate_required_columns(score_df, "PAINEL_FIT")
-		_log_step(2, "validar colunas obrigatorias", step_start, "validacao_ok")
-		pbar.update(1)
+		with pipeline_step(logger, __file__, pbar, 2, total_steps, "validar colunas obrigatorias") as ctx:
+			_validate_required_columns(train_df, "painel_train")
+			_validate_required_columns(test_df, "painel_test")
+			_validate_required_columns(score_df, "painel_score")
+			ctx.result = "validacao_ok"
 
-		step_start = datetime.now()
-		train_full = pd.concat([train_df, test_df], axis=0, ignore_index=True)
-		train_full = _prepare_reference_keys(train_full)
-		score_df = _prepare_reference_keys(score_df)
-		test_df = _prepare_reference_keys(test_df)
-		training_meta = _collect_training_metadata(train_full)
-		train_fit_df = _downsample_training_frame(train_full)
-		del train_df
-		_log_step(
-			3,
-			"preparar base de treino",
-			step_start,
-			f"treino_total={training_meta['training_rows_total']}; ajuste={len(train_fit_df)}",
-		)
-		pbar.update(1)
+		with pipeline_step(logger, __file__, pbar, 3, total_steps, "preparar base de treino") as ctx:
+			train_full = pd.concat([train_df, test_df], axis=0, ignore_index=True)
+			train_full = _prepare_reference_keys(train_full)
+			score_df = _prepare_reference_keys(score_df)
+			test_df = _prepare_reference_keys(test_df)
+			training_meta = _collect_training_metadata(train_full)
+			train_fit_df = _downsample_training_frame(train_full)
+			del train_df
+			ctx.result = f"treino_total={training_meta['training_rows_total']}; ajuste={len(train_fit_df)}"
 
-		step_start = datetime.now()
-		X_train, feature_names = _prepare_scalar_matrix(train_fit_df)
-		X_train_fit = _deduplicate_training_matrix(X_train)
-		model, effective_n_neighbors = _fit_fabod(X_train_fit)
-		threshold_train_model, threshold_source, train_scores = _resolve_train_threshold(model)
-		anomaly_rate_train = (
-			float((train_scores > threshold_train_model).mean())
-			if train_scores.size > 0 and np.isfinite(threshold_train_model)
-			else 0.0
-		)
-		_log_step(
-			4,
-			"treinar fastabod",
-			step_start,
-			(
+		with pipeline_step(logger, __file__, pbar, 4, total_steps, "treinar fastabod") as ctx:
+			X_train, feature_names = _prepare_scalar_matrix(train_fit_df)
+			X_train_fit = _deduplicate_training_matrix(X_train)
+			model, effective_n_neighbors = _fit_fabod(X_train_fit)
+			threshold_train_model, threshold_source, train_scores = _resolve_train_threshold(model)
+			anomaly_rate_train = (
+				float((train_scores > threshold_train_model).mean())
+				if train_scores.size > 0 and np.isfinite(threshold_train_model)
+				else 0.0
+			)
+			ctx.result = (
 				f"threshold_train_model={threshold_train_model:.6f}; "
 				f"threshold_source={threshold_source}; "
 				f"anomaly_rate_train={anomaly_rate_train:.6f}; "
 				f"n_neighbors={effective_n_neighbors}"
-			),
-		)
-		pbar.update(1)
+			)
 
-		step_start = datetime.now()
-		threshold_test_calibrated, n_test_calibrated, anomaly_rate_test = _calibrate_threshold_test(model, test_df)
-		threshold_delta_abs = abs(threshold_train_model - threshold_test_calibrated)
-		threshold_delta_rel = (
-			threshold_delta_abs / abs(threshold_train_model)
-			if abs(threshold_train_model) > 0.0
-			else 0.0
-		)
-		threshold_stability_warning = bool(threshold_delta_rel > float(FABOD_THRESHOLD_STABILITY_ALERT))
-		_log_step(
-			5,
-			"calibrar threshold no painel_test",
-			step_start,
-			(
+		with pipeline_step(logger, __file__, pbar, 5, total_steps, "calibrar threshold no painel_test") as ctx:
+			threshold_test_calibrated, n_test_calibrated, anomaly_rate_test = _calibrate_threshold_test(model, test_df)
+			threshold_delta_abs = abs(threshold_train_model - threshold_test_calibrated)
+			threshold_delta_rel = (
+				threshold_delta_abs / abs(threshold_train_model)
+				if abs(threshold_train_model) > 0.0
+				else 0.0
+			)
+			threshold_stability_warning = bool(threshold_delta_rel > float(FABOD_THRESHOLD_STABILITY_ALERT))
+			ctx.result = (
 				f"threshold_test_calibrated={threshold_test_calibrated:.6f}; "
 				f"n_test_calibrated={n_test_calibrated}; "
 				f"anomaly_rate_test={anomaly_rate_test:.6f}; "
 				f"threshold_delta_rel={threshold_delta_rel:.6f}; "
 				f"threshold_stability_warning={threshold_stability_warning}"
-			),
-		)
-		pbar.update(1)
+			)
 
-		step_start = datetime.now()
-		result_df = _predict_fabod(
-			model=model,
-			score_df=score_df,
-			threshold_train_model=threshold_train_model,
-		)
-		all_stats = _compute_degree_stats(result_df["atipico_degree"].to_numpy(dtype=np.float32, copy=False))
-		anomaly_stats = _compute_degree_stats(
-			result_df.loc[result_df["atipico"] == 1, "atipico_degree"].to_numpy(dtype=np.float32, copy=False)
-		)
-		log_drift_event(
-			drift_logger,
-			executed_file=__file__,
-			model_name="fastabod",
-			stage="score",
-			stats_all=all_stats,
-			stats_anomalies=anomaly_stats,
-			extra={
-				"threshold_train_model": threshold_train_model,
-				"threshold_test_calibrated": threshold_test_calibrated,
-				"contamination": float(FABOD_CONTAMINATION),
-				"n_neighbors_effective": int(effective_n_neighbors),
-				"anomaly_rate_train": anomaly_rate_train,
-				"anomaly_rate_test": anomaly_rate_test,
-				"n_test_calibrated": n_test_calibrated,
-				"score_rows": int(len(result_df)),
-				"anomaly_rows": int((result_df["atipico"] == 1).sum()),
-			},
-		)
-		_log_step(
-			6,
-			"pontuar score",
-			step_start,
-			(
+		with pipeline_step(logger, __file__, pbar, 6, total_steps, "pontuar score") as ctx:
+			result_df = _predict_fabod(
+				model=model,
+				score_df=score_df,
+				threshold_train_model=threshold_train_model,
+			)
+			all_stats = _compute_degree_stats(result_df["atipico_degree"].to_numpy(dtype=np.float32, copy=False))
+			anomaly_stats = _compute_degree_stats(
+				result_df.loc[result_df["atipico"] == 1, "atipico_degree"].to_numpy(dtype=np.float32, copy=False)
+			)
+			log_drift_event(
+				drift_logger,
+				executed_file=__file__,
+				model_name="fastabod",
+				stage="score",
+				stats_all=all_stats,
+				stats_anomalies=anomaly_stats,
+				extra={
+					"threshold_train_model": threshold_train_model,
+					"threshold_test_calibrated": threshold_test_calibrated,
+					"contamination": float(FABOD_CONTAMINATION),
+					"n_neighbors_effective": int(effective_n_neighbors),
+					"anomaly_rate_train": anomaly_rate_train,
+					"anomaly_rate_test": anomaly_rate_test,
+					"n_test_calibrated": n_test_calibrated,
+					"score_rows": int(len(result_df)),
+					"anomaly_rows": int((result_df["atipico"] == 1).sum()),
+				},
+			)
+			ctx.result = (
 				f"atipicos={int(result_df['atipico'].sum())}; "
 				f"threshold_train_model={threshold_train_model:.6f}; "
 				f"p95={all_stats['p95']:.6f}; max={all_stats['max']:.6f}"
-			),
-		)
-		pbar.update(1)
+			)
 
-		step_start = datetime.now()
-		dict_pair_df = _load_iqr_dictionary(DICT_IQR_PATH)
-		result_df = _enrich_with_reference_stats(
-			result_df,
-			dict_pair_df,
-		)
-		anomaly_rows = int((result_df["atipico"] == 1).sum())
-		result_df = result_df.loc[result_df["atipico"] == 1, OUTPUT_COLUMNS].copy()
-		_persist_model(
-			model=model,
-			feature_names=feature_names,
-			training_meta=training_meta,
-			threshold_train_model=threshold_train_model,
-			threshold_test_calibrated=threshold_test_calibrated,
-			n_test_calibrated=n_test_calibrated,
-			n_neighbors_effective=effective_n_neighbors,
-			anomaly_rate_train=anomaly_rate_train,
-			anomaly_rate_test=anomaly_rate_test,
-			threshold_delta_abs=threshold_delta_abs,
-			threshold_delta_rel=threshold_delta_rel,
-			threshold_stability_warning=threshold_stability_warning,
-			score_rows=int(len(score_df)),
-			anomaly_rows=anomaly_rows,
-			drift_stats_all=all_stats,
-			drift_stats_anomalies=anomaly_stats,
-		)
-		_save_outputs(result_df)
-		_log_step(7, "persistir modelo e saidas", step_start, f"parquet_registros={len(result_df)}")
-		pbar.update(1)
+		with pipeline_step(logger, __file__, pbar, 7, total_steps, "persistir modelo e saidas") as ctx:
+			dict_pair_df = _load_iqr_dictionary(DICT_IQR_PATH)
+			result_df = _enrich_with_reference_stats(
+				result_df,
+				dict_pair_df,
+			)
+			anomaly_rows = int((result_df["atipico"] == 1).sum())
+			result_df = result_df.loc[result_df["atipico"] == 1, OUTPUT_COLUMNS].copy()
+			_persist_model(
+				model=model,
+				feature_names=feature_names,
+				training_meta=training_meta,
+				threshold_train_model=threshold_train_model,
+				threshold_test_calibrated=threshold_test_calibrated,
+				n_test_calibrated=n_test_calibrated,
+				n_neighbors_effective=effective_n_neighbors,
+				anomaly_rate_train=anomaly_rate_train,
+				anomaly_rate_test=anomaly_rate_test,
+				threshold_delta_abs=threshold_delta_abs,
+				threshold_delta_rel=threshold_delta_rel,
+				threshold_stability_warning=threshold_stability_warning,
+				score_rows=int(len(score_df)),
+				anomaly_rows=anomaly_rows,
+				drift_stats_all=all_stats,
+				drift_stats_anomalies=anomaly_stats,
+			)
+			_save_outputs(result_df)
+			ctx.result = f"parquet_registros={len(result_df)}"
 
 	print(f"CSV salvo: {OUTPUT_CSV_PATH}")
 	print(f"Parquet salvo: {OUTPUT_PARQUET_PATH}")

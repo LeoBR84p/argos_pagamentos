@@ -439,7 +439,8 @@ def _parse_brl_number(value: Any) -> float | None:
         try:
             if pd.isna(value):
                 return None
-        except Exception:
+        except TypeError:
+            # pd.isna levanta TypeError para tipos ambíguos; tratar como não-nulo
             pass
         return float(value)
     text = str(value).strip()
@@ -459,7 +460,8 @@ def _canonical_doc_number(value: Any) -> str:
     try:
         if pd.isna(value):
             return ""
-    except Exception:
+    except TypeError:
+        # pd.isna levanta TypeError para tipos ambíguos; tratar como não-nulo
         pass
     text = str(value).strip()
     if not text:

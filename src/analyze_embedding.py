@@ -30,8 +30,9 @@ from config import (
     IK_PSI,
     IK_RANDOM_STATE,
 )
-from helpers import get_general_logger, log_execution_event
+from helpers import get_general_logger, log_execution_event, pipeline_step
 from paths import ANALYZE_DIR, PANEL_TRAIN_PATH
+from schema import load_panel as _schema_load_panel, normalize_str_col
 
 
 def main() -> None:
@@ -41,198 +42,153 @@ def main() -> None:
     ANALYZE_DIR.mkdir(parents=True, exist_ok=True)
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     with tqdm(total=total_steps, desc="Pipeline analyze_embedding", unit="etapa") as pbar:
-        step_start = datetime.now()
-        df = _load_panel(PANEL_TRAIN_PATH)
-        df = _prepare_reference_keys(df)
-        step_end = datetime.now()
-        log_execution_event(
-            logger,
-            executed_file=__file__,
-            process_step=f"1/{total_steps} - carregar e preparar painel",
-            start_time=step_start,
-            end_time=step_end,
-            result=f"registros={len(df)}",
-        )
-        pbar.update(1)
+        with pipeline_step(logger, __file__, pbar, 1, total_steps, "carregar e preparar painel") as ctx:
+            df = _load_panel(PANEL_TRAIN_PATH)
+            df = _prepare_reference_keys(df)
+            ctx.result = f"registros={len(df)}"
 
-        step_start = datetime.now()
-        profiles_account, ids_acc, excl_acc = _compute_entity_profiles(
-            df=df,
-            group_col="destino",
-            scalar_features=IK_ANALYZE_EMBEDDING_SCALAR_FEATURES,
-            min_lancamentos=IK_MIN_LANCAMENTOS,
-        )
-        profiles_unit, ids_unit, excl_unit = _compute_entity_profiles(
-            df=df,
-            group_col="area_depto",
-            scalar_features=IK_ANALYZE_EMBEDDING_SCALAR_FEATURES,
-            min_lancamentos=IK_MIN_LANCAMENTOS,
-        )
-        fm_account, partitions_account, psi_acc, tune_acc = _auto_tune_feature_map(
-            profiles=profiles_account,
-            n_estimators=IK_N_ESTIMATORS,
-            psi=IK_PSI,
-            random_state=IK_RANDOM_STATE,
-        )
-        fm_unit, partitions_unit, psi_unit, tune_unit = _auto_tune_feature_map(
-            profiles=profiles_unit,
-            n_estimators=IK_N_ESTIMATORS,
-            psi=IK_PSI,
-            random_state=IK_RANDOM_STATE,
-        )
-        k_eff_acc = _effective_k_candidates(IK_ANALYZE_EMBEDDING_K_CANDIDATES, fm_account.shape[0], IK_N_ESTIMATORS)
-        k_eff_unit = _effective_k_candidates(IK_ANALYZE_EMBEDDING_K_CANDIDATES, fm_unit.shape[0], IK_N_ESTIMATORS)
-        if not k_eff_acc:
-            raise ValueError("Sem k_candidates validos para contas; n_entities_included muito baixo.")
-        if not k_eff_unit:
-            raise ValueError("Sem k_candidates validos para areas; n_entities_included muito baixo.")
-        step_end = datetime.now()
-        log_execution_event(
-            logger,
-            executed_file=__file__,
-            process_step=f"2/{total_steps} - construir perfis e feature maps",
-            start_time=step_start,
-            end_time=step_end,
-            result=(
+        with pipeline_step(logger, __file__, pbar, 2, total_steps, "construir perfis e feature maps") as ctx:
+            profiles_account, ids_acc, excl_acc = _compute_entity_profiles(
+                df=df,
+                group_col="destino",
+                scalar_features=IK_ANALYZE_EMBEDDING_SCALAR_FEATURES,
+                min_lancamentos=IK_MIN_LANCAMENTOS,
+            )
+            profiles_unit, ids_unit, excl_unit = _compute_entity_profiles(
+                df=df,
+                group_col="area_depto",
+                scalar_features=IK_ANALYZE_EMBEDDING_SCALAR_FEATURES,
+                min_lancamentos=IK_MIN_LANCAMENTOS,
+            )
+            fm_account, partitions_account, psi_acc, tune_acc = _auto_tune_feature_map(
+                profiles=profiles_account,
+                n_estimators=IK_N_ESTIMATORS,
+                psi=IK_PSI,
+                random_state=IK_RANDOM_STATE,
+            )
+            fm_unit, partitions_unit, psi_unit, tune_unit = _auto_tune_feature_map(
+                profiles=profiles_unit,
+                n_estimators=IK_N_ESTIMATORS,
+                psi=IK_PSI,
+                random_state=IK_RANDOM_STATE,
+            )
+            k_eff_acc = _effective_k_candidates(IK_ANALYZE_EMBEDDING_K_CANDIDATES, fm_account.shape[0], IK_N_ESTIMATORS)
+            k_eff_unit = _effective_k_candidates(IK_ANALYZE_EMBEDDING_K_CANDIDATES, fm_unit.shape[0], IK_N_ESTIMATORS)
+            if not k_eff_acc:
+                raise ValueError("Sem k_candidates validos para contas; n_entities_included muito baixo.")
+            if not k_eff_unit:
+                raise ValueError("Sem k_candidates validos para areas; n_entities_included muito baixo.")
+            ctx.result = (
                 f"contas_incluidas={len(ids_acc)}; contas_excluidas={len(excl_acc)}; "
                 f"areas_incluidas={len(ids_unit)}; areas_excluidas={len(excl_unit)}; "
                 f"psi_contas={psi_acc}; psi_areas={psi_unit}"
-            ),
-        )
-        pbar.update(1)
+            )
 
-        step_start = datetime.now()
-        var_acc = _criterion_variance(fm_account, k_eff_acc, IK_RANDOM_STATE)
-        knn_acc = _criterion_knn_overlap(
-            fm_account,
-            k_eff_acc,
-            IK_ANALYZE_EMBEDDING_KNN_SAMPLE_SIZE,
-            IK_ANALYZE_EMBEDDING_KNN_NEIGHBORS,
-            IK_RANDOM_STATE,
-        )
-        var_unit = _criterion_variance(fm_unit, k_eff_unit, IK_RANDOM_STATE)
-        knn_unit = _criterion_knn_overlap(
-            fm_unit,
-            k_eff_unit,
-            IK_ANALYZE_EMBEDDING_KNN_SAMPLE_SIZE,
-            IK_ANALYZE_EMBEDDING_KNN_NEIGHBORS,
-            IK_RANDOM_STATE,
-        )
-        accounts_block = _build_entity_block(
-            n_total=df["destino"].nunique(dropna=False),
-            n_included=len(ids_acc),
-            n_excluded=len(excl_acc),
-            var=var_acc,
-            knn=knn_acc,
-        )
-        units_block = _build_entity_block(
-            n_total=df["area_depto"].nunique(dropna=False),
-            n_included=len(ids_unit),
-            n_excluded=len(excl_unit),
-            var=var_unit,
-            knn=knn_unit,
-        )
-        elbow_acc = accounts_block["elbow_consensus"]
-        elbow_unit = units_block["elbow_consensus"]
-        if elbow_acc is None or elbow_unit is None:
-            raise ValueError("Nao foi possivel determinar elbow de contas e areas")
-        recommended_k = int(max(int(elbow_acc), int(elbow_unit)))
-        rec_cum_acc = _get_metric_at_k(accounts_block["criterion_variance"], "cumvar", recommended_k)
-        rec_ov_acc = _get_metric_at_k(accounts_block["criterion_knn_overlap"], "overlap_at_10", recommended_k)
-        rec_cum_unit = _get_metric_at_k(units_block["criterion_variance"], "cumvar", recommended_k)
-        rec_ov_unit = _get_metric_at_k(units_block["criterion_knn_overlap"], "overlap_at_10", recommended_k)
-        acceptance_criteria_met = bool(
-            (rec_cum_acc is not None and rec_ov_acc is not None and rec_cum_acc >= 0.55 and rec_ov_acc >= 0.40)
-            and (rec_cum_unit is not None and rec_ov_unit is not None and rec_cum_unit >= 0.55 and rec_ov_unit >= 0.40)
-        )
-        if rec_cum_acc is not None and rec_cum_acc < 0.55:
-            print(f"WARNING: contas cumvar abaixo do limiar no k recomendado ({recommended_k}): {rec_cum_acc:.4f}")
-        if rec_ov_acc is not None and rec_ov_acc < 0.40:
-            print(f"WARNING: contas overlap@10 abaixo do limiar no k recomendado ({recommended_k}): {rec_ov_acc:.4f}")
-        if rec_cum_unit is not None and rec_cum_unit < 0.55:
-            print(f"WARNING: areas cumvar abaixo do limiar no k recomendado ({recommended_k}): {rec_cum_unit:.4f}")
-        if rec_ov_unit is not None and rec_ov_unit < 0.40:
-            print(f"WARNING: areas overlap@10 abaixo do limiar no k recomendado ({recommended_k}): {rec_ov_unit:.4f}")
-        step_end = datetime.now()
-        log_execution_event(
-            logger,
-            executed_file=__file__,
-            process_step=f"3/{total_steps} - calcular criterios e recomendacao",
-            start_time=step_start,
-            end_time=step_end,
-            result=f"k_recomendado={recommended_k}; acceptance_criteria_met={acceptance_criteria_met}",
-        )
-        pbar.update(1)
+        with pipeline_step(logger, __file__, pbar, 3, total_steps, "calcular criterios e recomendacao") as ctx:
+            var_acc = _criterion_variance(fm_account, k_eff_acc, IK_RANDOM_STATE)
+            knn_acc = _criterion_knn_overlap(
+                fm_account,
+                k_eff_acc,
+                IK_ANALYZE_EMBEDDING_KNN_SAMPLE_SIZE,
+                IK_ANALYZE_EMBEDDING_KNN_NEIGHBORS,
+                IK_RANDOM_STATE,
+            )
+            var_unit = _criterion_variance(fm_unit, k_eff_unit, IK_RANDOM_STATE)
+            knn_unit = _criterion_knn_overlap(
+                fm_unit,
+                k_eff_unit,
+                IK_ANALYZE_EMBEDDING_KNN_SAMPLE_SIZE,
+                IK_ANALYZE_EMBEDDING_KNN_NEIGHBORS,
+                IK_RANDOM_STATE,
+            )
+            accounts_block = _build_entity_block(
+                n_total=df["destino"].nunique(dropna=False),
+                n_included=len(ids_acc),
+                n_excluded=len(excl_acc),
+                var=var_acc,
+                knn=knn_acc,
+            )
+            units_block = _build_entity_block(
+                n_total=df["area_depto"].nunique(dropna=False),
+                n_included=len(ids_unit),
+                n_excluded=len(excl_unit),
+                var=var_unit,
+                knn=knn_unit,
+            )
+            elbow_acc = accounts_block["elbow_consensus"]
+            elbow_unit = units_block["elbow_consensus"]
+            if elbow_acc is None or elbow_unit is None:
+                raise ValueError("Nao foi possivel determinar elbow de contas e areas")
+            recommended_k = int(max(int(elbow_acc), int(elbow_unit)))
+            rec_cum_acc = _get_metric_at_k(accounts_block["criterion_variance"], "cumvar", recommended_k)
+            rec_ov_acc = _get_metric_at_k(accounts_block["criterion_knn_overlap"], "overlap_at_10", recommended_k)
+            rec_cum_unit = _get_metric_at_k(units_block["criterion_variance"], "cumvar", recommended_k)
+            rec_ov_unit = _get_metric_at_k(units_block["criterion_knn_overlap"], "overlap_at_10", recommended_k)
+            acceptance_criteria_met = bool(
+                (rec_cum_acc is not None and rec_ov_acc is not None and rec_cum_acc >= 0.55 and rec_ov_acc >= 0.40)
+                and (rec_cum_unit is not None and rec_ov_unit is not None and rec_cum_unit >= 0.55 and rec_ov_unit >= 0.40)
+            )
+            if rec_cum_acc is not None and rec_cum_acc < 0.55:
+                print(f"WARNING: contas cumvar abaixo do limiar no k recomendado ({recommended_k}): {rec_cum_acc:.4f}")
+            if rec_ov_acc is not None and rec_ov_acc < 0.40:
+                print(f"WARNING: contas overlap@10 abaixo do limiar no k recomendado ({recommended_k}): {rec_ov_acc:.4f}")
+            if rec_cum_unit is not None and rec_cum_unit < 0.55:
+                print(f"WARNING: areas cumvar abaixo do limiar no k recomendado ({recommended_k}): {rec_cum_unit:.4f}")
+            if rec_ov_unit is not None and rec_ov_unit < 0.40:
+                print(f"WARNING: areas overlap@10 abaixo do limiar no k recomendado ({recommended_k}): {rec_ov_unit:.4f}")
+            ctx.result = f"k_recomendado={recommended_k}; acceptance_criteria_met={acceptance_criteria_met}"
 
-        step_start = datetime.now()
-        deg_acc = int(sum(1 for _, _, ref_side in partitions_account if int(ref_side) == -1))
-        deg_unit = int(sum(1 for _, _, ref_side in partitions_unit if int(ref_side) == -1))
-        analysis = {
-            "generated_at": datetime.now().isoformat(timespec="seconds"),
-            "painel_train_path": str(PANEL_TRAIN_PATH),
-            "n_lancamentos_treino": int(len(df)),
-            "params": {
-                "ik_n_estimators": IK_N_ESTIMATORS,
-                "ik_psi": IK_PSI,
-                "ik_psi_selected_accounts": psi_acc,
-                "ik_psi_selected_units": psi_unit,
-                "ik_random_state": IK_RANDOM_STATE,
-                "ik_min_lancamentos": IK_MIN_LANCAMENTOS,
-                "knn_sample_size": IK_ANALYZE_EMBEDDING_KNN_SAMPLE_SIZE,
-                "knn_neighbors": IK_ANALYZE_EMBEDDING_KNN_NEIGHBORS,
-                "k_candidates": IK_ANALYZE_EMBEDDING_K_CANDIDATES,
-            },
-            "accounts": {
-                **accounts_block,
-                "k_candidates_effective": k_eff_acc,
-                "n_partitions_degenerate": deg_acc,
-                "fraction_degenerate": round(float(deg_acc) / float(IK_N_ESTIMATORS), 4),
-                "psi_tuning": tune_acc,
-            },
-            "units": {
-                **units_block,
-                "k_candidates_effective": k_eff_unit,
-                "n_partitions_degenerate": deg_unit,
-                "fraction_degenerate": round(float(deg_unit) / float(IK_N_ESTIMATORS), 4),
-                "psi_tuning": tune_unit,
-            },
-            "recommendation": {
-                "accounts_elbow_consensus": int(elbow_acc),
-                "units_elbow_consensus": int(elbow_unit),
-                "ik_embedding_dim_suggested": int(recommended_k),
-                "rule_used": "max(account_elbow_consensus, unit_elbow_consensus)",
-                "rationale": (
-                    f"Elbow contas={elbow_acc}; areas={elbow_unit}. "
-                    f"Regra conservadora global=max -> {recommended_k}."
-                ),
-                "acceptance_criteria_met": acceptance_criteria_met,
-            },
-        }
-        step_end = datetime.now()
-        log_execution_event(
-            logger,
-            executed_file=__file__,
-            process_step=f"4/{total_steps} - montar payload da analise",
-            start_time=step_start,
-            end_time=step_end,
-            result="payload_montado",
-        )
-        pbar.update(1)
+        with pipeline_step(logger, __file__, pbar, 4, total_steps, "montar payload da analise") as ctx:
+            deg_acc = int(sum(1 for _, _, ref_side in partitions_account if int(ref_side) == -1))
+            deg_unit = int(sum(1 for _, _, ref_side in partitions_unit if int(ref_side) == -1))
+            analysis = {
+                "generated_at": datetime.now().isoformat(timespec="seconds"),
+                "painel_train_path": str(PANEL_TRAIN_PATH),
+                "n_lancamentos_treino": int(len(df)),
+                "params": {
+                    "ik_n_estimators": IK_N_ESTIMATORS,
+                    "ik_psi": IK_PSI,
+                    "ik_psi_selected_accounts": psi_acc,
+                    "ik_psi_selected_units": psi_unit,
+                    "ik_random_state": IK_RANDOM_STATE,
+                    "ik_min_lancamentos": IK_MIN_LANCAMENTOS,
+                    "knn_sample_size": IK_ANALYZE_EMBEDDING_KNN_SAMPLE_SIZE,
+                    "knn_neighbors": IK_ANALYZE_EMBEDDING_KNN_NEIGHBORS,
+                    "k_candidates": IK_ANALYZE_EMBEDDING_K_CANDIDATES,
+                },
+                "accounts": {
+                    **accounts_block,
+                    "k_candidates_effective": k_eff_acc,
+                    "n_partitions_degenerate": deg_acc,
+                    "fraction_degenerate": round(float(deg_acc) / float(IK_N_ESTIMATORS), 4),
+                    "psi_tuning": tune_acc,
+                },
+                "units": {
+                    **units_block,
+                    "k_candidates_effective": k_eff_unit,
+                    "n_partitions_degenerate": deg_unit,
+                    "fraction_degenerate": round(float(deg_unit) / float(IK_N_ESTIMATORS), 4),
+                    "psi_tuning": tune_unit,
+                },
+                "recommendation": {
+                    "accounts_elbow_consensus": int(elbow_acc),
+                    "units_elbow_consensus": int(elbow_unit),
+                    "ik_embedding_dim_suggested": int(recommended_k),
+                    "rule_used": "max(account_elbow_consensus, unit_elbow_consensus)",
+                    "rationale": (
+                        f"Elbow contas={elbow_acc}; areas={elbow_unit}. "
+                        f"Regra conservadora global=max -> {recommended_k}."
+                    ),
+                    "acceptance_criteria_met": acceptance_criteria_met,
+                },
+            }
+            ctx.result = "payload_montado"
 
-        step_start = datetime.now()
-        analysis_json = _save_analysis_json(analysis, timestamp)
-        html_report = _generate_html_report(analysis, timestamp)
-        decisions_template = _save_decisions_template(analysis, timestamp)
-        step_end = datetime.now()
-        log_execution_event(
-            logger,
-            executed_file=__file__,
-            process_step=f"5/{total_steps} - salvar artefatos",
-            start_time=step_start,
-            end_time=step_end,
-            result="json_html_template_salvos",
-        )
-        pbar.update(1)
+        with pipeline_step(logger, __file__, pbar, 5, total_steps, "salvar artefatos") as ctx:
+            analysis_json = _save_analysis_json(analysis, timestamp)
+            html_report = _generate_html_report(analysis, timestamp)
+            decisions_template = _save_decisions_template(analysis, timestamp)
+            ctx.result = "json_html_template_salvos"
 
     print(f"\nRecomendacao: EMBEDDING_DIM_IK = {recommended_k}")
     print(f"JSON: {analysis_json}")
@@ -241,29 +197,18 @@ def main() -> None:
 
     
 def _load_panel(path: Path) -> pd.DataFrame:
-    """Carrega o painel de treino utilizado para gerar embeddings IK."""
-    if not path.exists():
-        raise FileNotFoundError(f"Arquivo nao encontrado: {path}")
-    return pd.read_parquet(path)
+    """Carrega o painel de treino com schema canônico aplicado."""
+    return _schema_load_panel(path)
 
 
 def _prepare_reference_keys(df: pd.DataFrame) -> pd.DataFrame:
-    """Normaliza chaves e colunas de referencia para uso consistente no pipeline."""
+    """Valida colunas obrigatórias e deriva features ausentes. Schema já aplicado via _load_panel."""
     out = df.copy()
     if "destino" not in out.columns:
         raise KeyError("Coluna destino obrigatoria para analise de embedding")
-    out["destino"] = out["destino"].astype(object)
-    out["destino"] = out["destino"].where(out["destino"].notna(), "AUTO")
-    out["destino"] = out["destino"].astype(str).str.strip().replace("", "AUTO")
-    out["area_depto"] = out["area_depto"].astype(object)
-    out["area_depto"] = out["area_depto"].where(out["area_depto"].notna(), "AUTO")
-    out["area_depto"] = out["area_depto"].astype(str).str.strip().replace("", "AUTO")
 
     if "mont_mi_z" not in out.columns and "mont_mi_wz" in out.columns:
         out["mont_mi_z"] = pd.to_numeric(out["mont_mi_wz"], errors="coerce")
-
-    if "data_lancto" in out.columns:
-        out["data_lancto"] = pd.to_datetime(out["data_lancto"], errors="coerce")
 
     if "sin_data" not in out.columns or "cos_data" not in out.columns:
         if "data_lancto" not in out.columns:
@@ -290,14 +235,12 @@ def _prepare_reference_keys(df: pd.DataFrame) -> pd.DataFrame:
             out.loc[ref.index, "e_primeiro"] = prev_date.isna().astype(np.int8)
 
     if "log1p_var_median_3m" not in out.columns:
-        # Fallback conservador para analise exploratoria quando painel nao traz a feature pronta.
         out["log1p_var_median_3m"] = 0.0
         print("WARNING: log1p_var_median_3m ausente; usando fallback constante 0.0")
 
     for col in IK_ANALYZE_EMBEDDING_SCALAR_FEATURES:
         if col not in out.columns:
             raise KeyError(f"Coluna obrigatoria ausente apos preparo: {col}")
-        out[col] = pd.to_numeric(out[col], errors="coerce")
 
     return out
 

@@ -1670,25 +1670,25 @@ def _train_model(
 				if pt_replaced and not meta_replaced and CHECKPOINT_PATH.exists() and not temp_checkpoint_path.exists():
 					try:
 						os.replace(CHECKPOINT_PATH, temp_checkpoint_path)
-					except OSError:
-						pass
+					except OSError as rollback_exc:
+						logger.warning("Falha ao reverter .pt no rollback do checkpoint: %s", rollback_exc)
 
 				if meta_replaced and not pt_replaced and CHECKPOINT_META_PATH.exists() and not temp_checkpoint_meta_path.exists():
 					try:
 						os.replace(CHECKPOINT_META_PATH, temp_checkpoint_meta_path)
-					except OSError:
-						pass
+					except OSError as rollback_exc:
+						logger.warning("Falha ao reverter .meta no rollback do checkpoint: %s", rollback_exc)
 
 				if had_checkpoint_backup and checkpoint_backup_path.exists() and not CHECKPOINT_PATH.exists():
 					try:
 						os.replace(checkpoint_backup_path, CHECKPOINT_PATH)
-					except OSError:
-						pass
+					except OSError as rollback_exc:
+						logger.warning("Falha ao restaurar backup do checkpoint .pt: %s", rollback_exc)
 				if had_checkpoint_meta_backup and checkpoint_meta_backup_path.exists() and not CHECKPOINT_META_PATH.exists():
 					try:
 						os.replace(checkpoint_meta_backup_path, CHECKPOINT_META_PATH)
-					except OSError:
-						pass
+					except OSError as rollback_exc:
+						logger.warning("Falha ao restaurar backup do checkpoint .meta: %s", rollback_exc)
 
 				logger.debug("PermissionError ao salvar checkpoint (tentativa %d/5): %s", attempt + 1, exc)
 				time.sleep(0.2 * float(attempt + 1))

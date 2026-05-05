@@ -11,10 +11,10 @@ from helpers import get_general_logger, _format_brl_series
 from outcome_reader import (
     ENSEMBLE_MODELS,
     OUTPUT_DIR,
-    _find_latest_model_output,
-    _load_output_rows_and_no_doc_counts,
-    _load_score_baseline,
-    _sorted_models_by_source_file,
+    find_latest_model_output,
+    load_output_rows_and_no_doc_counts,
+    load_score_baseline,
+    sorted_models_by_source_file,
 )
 
 _CONFIG_MODEL_CONST: dict[str, str | None] = {
@@ -66,13 +66,13 @@ def main() -> None:
     args = parser.parse_args()
 
     # ── Baseline ────────────────────────────────────────────────────────────────
-    total_score_rows, no_doc_total_counts, _score_df = _load_score_baseline()
+    total_score_rows, no_doc_total_counts, _score_df = load_score_baseline()
     total_unique_no_doc = int(len(no_doc_total_counts))
 
     # ── Config ──────────────────────────────────────────────────────────────────
     config_contamination = _load_config_contamination()
 
-    models = _sorted_models_by_source_file(ENSEMBLE_MODELS)
+    models = sorted_models_by_source_file(ENSEMBLE_MODELS)
     coverage_by_model = pd.Series(0, index=no_doc_total_counts.index, dtype="int16")
     atypical_vote_by_model: dict[str, pd.Series] = {}
     raw: list[dict[str, Any]] = []
@@ -82,8 +82,8 @@ def main() -> None:
     # ── 1a passagem: estatisticas por modelo + cobertura acumulada por voto ─────
     for spec in models:
         try:
-            output_path = _find_latest_model_output(spec.model_name)
-            atypical_rows, model_no_doc_counts, _ = _load_output_rows_and_no_doc_counts(output_path)
+            output_path = find_latest_model_output(spec.model_name)
+            atypical_rows, model_no_doc_counts, _ = load_output_rows_and_no_doc_counts(output_path)
         except FileNotFoundError:
             output_path = None
             atypical_rows = 0

@@ -25,6 +25,7 @@ from scipy.ndimage import gaussian_filter1d
 from tqdm import tqdm
 
 from helpers import get_general_logger, log_execution_event
+from schema import SCALAR_FEATURES, load_panel as _schema_load_panel, normalize_str_col, to_float32_array
 
 from config import (
 	AUTO_TOKEN,
@@ -93,16 +94,6 @@ MODEL_GROUP_ORDER: list[tuple[str, list[str], int]] = [
 	("A", sorted(GROUP_A_MODELS), 3),
 	("B", sorted(GROUP_B_MODELS), 1),
 	("C", sorted(GROUP_C_MODELS), 2),
-]
-
-SCALAR_FEATURES = [
-	"mont_mi_z",
-	"tipo_doc_hot",
-	"sin_data",
-	"cos_data",
-	"dias_ultimo",
-	"e_primeiro",
-	"log1p_var_median_3m",
 ]
 
 CONTAMINATION_CURRENT = {
@@ -727,23 +718,8 @@ def _ordered_model_names() -> list[str]:
 
 
 def _to_float32_feature(series: pd.Series, fill_value: float) -> np.ndarray:
-	"""Converte serie para `np.ndarray` `float32` substituindo NaN/inf por `fill_value`.
-
-	Coerce numerico via `pd.to_numeric(errors='coerce')`, depois aplica
-	`np.nan_to_num` para normalizar NaN, +inf e -inf no mesmo `fill_value`.
-	O downcast para `float32` reduz pela metade o uso de memoria das matrizes
-	de feature passadas aos modelos PyOD.
-
-	Args:
-		series: Serie pandas com valores numericos ou textuais.
-		fill_value: Valor de substituicao para nulos/infinitos.
-
-	Returns:
-		Array `float32` 1D com mesmo comprimento da serie.
-	"""
-	values = pd.to_numeric(series, errors="coerce").to_numpy(dtype=np.float64, copy=False)
-	values = np.nan_to_num(values, nan=fill_value, posinf=fill_value, neginf=fill_value)
-	return values.astype(np.float32, copy=False)
+	"""Executa to float32 feature."""
+	return to_float32_array(series, fill_value)
 
 
 def _normalize_category(value: Any, fill_auto: bool) -> str:
@@ -770,7 +746,7 @@ def _normalize_category(value: Any, fill_auto: bool) -> str:
 
 
 def _prepare_reference_keys(df: pd.DataFrame) -> pd.DataFrame:
-	"""Prepara reference keys."""
+	"""Valida colunas obrigatórias e garante fallback de id. Schema já aplicado via _load_panel."""
 	out = df.copy()
 	if "destino" in out.columns:
 		out["destino"] = out["destino"].astype(str)
@@ -779,10 +755,8 @@ def _prepare_reference_keys(df: pd.DataFrame) -> pd.DataFrame:
 	out["area_depto"] = out["area_depto"].map(lambda x: _normalize_category(x, fill_auto=True)).astype(str)
 	if "data_lancto" in out.columns:
 		out["data_lancto"] = pd.to_datetime(out["data_lancto"], errors="coerce")
-
 	if "id" not in out.columns:
 		out["id"] = out.index.astype(str)
-
 	return out
 
 
@@ -1037,9 +1011,8 @@ def _validate_inputs() -> None:
 
 
 def _load_panel(path: Path) -> pd.DataFrame:
-	"""Carrega panel."""
-	table = pq.read_table(path)
-	return table.to_pandas(types_mapper=pd.ArrowDtype)
+	"""Carrega panel com schema canônico aplicado."""
+	return _schema_load_panel(path)
 
 
 def _load_model_payload(path: Path) -> dict[str, Any]:

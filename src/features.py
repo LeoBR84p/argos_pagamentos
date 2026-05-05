@@ -1,5 +1,4 @@
 ﻿import json
-from datetime import datetime
 from pathlib import Path
 
 import numpy as np
@@ -20,8 +19,9 @@ from config import (
     VAL_TO_TRAIN_RATIO,
     WINSOR_CLIP,
 )
-from helpers import get_general_logger, log_execution_event
+from helpers import get_general_logger, log_execution_event, pipeline_step
 from paths import BASE_USERS, DICT_IQR_PATH, PANEL_SCORE_PATH, PANEL_TEST_PATH, PANEL_TRAIN_PATH, PROCESSED_DIR, RAW_PAYMENTS_PATH, RULER_PATH
+from schema import apply_panel_schema, normalize_str_col
 
 TRAIN_COLS = [
     "id", "emp", "destino", "data_lancto", "no_doc", "mont_mi_w", "mont_mi_wz",
@@ -37,11 +37,6 @@ FIT_COLS = [
 
 LOGGER = get_general_logger(__file__)
 
-FLOAT32_COLS = {"tipo_doc_hot", "sin_data", "cos_data", "dias_ultimo", "e_primeiro"}
-FLOAT64_COLS = {"mont_mi", "mont_mi_z", "mont_mi_w", "mont_mi_wz", "log1p_var_median_3m"}
-CATEGORY_COLS = {"emp", "tipo_doc", "area_depto", "destino"}
-STRING_COLS = {"id", "no_doc"}
-
 
 def _resolve_source_path() -> Path:
     """Retorna o caminho da base consolidada de pagamentos (base_pagamentos_raw.parquet)."""
@@ -54,80 +49,32 @@ def _resolve_source_path() -> Path:
 
 def main() -> None:
     """Executa o fluxo principal deste modulo."""
-    logger = get_general_logger(__file__)
+    logger = LOGGER
     total_steps = 5
     source_path = _resolve_source_path()
     logger.info("Lendo base de entrada: %s", source_path)
     with tqdm(total=total_steps, desc="Pipeline features", unit="etapa") as pbar:
-        step_start = datetime.now()
-        df = load_data(source_path)
-        users_df = _load_base_users(BASE_USERS)
-        df = _attach_area_depto_from_users(df, users_df)
-        step_end = datetime.now()
-        log_execution_event(
-            logger,
-            executed_file=__file__,
-            process_step=f"1/{total_steps} - carregar base",
-            start_time=step_start,
-            end_time=step_end,
-            result=f"registros_lidos={len(df)}",
-        )
-        pbar.set_postfix_str(f"base={len(df):,} linhas")
-        pbar.update(1)
+        with pipeline_step(logger, __file__, pbar, 1, total_steps, "carregar base") as ctx:
+            df = load_data(source_path)
+            users_df = _load_base_users(BASE_USERS)
+            df = _attach_area_depto_from_users(df, users_df)
+            ctx.result = f"registros_lidos={len(df)}"
 
-        step_start = datetime.now()
-        dias_lookup = _build_days_since_last_lookup(df)
-        step_end = datetime.now()
-        log_execution_event(
-            logger,
-            executed_file=__file__,
-            process_step=f"2/{total_steps} - construir lookup dias_ultimo",
-            start_time=step_start,
-            end_time=step_end,
-            result=f"registros_lookup={len(dias_lookup)}",
-        )
-        pbar.set_postfix_str("lookup dias_ultimo")
-        pbar.update(1)
+        with pipeline_step(logger, __file__, pbar, 2, total_steps, "construir lookup dias_ultimo") as ctx:
+            dias_lookup = _build_days_since_last_lookup(df)
+            ctx.result = f"registros_lookup={len(dias_lookup)}"
 
-        step_start = datetime.now()
-        var_3m_lookup = _build_log1p_var_median_3m_lookup(df)
-        step_end = datetime.now()
-        log_execution_event(
-            logger,
-            executed_file=__file__,
-            process_step=f"3/{total_steps} - construir lookup log1p_var_median_3m",
-            start_time=step_start,
-            end_time=step_end,
-            result=f"registros_lookup={len(var_3m_lookup)}",
-        )
-        pbar.set_postfix_str("lookup log1p_var_median_3m")
-        pbar.update(1)
+        with pipeline_step(logger, __file__, pbar, 3, total_steps, "construir lookup log1p_var_median_3m") as ctx:
+            var_3m_lookup = _build_log1p_var_median_3m_lookup(df)
+            ctx.result = f"registros_lookup={len(var_3m_lookup)}"
 
-        step_start = datetime.now()
-        train_path = build_train(df, dias_lookup, var_3m_lookup)
-        step_end = datetime.now()
-        log_execution_event(
-            logger,
-            executed_file=__file__,
-            process_step=f"4/{total_steps} - gerar train e test",
-            start_time=step_start,
-            end_time=step_end,
-            result=f"train_parquet={PANEL_TRAIN_PATH.exists()}; test_parquet={PANEL_TEST_PATH.exists()}",
-        )
-        pbar.update(1)
+        with pipeline_step(logger, __file__, pbar, 4, total_steps, "gerar train e test") as ctx:
+            train_path = build_train(df, dias_lookup, var_3m_lookup)
+            ctx.result = f"train_parquet={PANEL_TRAIN_PATH.exists()}; test_parquet={PANEL_TEST_PATH.exists()}"
 
-        step_start = datetime.now()
-        score_path = build_score(df, dias_lookup, var_3m_lookup)
-        step_end = datetime.now()
-        log_execution_event(
-            logger,
-            executed_file=__file__,
-            process_step=f"5/{total_steps} - gerar score",
-            start_time=step_start,
-            end_time=step_end,
-            result=f"score_parquet={PANEL_SCORE_PATH.exists()}",
-        )
-        pbar.update(1)
+        with pipeline_step(logger, __file__, pbar, 5, total_steps, "gerar score") as ctx:
+            score_path = build_score(df, dias_lookup, var_3m_lookup)
+            ctx.result = f"score_parquet={PANEL_SCORE_PATH.exists()}"
 
     print("Pipeline de features concluído.")
     print(f"Train/Test gerado a partir de: {train_path}")
@@ -415,11 +362,7 @@ def _add_cyclical_date(df: pd.DataFrame) -> pd.DataFrame:
 
 def _fill_area_depto(df: pd.DataFrame) -> pd.DataFrame:
     """Substitui area_depto vazio ou string vazia por 'AUTO', tratando como categoria legítima."""
-    col = df["area_depto"].astype(object)  # garante tipo object para comparação
-    df["area_depto"] = col.where(
-        col.notna() & (col.str.strip() != ""),
-        other="AUTO",
-    )
+    df["area_depto"] = normalize_str_col(df["area_depto"])
     return df
 
 
@@ -480,24 +423,7 @@ def _add_winsorized_column(
 
 def _apply_output_dtypes(df: pd.DataFrame) -> pd.DataFrame:
     """Força tipagem final dos painéis antes da serialização parquet."""
-    out = df.copy()
-    if "data_lancto" in out.columns:
-        out["data_lancto"] = pd.to_datetime(out["data_lancto"], errors="coerce").astype("datetime64[ms]")
-
-    for col in STRING_COLS.intersection(out.columns):
-        out[col] = out[col].astype("string")
-
-    for col in CATEGORY_COLS.intersection(out.columns):
-        out[col] = out[col].astype("string")
-        out[col] = out[col].fillna("AUTO").astype("category")
-
-    for col in FLOAT32_COLS.intersection(out.columns):
-        out[col] = pd.to_numeric(out[col], errors="coerce").astype("float32")
-
-    for col in FLOAT64_COLS.intersection(out.columns):
-        out[col] = pd.to_numeric(out[col], errors="coerce").astype("float64")
-
-    return out
+    return apply_panel_schema(df)
 
 
 def build_train(df: pd.DataFrame, dias_lookup: pd.DataFrame, var_3m_lookup: pd.DataFrame) -> Path:
