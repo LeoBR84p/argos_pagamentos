@@ -15,7 +15,6 @@ import pywintypes
 import win32com.client
 from tqdm import tqdm
 
-from config import END_SCORE, START_TRAIN
 from helpers import get_general_logger, log_execution_event, ensure_project_dirs
 from paths import BASE_BP_PATH, INPUT_DIR, PROCESSED_DIR, RAW_PAYMENTS_PATH
 
