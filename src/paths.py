@@ -39,6 +39,10 @@ DICT_UNIT_AUTOENCODER_PATH = MODEL_ARTIFACTS_DIR / "dict_unit_autoencoder.json"
 DICT_ACCOUNT_TCN_AUTOENCODER_PATH = MODEL_ARTIFACTS_DIR / "dict_account_tcnautoencoder.json"
 DICT_UNIT_TCN_AUTOENCODER_PATH = MODEL_ARTIFACTS_DIR / "dict_unit_tcnautoencoder.json"
 
+# IK embedding dictionaries (usados por isoforest, eif, lof, knn, etc.)
+DICT_ACCOUNT_IK_PATH = MODEL_ARTIFACTS_DIR / "dict_account_ik.json"
+DICT_UNIT_IK_PATH = MODEL_ARTIFACTS_DIR / "dict_unit_ik.json"
+
 # Backward-compatible aliases (pointing to autoencoder dictionaries)
 DICT_ACCOUNT_PATH = DICT_ACCOUNT_AUTOENCODER_PATH
 DICT_UNIT_PATH = DICT_UNIT_AUTOENCODER_PATH

@@ -49,8 +49,8 @@ from paths import (
     ANALYZE_DIR,
 	BENFORDREGRESSION_MODEL_PATH,
 	COPOD_MODEL_PATH,
-	DICT_ACCOUNT_AUTOENCODER_PATH,
-	DICT_UNIT_AUTOENCODER_PATH,
+	DICT_ACCOUNT_IK_PATH,
+	DICT_UNIT_IK_PATH,
 	ECOD_MODEL_PATH,
 	EIF_MODEL_PATH,
 	FABOD_MODEL_PATH,
@@ -154,8 +154,8 @@ def main(logger: Any | None = None) -> None:
 		)
 
 		step_start = datetime.now()
-		account_dict = _load_embedding_dict(DICT_ACCOUNT_AUTOENCODER_PATH, target_dim=int(EMBEDDING_DIM_IK))
-		unit_dict = _load_embedding_dict(DICT_UNIT_AUTOENCODER_PATH, target_dim=int(EMBEDDING_DIM_IK))
+		account_dict = _load_embedding_dict(DICT_ACCOUNT_IK_PATH, target_dim=int(EMBEDDING_DIM_IK))
+		unit_dict = _load_embedding_dict(DICT_UNIT_IK_PATH, target_dim=int(EMBEDDING_DIM_IK))
 		pbar.set_postfix_str(
 			f"embeddings conta={account_dict['embedding_dim']}, area={unit_dict['embedding_dim']}"
 		)
@@ -277,13 +277,13 @@ def _cache_key_inputs() -> str:
 	"""Executa cache key inputs."""
 	parts: list[str] = [
 		str(PANEL_SCORE_PATH.resolve()),
-		str(DICT_ACCOUNT_AUTOENCODER_PATH.resolve()),
-		str(DICT_UNIT_AUTOENCODER_PATH.resolve()),
+		str(DICT_ACCOUNT_IK_PATH.resolve()),
+		str(DICT_UNIT_IK_PATH.resolve()),
 		f"feature_abs_clip={FEATURE_ABS_CLIP}",
 		f"EMBEDDING_DIM_IK={int(EMBEDDING_DIM_IK)}",
 		"matrix_cache_schema=v1",
 	]
-	for path in (PANEL_SCORE_PATH, DICT_ACCOUNT_AUTOENCODER_PATH, DICT_UNIT_AUTOENCODER_PATH):
+	for path in (PANEL_SCORE_PATH, DICT_ACCOUNT_IK_PATH, DICT_UNIT_IK_PATH):
 		st = path.stat()
 		parts.append(f"{path.name}:{st.st_size}:{st.st_mtime_ns}")
 	return "|".join(parts)
@@ -997,10 +997,10 @@ def _validate_inputs() -> None:
 	missing: list[str] = []
 	if not PANEL_SCORE_PATH.exists():
 		missing.append(str(PANEL_SCORE_PATH))
-	if not DICT_ACCOUNT_AUTOENCODER_PATH.exists():
-		missing.append(str(DICT_ACCOUNT_AUTOENCODER_PATH))
-	if not DICT_UNIT_AUTOENCODER_PATH.exists():
-		missing.append(str(DICT_UNIT_AUTOENCODER_PATH))
+	if not DICT_ACCOUNT_IK_PATH.exists():
+		missing.append(str(DICT_ACCOUNT_IK_PATH))
+	if not DICT_UNIT_IK_PATH.exists():
+		missing.append(str(DICT_UNIT_IK_PATH))
 	for model_name, model_path in MODEL_PATHS.items():
 		if not model_path.exists():
 			missing.append(f"{model_name}: {model_path}")
