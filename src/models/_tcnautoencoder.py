@@ -29,7 +29,7 @@ from torch.optim.lr_scheduler import ReduceLROnPlateau
 from torch.utils.data import DataLoader, Dataset
 from tqdm import tqdm
 
-from config import AUTO_TOKEN, EMBEDDING_DIM, FEATURE_ABS_CLIP, OOV_TOKEN, TCN_AUTOENCODER_CONFIG
+from config import AUTO_TOKEN, EMBEDDING_DIM_IK, FEATURE_ABS_CLIP, OOV_TOKEN, TCN_AUTOENCODER_CONFIG
 from helpers import get_drift_logger, get_general_logger, log_drift_event, log_execution_event, _format_brl_series
 from paths import (
 	DICT_ACCOUNT_TCN_AUTOENCODER_PATH,
@@ -201,7 +201,7 @@ class TcnAutoencoder(nn.Module):
 	) -> None:
 		super().__init__()
 		self.scalar_dim = int(scalar_dim)
-		self.embedding_dim = int(EMBEDDING_DIM)
+		self.embedding_dim = int(EMBEDDING_DIM_IK)
 		self.account_embedding = nn.Embedding(account_vocab_size, self.embedding_dim)
 		self.unit_embedding = nn.Embedding(unit_vocab_size, self.embedding_dim)
 		self.input_dim = self.scalar_dim + (2 * self.embedding_dim)
@@ -460,7 +460,7 @@ def _compute_data_fingerprint(cfg: Any) -> str:
 		stat = path.stat()
 		parts.append(f"{path.name}:{stat.st_mtime_ns}:{stat.st_size}")
 	parts.append(f"sequence_length:{cfg.sequence_length}")
-	parts.append(f"embedding_dim:{EMBEDDING_DIM}")
+	parts.append(f"embedding_dim:{EMBEDDING_DIM_IK}")
 	temporal_strategy = _resolve_temporal_strategy(cfg)
 	parts.append(f"temporal_strategy:{temporal_strategy}")
 	parts.append(f"set_pooling:{_resolve_set_pooling(cfg)}")
