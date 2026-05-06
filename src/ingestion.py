@@ -14,7 +14,7 @@ from tqdm import tqdm
 
 from config import VARIANTE, DATA_DE, DATA_ATE
 from helpers import get_general_logger, log_pipeline_step, ensure_project_dirs
-from paths import MODEL_ARTIFACTS_DIR, LOG_DIR, INPUT_DIR, BASE_USERS, PROCESSED_DIR, OUTPUT_DIR, ANALYZE_DIR, TESTS_DIR, ETL_PATH
+from paths import MODEL_ARTIFACTS_DIR, LOG_DIR, INPUT_DIR, PROCESSED_DIR, OUTPUT_DIR, ANALYZE_DIR, TESTS_DIR, ETL_PATH, RAW_PAYMENTS_PATH
 
 COL_MAP: dict[str, str] = {
     "Empr": "emp",
@@ -87,12 +87,30 @@ _OUTPUT_SCHEMA: pa.Schema = pa.schema(
     ]
 )
 
-_TOTAL_STEPS: int = 7
+_TOTAL_STEPS: int = 8
 
 
-def main() -> None:
-    """Extrai relatório FBL1N do SAP via GUI Scripting e salva como parquet."""
-    ensure_project_dirs(MODEL_ARTIFACTS_DIR, LOG_DIR, INPUT_DIR, BASE_USERS, PROCESSED_DIR, OUTPUT_DIR, ANALYZE_DIR, TESTS_DIR)
+def main(overwrite: bool = False) -> None:
+    """Extrai relatório FBL1N do SAP via GUI Scripting e consolida em base_pagamentos_raw.parquet.
+
+    Fluxo:
+        1. Conecta à sessão SAP ativa.
+        2. Abre FBL1N e carrega variante via diálogo.
+        3. Preenche datas e flags de seleção.
+        4. Executa o relatório.
+        5. Exporta como planilha XLSX.
+        6. Converte o XLSX para parquet (ETL_PATH).
+        7. Converte XLSX → parquet intermediário.
+        8. Consolida os registros em base_pagamentos_raw.parquet (zstd-15).
+
+    Args:
+        overwrite: Se True, registros com mesmo record_hash são substituídos (upsert).
+            Se False, apenas registros novos são inseridos.
+
+    Raises:
+        RuntimeError: Se não houver sessão SAP disponível.
+    """
+    ensure_project_dirs(MODEL_ARTIFACTS_DIR, LOG_DIR, INPUT_DIR, PROCESSED_DIR, OUTPUT_DIR, ANALYZE_DIR, TESTS_DIR)
     logger = get_general_logger(__file__)
 
     data_de_sap = datetime.strptime(DATA_DE, "%Y-%m-%d").strftime("%d.%m.%Y")
@@ -108,10 +126,33 @@ def main() -> None:
         _sap_fill_filters(session, data_de_sap, data_ate_sap, logger, pbar)
         _sap_execute_report(session, logger, pbar)
         _sap_export_xlsx(session, caminho_xlsx, logger, pbar)
-        _sap_convert_to_parquet(caminho_xlsx, caminho_parquet, logger, pbar)
+        table = _sap_convert_to_parquet(caminho_xlsx, caminho_parquet, logger, pbar)
 
-    print(f"XLSX salvo: {caminho_xlsx}")
-    print(f"Parquet salvo: {caminho_parquet}")
+        # consolidar na base acumulada
+        step_start = datetime.now()
+        added, updated = _merge_into_base(table, overwrite)
+        log_pipeline_step(
+            logger,
+            executed_file=__file__,
+            step_idx=8,
+            total_steps=_TOTAL_STEPS,
+            step_name="consolidar base",
+            step_start=step_start,
+            result=(
+                f"registros_adicionados={added}; registros_atualizados={updated}; "
+                f"base={RAW_PAYMENTS_PATH.name}; overwrite={overwrite}"
+            ),
+        )
+        pbar.set_postfix_str(f"base: +{added} ~{updated}")
+        pbar.update(1)
+
+    total_novos = table.num_rows
+    duplicatas_ignoradas = total_novos - added - updated
+    print(f"Base consolidada: {RAW_PAYMENTS_PATH}")
+    print(f"  Registros na extração : {total_novos:>10,}")
+    print(f"  + adicionados à base  : {added:>10,}")
+    print(f"  ~ atualizados (upsert): {updated:>10,}")
+    print(f"  = duplicatas ignoradas: {duplicatas_ignoradas:>10,}")
 
 
 def _sap_connect(logger: logging.Logger, pbar: tqdm) -> Any:
@@ -199,8 +240,12 @@ def _sap_export_xlsx(session: Any, caminho_xlsx: Path, logger: logging.Logger, p
     pbar.update(1)
 
 
-def _sap_convert_to_parquet(caminho_xlsx: Path, caminho_parquet: Path, logger: logging.Logger, pbar: tqdm) -> None:
-    """Lê o XLSX exportado, normaliza e escreve em parquet com compressão zstd nível 15."""
+def _sap_convert_to_parquet(caminho_xlsx: Path, caminho_parquet: Path, logger: logging.Logger, pbar: tqdm) -> pa.Table:
+    """Lê o XLSX exportado, normaliza e escreve em parquet com compressão zstd nível 15.
+
+    Returns:
+        Tabela PyArrow normalizada, para uso na consolidação em base_pagamentos_raw.parquet.
+    """
     step_start = datetime.now()
     df, read_stats = _read_sap_export(caminho_xlsx)
     df.columns = df.columns.str.strip()
@@ -243,6 +288,7 @@ def _sap_convert_to_parquet(caminho_xlsx: Path, caminho_parquet: Path, logger: l
     )
     pbar.set_postfix_str(f"linhas={len(df):,}")
     pbar.update(1)
+    return table
 
 
 def _build_record_hash(df: pd.DataFrame) -> pd.Series:
@@ -499,7 +545,7 @@ def _select_file_by_index(files: list[Path], label: str) -> Path:
 
 def _run_fix_mode() -> None:
     """Executa o modo interativo de correcao e consolidacao do arquivo de ingestao."""
-    ensure_project_dirs(MODEL_ARTIFACTS_DIR, LOG_DIR, INPUT_DIR, BASE_USERS, PROCESSED_DIR, OUTPUT_DIR, ANALYZE_DIR, TESTS_DIR)
+    ensure_project_dirs(MODEL_ARTIFACTS_DIR, LOG_DIR, INPUT_DIR, PROCESSED_DIR, OUTPUT_DIR, ANALYZE_DIR, TESTS_DIR)
     etl_dir = Path(ETL_PATH)
     xlsx_files = sorted([p for p in etl_dir.glob("*.xlsx") if not p.name.endswith("_skipped.xlsx")])
     parquet_files = sorted(etl_dir.glob("*.parquet"))

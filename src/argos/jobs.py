@@ -26,6 +26,8 @@ class JobRecord:
     finished_at: str = ""
     result: str = ""
     output: str = ""  # saída completa do terminal capturada durante a execução
+    step_current: int = 0   # última etapa concluída (0 = ainda não iniciou)
+    step_total: int = 0     # total de etapas do pipeline (0 = desconhecido)
 
 
 def _load() -> list[dict]:

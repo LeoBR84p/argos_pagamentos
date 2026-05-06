@@ -1,6 +1,8 @@
 """Lançador de jobs em background — captura stdout/stderr e atualiza o registry ao finalizar."""
 from __future__ import annotations
 
+import os
+import re
 import subprocess
 import sys
 import threading
@@ -17,6 +19,9 @@ _SRC = Path(__file__).resolve().parents[1]
 
 # Número máximo de linhas de saída preservadas no resultado do job.
 _MAX_OUTPUT_LINES: int = 60
+
+# Padrão emitido por log_pipeline_step/pipeline_step em helpers.py para rastrear progresso.
+_STEP_RE = re.compile(r"ARGOS_STEP:(\d+)/(\d+)")
 
 
 def _monitor(proc: subprocess.Popen[str], job_id: str) -> None:
@@ -38,6 +43,14 @@ def _monitor(proc: subprocess.Popen[str], job_id: str) -> None:
             lines.append(line)
             if len(lines) > _MAX_OUTPUT_LINES:
                 lines.pop(0)
+            # Atualiza progresso em tempo real quando o script emite ARGOS_STEP:X/Y
+            m = _STEP_RE.search(line)
+            if m:
+                job_registry.update_job(
+                    job_id,
+                    step_current=int(m.group(1)),
+                    step_total=int(m.group(2)),
+                )
         try:
             proc.stdout.close()
         except Exception:
@@ -46,10 +59,10 @@ def _monitor(proc: subprocess.Popen[str], job_id: str) -> None:
     proc.wait()
     finished_at = datetime.now().isoformat(timespec="seconds")
 
-    # Verifica se o job foi manualmente cancelado enquanto o processo ainda rodava.
-    # Nesse caso, cancel_job() já gravou o resultado — não deve ser sobrescrito.
+    # Retorna apenas se o job foi cancelado explicitamente pelo usuário —
+    # não retorna se list_jobs() marcou como "error" por race condition de PID morto.
     current = next((j for j in job_registry.list_jobs() if j.job_id == job_id), None)
-    if current is not None and current.status != "running":
+    if current is not None and "cancelado pelo usuário" in (current.result or ""):
         return
 
     output_text = "\n".join(lines)
@@ -98,6 +111,14 @@ def launch_job(script: str, phase: str, step: str, name: str) -> None:
         status="running",
         started_at=datetime.now().isoformat(timespec="seconds"),
     )
+    # Garante que src/ esteja no PYTHONPATH do subprocesso — scripts como
+    # ingestion.py usam imports relativos ao diretório src/ (ex: from config import ...).
+    env = os.environ.copy()
+    src_str = str(_SRC)
+    existing_pythonpath = env.get("PYTHONPATH", "")
+    if src_str not in existing_pythonpath.split(os.pathsep):
+        env["PYTHONPATH"] = src_str + (os.pathsep + existing_pythonpath if existing_pythonpath else "")
+
     proc = subprocess.Popen(
         [sys.executable, str(_SRC / script)],
         cwd=str(_SRC.parent),
@@ -107,6 +128,7 @@ def launch_job(script: str, phase: str, step: str, name: str) -> None:
         encoding="utf-8",
         errors="replace",
         bufsize=1,
+        env=env,
     )
     rec.pid = proc.pid
     job_registry.register_job(rec)

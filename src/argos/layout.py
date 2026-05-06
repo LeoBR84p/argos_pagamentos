@@ -445,6 +445,17 @@ def _build_job_card(container, job) -> None:
                 ui.label(f"Fim: {job.finished_at}").classes("text-caption").style(
                     "color: var(--argos-text-secondary);"
                 )
+            if job.step_total > 0:
+                progress_val = job.step_current / job.step_total
+                step_label = (
+                    f"Etapa {job.step_current}/{job.step_total}"
+                    if job.status == "running"
+                    else f"Interrompido na etapa {job.step_current}/{job.step_total}"
+                )
+                ui.linear_progress(value=progress_val, color=color).style("margin: 4px 0;")
+                ui.label(step_label).classes("text-caption").style(
+                    f"color: {color}; font-size: 0.7rem;"
+                )
             if job.result:
                 ui.label(job.result).classes("text-caption text-italic").style(
                     "color: var(--argos-text-secondary);"
@@ -522,7 +533,15 @@ def build_layout(*, page_title: str = "Argos") -> tuple:
                 _build_job_card(container, job)
             # não abre gaveta automaticamente: usuário controla via botão na topbar
 
-    ui.timer(2.0, lambda: _refresh_jobs(jobs_container))
+    def _safe_refresh() -> None:
+        """Atualiza painel de jobs ignorando TimeoutError quando o cliente ainda não está conectado."""
+        try:
+            _refresh_jobs(jobs_container)
+        except TimeoutError:
+            # TimeoutError esperado quando o browser ainda não concluiu a conexão WebSocket
+            pass
+
+    ui.timer(2.0, _safe_refresh)
     _refresh_jobs(jobs_container)
 
     # ── Topbar flutuante (substitui ui.header) ────────────────────────────────

@@ -162,6 +162,14 @@ def _render_running_section(container) -> None:
                         ui.label(f"INÍCIO: {job.started_at}").style(
                             "color: var(--argos-text-secondary); font-size: 0.75rem;"
                         )
+                        if job.step_total > 0:
+                            progress_val = job.step_current / job.step_total
+                            ui.linear_progress(value=progress_val, color=color).style(
+                                "margin: 6px 0 2px 0;"
+                            )
+                            ui.label(f"Etapa {job.step_current}/{job.step_total}").style(
+                                f"color: {color}; font-size: 0.72rem; letter-spacing: 0.05em;"
+                            )
                     ui.button(
                         "Cancelar",
                         on_click=lambda j=job: job_registry.cancel_job(j.job_id),
@@ -216,6 +224,19 @@ def _render_history_section(container) -> None:
                         ui.label(f"FIM: {job.finished_at}").style(
                             "color: var(--argos-text-secondary); font-size: 0.75rem;"
                         )
+                if job.step_total > 0:
+                    progress_val = job.step_current / job.step_total
+                    step_label = (
+                        f"Concluído em {job.step_current}/{job.step_total} etapas"
+                        if job.status == "done"
+                        else f"Interrompido na etapa {job.step_current}/{job.step_total}"
+                    )
+                    ui.linear_progress(value=progress_val, color=color).style(
+                        "margin: 2px 0 2px 0;"
+                    )
+                    ui.label(step_label).style(
+                        f"color: {color}; font-size: 0.72rem; letter-spacing: 0.05em; margin-bottom: 4px;"
+                    )
                 if terminal_output:
                     ui.label("SAÍDA DO TERMINAL").style(
                         "color: var(--argos-accent-teal); font-family: 'Rajdhani', sans-serif; "

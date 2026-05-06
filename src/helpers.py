@@ -36,6 +36,8 @@ def log_pipeline_step(
     result: str,
 ) -> None:
     """Registra etapa de pipeline com formato padronizado, eliminando boilerplate."""
+    # Marcador lido pelo _monitor do Argos para atualizar barra de progresso na UI.
+    print(f"ARGOS_STEP:{step_idx}/{total_steps}", flush=True)
     log_execution_event(
         logger,
         executed_file=executed_file,
@@ -84,6 +86,8 @@ def pipeline_step(
         ctx.result = f"erro: {type(exc).__name__}: {exc} | traceback={traceback.format_exc()}"
         raise
     finally:
+        # Marcador lido pelo _monitor do Argos para atualizar barra de progresso na UI.
+        print(f"ARGOS_STEP:{step_idx}/{total_steps}", flush=True)
         log_execution_event(
             logger,
             executed_file=executed_file,
