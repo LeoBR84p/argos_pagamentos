@@ -399,11 +399,26 @@ def _to_nullable_int32(series: pd.Series) -> pd.Series:
     return series.map(_parse).astype("Int32")
 
 
-def _export_result_to_txt(session: Any, output_txt: Path) -> None:
-    """Exporta o resultado da consulta SAP para arquivo TXT tabulado."""
+def _export_result_to_txt(session: Any, output_txt: Path) -> bool:
+    """Exporta o resultado da consulta SAP para arquivo TXT tabulado.
+
+    Returns:
+        True se a exportacao foi realizada com sucesso.
+        False se a consulta nao retornou registros (tecla de exportacao desabilitada).
+
+    Raises:
+        pywintypes.com_error: Para erros COM que nao sejam resultado vazio.
+    """
     output_txt.parent.mkdir(parents=True, exist_ok=True)
 
-    session.findById("wnd[1]").sendVKey(14)
+    try:
+        session.findById("wnd[1]").sendVKey(14)
+    except pywintypes.com_error as exc:
+        # SCODE 617 com mensagem 'virtual key is not enabled' indica resultado vazio
+        if len(exc.args) >= 3 and isinstance(exc.args[2], tuple) and exc.args[2][0] == 617:
+            print("SAP: nenhum registro retornado para este batch (resultado vazio). Ignorando.")
+            return False
+        raise
     session.findById(
         "wnd[2]/usr/subSUBSCREEN_STEPLOOP:SAPLSPO5:0150/sub:SAPLSPO5:0150/radSPOPLI-SELFLAG[1,0]"
     ).select()
@@ -421,6 +436,7 @@ def _export_result_to_txt(session: Any, output_txt: Path) -> None:
     time.sleep(0.8)
 
     session.findById("wnd[1]/tbar[0]/btn[12]").press()
+    return True
 
 
 def _read_sap_bp_txt(path: Path) -> pd.DataFrame:
@@ -589,7 +605,11 @@ def update_bp_from_sap(
                     _open_bp_selection(session)
                 _fill_ranges_and_run(session, batch, editable_rows)
                 txt_out = PROCESSED_DIR / f"sap_bp_update_batch_{idx:03d}.txt"
-                _export_result_to_txt(session, txt_out)
+                has_records = _export_result_to_txt(session, txt_out)
+                if not has_records:
+                    pbar.set_postfix_str("batch vazio")
+                    pbar.update(1)
+                    continue
                 generated_txt_files.append(txt_out)
                 parsed = _read_sap_bp_txt(txt_out)
                 sap_frames.append(parsed)
