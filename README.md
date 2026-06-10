@@ -46,6 +46,8 @@ python -m pytest --cov=src
 
     > Após o comando, abrir o sap e executar a atualização da base. A aplicação irá consultar na transação BP os parceiros de negócio e preencher informações de nome e cpf_cnpj
 
+    > ATENÇÃO: GUIA SAP DEVE ESTAR EM PARCEIRO GERAL
+
         - python src/base_bp.py --updatesap
 
     > É normal que alguns destinos permaneçam vazios sem atualização (atualmente 81). São registros que não possuem detalhes de nome e cpf_cnpj no cadastro SAP.

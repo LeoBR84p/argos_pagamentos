@@ -7,13 +7,13 @@ RANDOM_SEED = 67
 # início e fim do período de interesse
 START_TRAIN = "2024-01-01"
 END_TRAIN = "2025-12-31"
-START_FIT = "2026-04-01"
-END_FIT = "2026-04-30"
+START_FIT = "2026-05-01"
+END_FIT = "2026-05-31"
 
 # parâmetros SAP
 VARIANTE = "DECOIPAG"
-DATA_DE = "2026-04-29"
-DATA_ATE = "2026-04-30"
+DATA_DE = "2026-05-01"
+DATA_ATE = "2026-05-31"
 
 # winsorizacao
 WINSOR_CLIP = 0.01
