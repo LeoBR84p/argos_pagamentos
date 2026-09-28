@@ -2928,7 +2928,7 @@ def _save_embedding_dict(path: Path, field: str, vocab: dict[str, int], embeddin
 
 
 def _load_iqr_dictionary(path: Path) -> tuple[pd.DataFrame, pd.DataFrame]:
-	"""Carrega e valida o dicionário IQR em dois níveis (par conta/unidade e conta 1d), retornando um DataFrame para cada nível."""
+	"""Carrega e valida o dicionário IQR em dois níveis (par destino/area_depto e tipo_doc), retornando um DataFrame para cada nível."""
 	with open(path, "r", encoding="utf-8-sig") as fp:
 		payload = json.load(fp)
 

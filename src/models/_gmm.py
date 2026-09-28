@@ -190,7 +190,7 @@ def train_pipeline() -> None:
 		train_full = pd.concat([train_df, test_df], axis=0, ignore_index=True)
 		del train_df
 		# sem _prepare_reference_keys no treino (so no score): sign/tipo_doc/area_depto normalizada nao entram no
-		# ajuste; metadados leem mont_mi com pd.to_numeric e a amostragem deriva tipo_doc de destino.
+		# ajuste; metadados leem mont_mi com pd.to_numeric e a amostragem estratifica pela coluna tipo_doc do painel.
 		training_meta = _collect_training_metadata(train_full)
 		train_fit_df = _downsample_training_frame(train_full)
 		del train_full
@@ -719,7 +719,7 @@ def _downsample_training_frame(train_full: pd.DataFrame) -> pd.DataFrame:
 	if total_rows == 0:
 		return train_full
 
-	# Estratificacao por (mes, primeiro digito da conta) sem copiar o painel: so Series auxiliares.
+	# Estratificacao por (mes, tipo_doc) sem copiar o painel: so Series auxiliares.
 	dates = pd.to_datetime(train_full["data_lancto"], errors="coerce")
 	# NaT vira o estrato "unknown" (to_period(...).astype(str) daria "NaT", que fillna nao alcanca)
 	period_ym = dates.dt.to_period("M").astype(str).mask(dates.isna(), "unknown")

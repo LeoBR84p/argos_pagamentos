@@ -753,7 +753,7 @@ def _downsample_training_frame(train_full: pd.DataFrame) -> pd.DataFrame:
 
 
 def _stratified_sample_positions(train_full: pd.DataFrame, target: int, random_state: int) -> np.ndarray:
-	"""Posicoes amostradas por estrato (periodo|tipo_doc; data invalida -> 'unknown', conta nula -> '?').
+	"""Posicoes amostradas por estrato (periodo|tipo_doc; data invalida -> 'unknown'; tipo_doc nunca nulo: features grava 'AUTO').
 
 	Reproduz exatamente a amostragem anterior: estratos em ordem de primeira aparicao, quota
 	proporcional com distribuicao do resto por fracao/tamanho, e RandomState(random_state).choice
@@ -761,7 +761,7 @@ def _stratified_sample_positions(train_full: pd.DataFrame, target: int, random_s
 	"""
 	period_ym = pd.to_datetime(train_full["data_lancto"], errors="coerce").dt.strftime("%Y-%m").fillna("unknown")
 	tipo_doc = train_full["tipo_doc"].astype(str)
-	stratum = (period_ym.astype(str) + "|" + tipo_doc.astype(str)).to_numpy(dtype=object)
+	stratum = (period_ym.astype(str) + "|" + tipo_doc).to_numpy(dtype=object)
 	total_rows = int(stratum.size)
 	if total_rows == 0:
 		return np.empty((0,), dtype=np.int64)

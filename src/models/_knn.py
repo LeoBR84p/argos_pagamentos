@@ -738,10 +738,10 @@ def _collect_training_metadata(train_full: pd.DataFrame) -> dict[str, Any]:
 
 
 def _stratum_labels(df: pd.DataFrame) -> pd.Series:
-	"""Estrato periodo YYYY-MM | tipo_doc; data invalida -> 'unknown', conta nula -> '?'."""
+	"""Estrato periodo YYYY-MM | tipo_doc; data invalida -> 'unknown' (tipo_doc nunca nulo: features grava 'AUTO')."""
 	period_ym = pd.to_datetime(df["data_lancto"], errors="coerce").dt.strftime("%Y-%m").fillna("unknown")
 	tipo_doc = df["tipo_doc"].astype(str)
-	stratum = (period_ym.astype(str) + "|" + tipo_doc.astype(str)).astype(object)
+	stratum = (period_ym.astype(str) + "|" + tipo_doc).astype(object)
 	stratum.name = "stratum"
 	return stratum
 

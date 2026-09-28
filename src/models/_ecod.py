@@ -176,7 +176,7 @@ def train_pipeline() -> None:
 		holdout_train_df = train_df if HOLDOUT_DIAGNOSTICS else None
 		del train_df
 		# sem _prepare_reference_keys no treino (so no score): sign/tipo_doc/area_depto normalizada nao entram no
-		# ajuste; metadados leem mont_mi com pd.to_numeric e a amostragem deriva tipo_doc de destino.
+		# ajuste; metadados leem mont_mi com pd.to_numeric e a amostragem estratifica pela coluna tipo_doc do painel.
 		training_meta = _collect_training_metadata(train_full)
 		train_fit_df = _downsample_training_frame(train_full)
 		del train_full
