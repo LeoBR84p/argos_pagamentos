@@ -1,10 +1,9 @@
-﻿import json
-import getpass
-import os
-import socket
+import json
 from datetime import datetime
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
-from typing import Any
+import math
+import os
 import sys
 
 _THIS = Path(__file__).resolve()
@@ -19,517 +18,631 @@ import pyarrow.parquet as pq
 from scipy.stats import chi2
 from tqdm import tqdm
 
-from config import BENFORD_CRITERIA, BENFORD_MIN, END_FIT, START_TRAIN
-from helpers import get_general_logger, log_execution_event, _format_brl_series
+from config import BENFORD_CRITERIA, BENFORD_MIN_N, END_SCORE, END_TRAIN, START_SCORE, START_TRAIN
+from helpers import get_general_logger, log_execution_event
 from paths import (
-    BENFORD_META_PATH,
     BENFORD_OUTPUT_CSV_PATH,
     BENFORD_OUTPUT_PARQUET_PATH,
+    BENFORD_SCORE_JSON_PATH,
     BENFORD_RESULT_JSON_PATH,
-    PANEL_SCORE_PATH,
-    PANEL_TEST_PATH,
-    PANEL_TRAIN_PATH,
+    MODEL_ARTIFACTS_DIR,
+    OUTPUT_DIR,
+    RAW_PAYMENTS_PATH,
 )
 
-OOV_LABEL = "OOV"
-GERAL_LABEL = "GERAL"
-__version__ = "1.0.0"
+# Base de pagamentos (ingestao): mont_mi em valor absoluto; o sinal (natureza) nao afeta os digitos.
+LEDGER_COLUMNS = ["emp", "tipo_doc", "data_lancto", "mont_mi"]
+INSUFFICIENT_LABEL = "insuficiente"
+# Versao do contrato do artefato de referencia (BENFORD_RESULT_JSON_PATH) exigida pelo score-only.
+# 1: referencia so em START_TRAIN..END_TRAIN, envelope {score_only_schema_version, train_window, groups}
+#    com freq_real por teste; versoes anteriores (JSON plano grupo -> teste, janela ate END_SCORE) exigem retreino.
+SCORE_ONLY_SCHEMA_VERSION = 1
+
+# (tipo_teste, primeiro valor do dominio, tamanho do dominio); graus de liberdade = tamanho - 1
+TEST_SPECS: list[tuple[int, int, int]] = [
+    (1, 1, 9),     # 1o digito: 1..9
+    (2, 0, 10),    # 2o digito: 0..9
+    (12, 10, 90),  # dois primeiros digitos: 10..99
+]
 
 
-def main() -> None:
-    """Executa o fluxo principal deste modulo."""
+def main(score_only: bool = False, train_only: bool = False, recalibrate: bool = False) -> None:
+    """Lei de Benford de mont_mi por emp e tipo_doc: referencia no treino, avaliacao no score.
+
+    - Padrao: treina (estatisticas de referencia so em START_TRAIN..END_TRAIN, gravadas em
+      BENFORD_RESULT_JSON_PATH) e em seguida pontua START_SCORE..END_SCORE contra essa referencia.
+    - train_only: apenas o treino (grava o artefato de referencia).
+    - score_only: le o artefato de referencia (RuntimeError se ausente ou de schema antigo) e pontua
+      o periodo de score; nunca escreve em MODEL_ARTIFACTS_DIR.
+    - recalibrate: no-op por paridade (Benford nao usa contamination; o limite sao as faixas de MAD de
+      BENFORD_CRITERIA); nao le ledger nem artefatos.
+    """
+    if sum(bool(flag) for flag in (score_only, train_only, recalibrate)) > 1:
+        raise ValueError("score_only, train_only e recalibrate sao mutuamente exclusivos")
+    if recalibrate:
+        _recalibrate_noop()
+        return
     logger = get_general_logger(__file__)
-    total_steps = 6
-    panel_paths = [PANEL_TRAIN_PATH, PANEL_TEST_PATH, PANEL_SCORE_PATH]
-    missing_paths = [str(path) for path in panel_paths if not path.exists()]
-    if missing_paths:
-        raise FileNotFoundError(
-            "Arquivos de painel não encontrados para Benford: " + ", ".join(missing_paths)
-        )
+    if score_only:
+        reference = _load_reference()
+        _require_ledger()
+        print(f"Score (artefato: {BENFORD_RESULT_JSON_PATH}; treinado em {reference.get('created_at')})")
+        _run_score(logger, reference)
+        return
+    _require_ledger()
+    _run_train(logger)
+    if train_only:
+        print("Modo: train-only (score nao executado)")
+        return
+    _run_score(logger, _load_reference())
 
-    with tqdm(total=total_steps, desc="Pipeline Benford", unit="etapa") as pbar:
+
+def _recalibrate_noop() -> None:
+    """--recalibrate por paridade com os modelos com contamination: Benford nao usa contamination, entao so
+    imprime a mensagem e registra o evento JSON; nao le paineis nem artefatos e nao grava nada."""
+    now = datetime.now()
+    message = "Benford nao usa contamination (limite: faixas de MAD por teste de BENFORD_CRITERIA (Nigrini) e amostra minima BENFORD_MIN_N); nada a fazer."
+    log_execution_event(
+        get_general_logger(__file__),
+        executed_file=__file__,
+        process_step="recalibrate - sem contamination (no-op)",
+        start_time=now,
+        end_time=now,
+        result=message,
+    )
+    print(f"Modo: recalibrate. {message}")
+
+
+def _require_ledger() -> None:
+    if not RAW_PAYMENTS_PATH.exists():
+        raise FileNotFoundError(f"Arquivo não encontrado: {RAW_PAYMENTS_PATH}")
+
+
+def _log_step(logger, label: str, step_start: datetime, result: str) -> None:
+    log_execution_event(
+        logger,
+        executed_file=__file__,
+        process_step=label,
+        start_time=step_start,
+        end_time=datetime.now(),
+        result=result,
+    )
+
+
+def _window_group_statistics(df: pd.DataFrame) -> tuple[pd.DataFrame, dict[int, dict[str, np.ndarray]], int]:
+    """Prepara o recorte (tipo_doc, digitos) e calcula n, frequencias, chi2 e MAD por (emp, tipo_doc).
+
+    Devolve (keys_df, stats, registros_com_digito_valido). tipo_doc segue a regra de features.py
+    (strip/upper; nulo/vazio -> 'AUTO'), entao toda linha forma grupo.
+    """
+    tipo_doc = df["tipo_doc"].astype("string").str.strip().str.upper()
+    df = df.copy()
+    df["tipo_doc"] = tipo_doc.where(tipo_doc.notna() & (tipo_doc != ""), "AUTO").astype(str)
+    df["emp"] = df["emp"].astype(str)
+    df["mont_mi"] = pd.to_numeric(df["mont_mi"], errors="coerce")
+    # Extracao exata (Decimal sobre repr do float), uma vez por valor distinto; -1 = invalido (0/NaN).
+    digits = _extract_digits_vectorized(df["mont_mi"].to_numpy(dtype=np.float64))
+    valid = digits["first_digit"] >= 0
+    group_id = df.groupby(["emp", "tipo_doc"], sort=True, observed=True).ngroup().to_numpy(dtype=np.int64)
+    keys_df = (
+        df[["emp", "tipo_doc"]]
+        .assign(_gid=group_id)
+        .drop_duplicates("_gid")
+        .sort_values("_gid")
+        .drop(columns="_gid")
+        .reset_index(drop=True)
+    )
+    stats = _compute_group_statistics(
+        group_id=group_id,
+        digits=digits,
+        valid=valid,
+        n_groups=int(len(keys_df)),
+        expected_by_test=_expected_by_test(),
+    )
+    return keys_df, stats, int(valid.sum())
+
+
+def _expected_by_test() -> dict[int, np.ndarray]:
+    return {
+        1: np.array([_benford_first_digit_expected()[d] for d in range(1, 10)], dtype=np.float64),
+        2: np.array([_benford_second_digit_expected()[d] for d in range(0, 10)], dtype=np.float64),
+        12: np.array([_benford_first_second_digits_expected()[d] for d in range(10, 100)], dtype=np.float64),
+    }
+
+
+def _run_train(logger) -> dict:
+    """Estatisticas de referencia por (emp, tipo_doc) somente em START_TRAIN..END_TRAIN."""
+    total_steps = 3
+    with tqdm(total=total_steps, desc="Pipeline Benford (treino)", unit="etapa") as pbar:
         step_start = datetime.now()
-        train_df = _load_and_filter_period(panel_paths)
-        step_end = datetime.now()
-        log_execution_event(
+        train_df = _load_ledger_window(RAW_PAYMENTS_PATH, START_TRAIN, END_TRAIN)
+        _log_step(logger, f"treino 1/{total_steps} - carregar e filtrar base", step_start, f"registros={len(train_df)}")
+        pbar.update(1)
+        print(f"Período de treino: {START_TRAIN} a {END_TRAIN}")
+        print(f"Registros de treino: {len(train_df):,}")
+
+        step_start = datetime.now()
+        keys_df, stats, n_valid = _window_group_statistics(train_df)
+        reference = _build_reference_payload(keys_df, stats, rows_total=int(len(train_df)), rows_valid=n_valid)
+        insufficient = {
+            str(tipo): int(sum(1 for g in reference["groups"].values() if g[str(tipo)]["mad_result"] == INSUFFICIENT_LABEL))
+            for tipo, _, _ in TEST_SPECS
+        }
+        _log_step(
             logger,
-            executed_file=__file__,
-            process_step=f"1/{total_steps} - carregar e filtrar base",
-            start_time=step_start,
-            end_time=step_end,
-            result=f"registros_periodo={len(train_df)}",
+            f"treino 2/{total_steps} - digitos, frequencias, chi2 e mad",
+            step_start,
+            f"registros_com_digito_valido={n_valid}; grupos={len(reference['groups'])}; grupos_insuficientes={insufficient}",
         )
         pbar.update(1)
 
-        print(f"Período: {START_TRAIN} a {END_FIT}")
-        print(f"Registros no período: {len(train_df):,}")
+        step_start = datetime.now()
+        MODEL_ARTIFACTS_DIR.mkdir(parents=True, exist_ok=True)
+        BENFORD_RESULT_JSON_PATH.parent.mkdir(parents=True, exist_ok=True)
+        # temporario + os.replace: falha no meio da escrita deixa a referencia anterior intacta (nunca JSON truncado)
+        _write_json_atomic(BENFORD_RESULT_JSON_PATH, reference)
+        print(f"JSON (referencia do treino): {BENFORD_RESULT_JSON_PATH}")
+        _log_step(logger, f"treino 3/{total_steps} - gravar referencia json", step_start, f"grupos_json={len(reference['groups'])}")
+        pbar.update(1)
+    return reference
+
+
+def _run_score(logger, reference: dict) -> None:
+    """Aplica os testes a START_SCORE..END_SCORE e compara com a referencia do treino. So escreve em OUTPUT_DIR."""
+    total_steps = 4
+    ref_lookup = _reference_lookup(reference)
+    with tqdm(total=total_steps, desc="Pipeline Benford (score)", unit="etapa") as pbar:
+        step_start = datetime.now()
+        score_df = _load_ledger_window(RAW_PAYMENTS_PATH, START_SCORE, END_SCORE)
+        _log_step(logger, f"score 1/{total_steps} - carregar e filtrar base", step_start, f"registros={len(score_df)}")
+        pbar.update(1)
+        print(f"Período de score: {START_SCORE} a {END_SCORE}")
+        print(f"Registros de score: {len(score_df):,}")
 
         step_start = datetime.now()
-        benford_df = _prepare_benford_base(train_df)
-        step_end = datetime.now()
-        log_execution_event(
+        keys_df, stats, n_valid = _window_group_statistics(score_df)
+        result_df = _attach_reference_frequencies(_build_frequency_frame(keys_df, stats), ref_lookup)
+        score_results = _build_score_results(keys_df, stats, ref_lookup, reference)
+        without_ref = int(sum(1 for g in score_results["groups"].values() if not g["tem_referencia_treino"]))
+        _log_step(
             logger,
-            executed_file=__file__,
-            process_step=f"2/{total_steps} - preparar base benford e extrair digitos",
-            start_time=step_start,
-            end_time=step_end,
-            result=f"registros_validos={len(benford_df)}",
+            f"score 2/{total_steps} - digitos, frequencias, chi2, mad e comparacao com o treino",
+            step_start,
+            f"registros_com_digito_valido={n_valid}; grupos={len(score_results['groups'])}; grupos_sem_referencia={without_ref}",
         )
         pbar.update(1)
 
         step_start = datetime.now()
-        print("Calculando frequências por objeto_type e tipo_teste...")
-        result_rows, benford_results = _compute_all_benford_outputs(benford_df)
-        step_end = datetime.now()
-        log_execution_event(
-            logger,
-            executed_file=__file__,
-            process_step=f"3/{total_steps} - calcular frequencias por grupo",
-            start_time=step_start,
-            end_time=step_end,
-            result=f"linhas_resultado={len(result_rows)}; grupos_json={len(benford_results)}",
-        )
+        OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+        BENFORD_OUTPUT_CSV_PATH.parent.mkdir(parents=True, exist_ok=True)
+        BENFORD_OUTPUT_PARQUET_PATH.parent.mkdir(parents=True, exist_ok=True)
+        result_df.to_csv(BENFORD_OUTPUT_CSV_PATH, sep=";", encoding="utf-8", index=False)
+        print(f"CSV: {BENFORD_OUTPUT_CSV_PATH}")
+        pq.write_table(pa.Table.from_pandas(result_df, preserve_index=False), BENFORD_OUTPUT_PARQUET_PATH, compression="snappy")
+        print(f"Parquet: {BENFORD_OUTPUT_PARQUET_PATH}")
+        _log_step(logger, f"score 3/{total_steps} - gravar csv e parquet", step_start, f"parquet_registros={len(result_df)}")
         pbar.update(1)
 
         step_start = datetime.now()
-        result_df = _build_output_dataframe(result_rows)
-        step_end = datetime.now()
-        log_execution_event(
-            logger,
-            executed_file=__file__,
-            process_step=f"4/{total_steps} - consolidar dataframe final",
-            start_time=step_start,
-            end_time=step_end,
-            result=f"registros_output={len(result_df)}",
-        )
+        score_json_path = _score_json_path()
+        with open(score_json_path, "w", encoding="utf-8") as f:
+            json.dump(score_results, f, indent=2, ensure_ascii=False, allow_nan=False)
+        print(f"JSON (score vs treino): {score_json_path}")
+        _log_step(logger, f"score 4/{total_steps} - gravar resultado json", step_start, f"grupos_json={len(score_results['groups'])}")
         pbar.update(1)
 
-        step_start = datetime.now()
-        _save_tabular_outputs(result_df)
-        step_end = datetime.now()
-        log_execution_event(
-            logger,
-            executed_file=__file__,
-            process_step=f"5/{total_steps} - gravar csv e parquet",
-            start_time=step_start,
-            end_time=step_end,
-            result=f"csv={BENFORD_OUTPUT_CSV_PATH.name}; parquet={BENFORD_OUTPUT_PARQUET_PATH.name}",
+    print(f"\nConclusão: {len(score_df):,} registros de score processados; {len(result_df):,} linhas de frequência gravadas")
+
+
+def _write_json_atomic(path: Path, obj: dict) -> None:
+    """Grava o JSON em arquivo temporario no mesmo diretorio e troca com os.replace (o artefato nunca fica pela metade)."""
+    tmp_path = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    try:
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump(obj, f, indent=2, ensure_ascii=False, allow_nan=False)
+        os.replace(tmp_path, path)
+    finally:
+        tmp_path.unlink(missing_ok=True)
+
+
+def _score_json_path() -> Path:
+    """Resultado por grupo do score (OUTPUT_DIR, nunca em MODEL_ARTIFACTS_DIR)."""
+    return BENFORD_SCORE_JSON_PATH
+
+
+def _build_reference_payload(
+    keys_df: pd.DataFrame,
+    stats: dict[int, dict[str, np.ndarray]],
+    *,
+    rows_total: int,
+    rows_valid: int,
+) -> dict:
+    """Artefato de referencia do treino: por grupo e teste, n, chi2, MAD, classificacao e freq_real."""
+    base = _build_results_json(keys_df, stats)
+    emps = keys_df["emp"].to_numpy()
+    contas = keys_df["tipo_doc"].to_numpy()
+    groups: dict[str, dict] = {}
+    for gidx, (group_key, blocks) in enumerate(base.items()):
+        entry: dict = {"emp": str(emps[gidx]), "tipo_doc": str(contas[gidx])}
+        for tipo, _first_value, _size in TEST_SPECS:
+            block = dict(blocks[tipo])
+            block["freq_real"] = [float(v) for v in stats[tipo]["freq_real"][gidx]]
+            entry[str(tipo)] = block
+        groups[group_key] = entry
+    return {
+        "score_only_schema_version": SCORE_ONLY_SCHEMA_VERSION,
+        "created_at": datetime.now().isoformat(timespec="seconds"),
+        "train_window": {"start": str(START_TRAIN), "end": str(END_TRAIN)},
+        "training_rows_total": int(rows_total),
+        "training_rows_valid_digit": int(rows_valid),
+        "benford_min_n": {str(k): int(v) for k, v in BENFORD_MIN_N.items()},
+        "tests": {str(tipo): {"first_value": int(first), "size": int(size)} for tipo, first, size in TEST_SPECS},
+        "groups": groups,
+    }
+
+
+def _load_reference() -> dict:
+    """Le o artefato de referencia do treino; ausente, invalido ou de schema antigo -> RuntimeError (retreino)."""
+    retrain = "Reexecute o treino: python src/models/_benford.py (ou --train-only)"
+    path = BENFORD_RESULT_JSON_PATH
+    if not path.exists():
+        raise RuntimeError(f"Artefato de referencia do Benford nao encontrado: {path}. {retrain}")
+    try:
+        with open(path, "r", encoding="utf-8-sig") as fp:
+            reference = json.load(fp)
+    except (OSError, ValueError) as exc:
+        raise RuntimeError(f"Artefato {path} ilegivel ({exc}). {retrain}") from exc
+    schema_version = 0
+    if isinstance(reference, dict):
+        try:
+            schema_version = int(reference.get("score_only_schema_version", 0))
+        except (TypeError, ValueError):
+            schema_version = 0
+    if schema_version < SCORE_ONLY_SCHEMA_VERSION or not isinstance(reference.get("groups"), dict):
+        raise RuntimeError(
+            f"Artefato {path} sem suporte a score-only nesta versao "
+            f"(score_only_schema_version={schema_version}; exigido >= {SCORE_ONLY_SCHEMA_VERSION}). {retrain}"
         )
-        pbar.update(1)
-
-        step_start = datetime.now()
-        _save_json_results(benford_results)
-        benford_meta = _build_geral_chi2_meta(benford_results, panel_paths)
-        _save_meta_result(benford_meta)
-        step_end = datetime.now()
-        log_execution_event(
-            logger,
-            executed_file=__file__,
-            process_step=f"6/{total_steps} - gravar resultado json",
-            start_time=step_start,
-            end_time=step_end,
-            result=(
-                f"json={BENFORD_RESULT_JSON_PATH.name}; meta={BENFORD_META_PATH.name}; "
-                f"grupos={len(benford_results)}"
-            ),
-        )
-        pbar.update(1)
-
-    print(f"Conclusão: {len(result_df):,} linhas de frequências Benford geradas")
+    for group_key, entry in reference["groups"].items():
+        for tipo, _first_value, size in TEST_SPECS:
+            block = entry.get(str(tipo)) if isinstance(entry, dict) else None
+            if not isinstance(block, dict) or len(block.get("freq_real") or []) != size or "emp" not in entry or "tipo_doc" not in entry:
+                raise RuntimeError(f"Artefato {path} com grupo {group_key!r}/teste {tipo} incompleto. {retrain}")
+    return reference
 
 
-def _load_and_filter_period(panel_paths: list[Path]) -> pd.DataFrame:
-    """Executa a rotina load and filter period da etapa."""
-    frames = [pd.read_parquet(path) for path in panel_paths]
-    df = pd.concat(frames, axis=0, ignore_index=True)
-    needed_cols = {"emp", "area_depto", "destino", "data_lancto", "mont_mi"}
-    missing_cols = [col for col in needed_cols if col not in df.columns]
-    if missing_cols:
-        raise ValueError(f"Colunas obrigatórias ausentes no parquet: {missing_cols}")
-
-    df = df.loc[:, ["emp", "area_depto", "destino", "data_lancto", "mont_mi"]].copy()
-    df["data_lancto"] = pd.to_datetime(df["data_lancto"], errors="coerce")
-
-    start_dt = pd.to_datetime(START_TRAIN)
-    end_dt = pd.to_datetime(END_FIT)
-    mask = (df["data_lancto"] >= start_dt) & (df["data_lancto"] <= end_dt)
-    return df.loc[mask].copy()
+def _reference_lookup(reference: dict) -> dict[tuple[str, str], dict[int, dict]]:
+    """(emp, tipo_doc) -> {tipo: bloco do treino com freq_real em np.ndarray}."""
+    lookup: dict[tuple[str, str], dict[int, dict]] = {}
+    for entry in reference["groups"].values():
+        blocks: dict[int, dict] = {}
+        for tipo, _first_value, _size in TEST_SPECS:
+            block = dict(entry[str(tipo)])
+            block["freq_real"] = np.asarray(block["freq_real"], dtype=np.float64)
+            blocks[tipo] = block
+        lookup[(str(entry["emp"]), str(entry["tipo_doc"]))] = blocks
+    return lookup
 
 
-def _prepare_benford_base(df: pd.DataFrame) -> pd.DataFrame:
-    """Executa a rotina prepare benford base da etapa."""
-    out = df.copy()
-    out["emp"] = out["emp"].astype("string").fillna(OOV_LABEL)
-    out["area_depto"] = out["area_depto"].astype("string").fillna(OOV_LABEL)
-    out["destino"] = out["destino"].astype("string").fillna(OOV_LABEL)
-
-    out["mont_mi"] = pd.to_numeric(out["mont_mi"], errors="coerce")
-    out = out.dropna(subset=["mont_mi"])
-    out = out.loc[out["mont_mi"] != 0].copy()
-
-    out["first_digit"] = out["mont_mi"].apply(_get_first_digit)
-    out["second_digit"] = out["mont_mi"].apply(_get_second_digit)
-    out["first_two_digits"] = out["mont_mi"].apply(_get_first_two_digits)
-    out = out.dropna(subset=["first_digit", "second_digit", "first_two_digits"]).copy()
+def _attach_reference_frequencies(frame: pd.DataFrame, ref_lookup: dict[tuple[str, str], dict[int, dict]]) -> pd.DataFrame:
+    """Acrescenta freq_treino e n_treino (referencia do treino) as colunas do contrato; sem referencia -> NaN e 0."""
+    out = frame.copy()
+    specs = {tipo: (first, size) for tipo, first, size in TEST_SPECS}
+    freq_treino = np.full(len(out), np.nan, dtype=np.float64)
+    n_treino = np.zeros(len(out), dtype=np.int64)
+    if len(out) > 0:
+        emps = out["emp"].astype(str).to_numpy()
+        contas = out["tipo_doc"].astype(str).to_numpy()
+        tipos = out["tipo_teste"].to_numpy(dtype=np.int64)
+        digitos = out["digito"].to_numpy(dtype=np.int64)
+        for i in range(len(out)):
+            ref = ref_lookup.get((emps[i], contas[i]))
+            if ref is None:
+                continue
+            first, _size = specs[int(tipos[i])]
+            block = ref[int(tipos[i])]
+            n_treino[i] = int(block["n"])
+            freq_treino[i] = float(block["freq_real"][int(digitos[i]) - first])
+    out["freq_treino"] = freq_treino
+    out["n_treino"] = n_treino
     return out
 
 
-def _compute_all_benford_outputs(df: pd.DataFrame) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """Executa a rotina compute all benford outputs da etapa."""
-    tests = {
-        "1": (list(range(1, 10)), _benford_first_digit_expected(), "first_digit"),
-        "2": (list(range(0, 10)), _benford_second_digit_expected(), "second_digit"),
-        "12": (list(range(10, 100)), _benford_first_second_digits_expected(), "first_two_digits"),
-    }
+def _build_score_results(
+    keys_df: pd.DataFrame,
+    stats: dict[int, dict[str, np.ndarray]],
+    ref_lookup: dict[tuple[str, str], dict[int, dict]],
+    reference: dict,
+) -> dict:
+    """Conformidade no score (mesmos testes) e mudanca vs treino, por grupo e teste.
 
-    output_rows: list[dict[str, Any]] = []
-    json_results: dict[str, Any] = {}
-
-    # geral
-    geral = pd.DataFrame({
-        "emp": df["emp"],
-        "objeto": GERAL_LABEL,
-    })
-    rows_geral, json_geral = _compute_for_object_type(df, geral, "geral", tests)
-    output_rows.extend(rows_geral)
-    json_results.update(json_geral)
-
-    # area_depto com OOV para grupos raros (frequência global no conjunto unido)
-    area_bucket = _bucket_low_frequency_global(df, "area_depto", BENFORD_MIN, OOV_LABEL)
-    areas = pd.DataFrame({
-        "emp": df["emp"],
-        "objeto": area_bucket,
-    })
-    rows_area, json_area = _compute_for_object_type(df, areas, "area_depto", tests)
-    output_rows.extend(rows_area)
-    json_results.update(json_area)
-
-    # destino com OOV para grupos raros (frequência global no conjunto unido)
-    destino_bucket = _bucket_low_frequency_global(df, "destino", BENFORD_MIN, OOV_LABEL)
-    destinos = pd.DataFrame({
-        "emp": df["emp"],
-        "objeto": destino_bucket,
-    })
-    rows_dest, json_dest = _compute_for_object_type(df, destinos, "destino", tests)
-    output_rows.extend(rows_dest)
-    json_results.update(json_dest)
-
-    return output_rows, json_results
-
-
-def _bucket_low_frequency_global(
-    df: pd.DataFrame,
-    column: str,
-    min_occurrences: int,
-    oov_label: str,
-) -> pd.Series:
-    """Agrupa em OOV valores com menos de `min_occurrences` no conjunto global."""
-    base = df[[column]].copy()
-    counts = (
-        base.groupby([column], dropna=False, observed=False)
-        .size()
-        .rename("n")
-        .reset_index()
-    )
-
-    keep = counts.loc[counts["n"] >= int(min_occurrences), [column]].copy()
-    keep["_keep"] = True
-
-    merged = base.merge(keep, on=[column], how="left")
-    values = base[column].astype("string").fillna(oov_label)
-    mask = merged["_keep"].fillna(False).astype(bool)
-    # Evita comportamento inconsistente de where() com StringDtype em algumas versões do pandas.
-    resolved = np.where(mask.to_numpy(), values.astype(str).to_numpy(), oov_label)
-    return pd.Series(resolved, index=values.index, dtype="string")
-
-
-def _compute_for_object_type(
-    base_df: pd.DataFrame,
-    object_df: pd.DataFrame,
-    object_type: str,
-    tests: dict[str, tuple[list[int], dict[int, float], str]],
-) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """Executa a rotina compute for object type da etapa."""
-    work = pd.DataFrame(
-        {
-            "emp": object_df["emp"].astype("string").fillna(OOV_LABEL),
-            "objeto": object_df["objeto"].astype("string").fillna(OOV_LABEL),
-            "first_digit": base_df["first_digit"],
-            "second_digit": base_df["second_digit"],
-            "first_two_digits": base_df["first_two_digits"],
-        }
-    )
-
-    rows: list[dict[str, Any]] = []
-    json_results: dict[str, Any] = {}
-
-    for (emp, objeto), grp in work.groupby(["emp", "objeto"], dropna=False, observed=False):
-        n_grp = len(grp)
-        if n_grp == 0:
-            continue
-
-        group_key = f"{emp}|{object_type}|{objeto}"
-        json_results[group_key] = {
-            "emp": str(emp),
-            "objeto_type": str(object_type),
-            "objeto": str(objeto),
-            "n_lancamentos": int(n_grp),
-            "tests": {},
-        }
-
-        for tipo_teste, (digits, expected_map, source_col) in tests.items():
-            counts = grp[source_col].value_counts(dropna=True)
-
-            freq_real = np.array([float(counts.get(dig, 0)) / float(n_grp) for dig in digits], dtype=np.float64)
-            freq_esp = np.array([float(expected_map[dig]) for dig in digits], dtype=np.float64)
-
-            for dig, fr, fe in zip(digits, freq_real, freq_esp):
-                rows.append(
+    Campos do score iguais aos do treino (n, df, calc_x2, x2_0.01, x2_0.05, mad, mad_result) mais:
+    n_treino, mad_treino, mad_result_treino, delta_mad (mad - mad_treino) e mad_vs_treino
+    (media de |freq_score - freq_treino|). Sem referencia ou sem digito valido -> None.
+    """
+    base = _build_results_json(keys_df, stats)
+    emps = keys_df["emp"].to_numpy()
+    contas = keys_df["tipo_doc"].to_numpy()
+    groups: dict[str, dict] = {}
+    for gidx, (group_key, blocks) in enumerate(base.items()):
+        emp, conta = str(emps[gidx]), str(contas[gidx])
+        ref = ref_lookup.get((emp, conta))
+        entry: dict = {"emp": emp, "tipo_doc": conta, "tem_referencia_treino": ref is not None}
+        for tipo, _first_value, _size in TEST_SPECS:
+            block = dict(blocks[tipo])
+            ref_block = None if ref is None else ref[tipo]
+            n_score = int(block["n"])
+            if ref_block is None:
+                block.update({"n_treino": 0, "mad_treino": None, "mad_result_treino": None, "delta_mad": None, "mad_vs_treino": None})
+            else:
+                n_ref = int(ref_block["n"])
+                mad_ref = float(ref_block["mad"])
+                comparable = n_score > 0 and n_ref > 0
+                mad_vs = float(np.mean(np.abs(stats[tipo]["freq_real"][gidx] - ref_block["freq_real"]))) if comparable else None
+                block.update(
                     {
-                        "emp": str(emp),
-                        "objeto_type": str(object_type),
-                        "objeto": str(objeto),
-                        "tipo_teste": str(tipo_teste),
-                        "digito": str(dig),
-                        "freq_real": float(fr),
-                        "freq_esperada": float(fe),
+                        "n_treino": n_ref,
+                        "mad_treino": mad_ref,
+                        "mad_result_treino": ref_block["mad_result"],
+                        "delta_mad": float(block["mad"]) - mad_ref if comparable else None,
+                        "mad_vs_treino": mad_vs,
                     }
                 )
-
-            chi2_calc = float(np.sum(((freq_real - freq_esp) ** 2) / freq_esp) * n_grp)
-            df_deg = int(len(digits) - 1)
-            mad = float(np.mean(np.abs(freq_real - freq_esp)))
-
-            json_results[group_key]["tests"][str(tipo_teste)] = {
-                "tipo_teste": int(tipo_teste),
-                "df": df_deg,
-                "calc_x2": chi2_calc,
-                "x2_0.01": float(chi2.ppf(0.99, df_deg)),
-                "x2_0.05": float(chi2.ppf(0.95, df_deg)),
-                "mad": mad,
-                "mad_result": _evaluate_mad(mad, int(tipo_teste)),
-            }
-
-    return rows, json_results
-
-
-def _build_output_dataframe(rows: list[dict[str, Any]]) -> pd.DataFrame:
-    """Constrói DataFrame final no schema operacional do Benford."""
-    columns = [
-        "emp",
-        "objeto_type",
-        "objeto",
-        "tipo_teste",
-        "digito",
-        "freq_real",
-        "freq_esperada",
-    ]
-    out = pd.DataFrame(rows, columns=columns)
-
-    for cat_col in ["emp", "objeto_type", "objeto", "tipo_teste", "digito"]:
-        out[cat_col] = out[cat_col].astype("category")
-    out["freq_real"] = out["freq_real"].astype("float64")
-    out["freq_esperada"] = out["freq_esperada"].astype("float64")
-    return out
-
-
-def _save_tabular_outputs(result_df: pd.DataFrame) -> None:
-    """Executa a rotina save tabular outputs da etapa."""
-    BENFORD_OUTPUT_CSV_PATH.parent.mkdir(parents=True, exist_ok=True)
-
-    csv_df = result_df.copy()
-    fixed_format_columns = {"freq_real", "freq_esperada"}
-    shap_columns = [col for col in csv_df.columns if col.lower().startswith("shap")]
-    columns_to_format = [
-        col for col in csv_df.columns if col in fixed_format_columns or col in shap_columns
-    ]
-    for col in columns_to_format:
-        csv_df[col] = _format_brl_series(csv_df[col])
-
-    csv_df.to_csv(
-        BENFORD_OUTPUT_CSV_PATH,
-        sep=";",
-        encoding="utf-8",
-        index=False,
-    )
-
-    table = pa.Table.from_pandas(result_df, preserve_index=False)
-    pq.write_table(table, BENFORD_OUTPUT_PARQUET_PATH, compression="snappy")
-
-
-def _save_json_results(benford_results: dict[str, Any]) -> None:
-    """Executa a rotina save json results da etapa."""
-    BENFORD_RESULT_JSON_PATH.parent.mkdir(parents=True, exist_ok=True)
-    with open(BENFORD_RESULT_JSON_PATH, "w", encoding="utf-8") as fp:
-        json.dump(benford_results, fp, indent=2, ensure_ascii=False)
-
-
-def _build_geral_chi2_meta(benford_results: dict[str, Any], panel_paths: list[Path]) -> dict[str, Any]:
-    """Monta meta Benford com resultados de qui-quadrado do objeto_type geral."""
-    geral_by_emp: dict[str, dict[str, Any]] = {}
-
-    for group_key, payload in benford_results.items():
-        if not isinstance(payload, dict):
-            continue
-        if payload.get("objeto_type") != "geral":
-            continue
-        if payload.get("objeto") != GERAL_LABEL:
-            continue
-
-        emp = str(payload.get("emp", ""))
-        tests = payload.get("tests", {})
-        if not isinstance(tests, dict):
-            tests = {}
-
-        chi2_tests: dict[str, Any] = {}
-        for test_id in ("1", "2", "12"):
-            test_payload = tests.get(test_id, {})
-            if not isinstance(test_payload, dict):
-                test_payload = {}
-
-            chi2_tests[test_id] = {
-                "tipo_teste": int(test_payload.get("tipo_teste", int(test_id))),
-                "df": int(test_payload.get("df", 0)),
-                "calc_x2": float(test_payload.get("calc_x2", 0.0)),
-                "x2_0.01": float(test_payload.get("x2_0.01", 0.0)),
-                "x2_0.05": float(test_payload.get("x2_0.05", 0.0)),
-            }
-
-        geral_by_emp[emp] = {
-            "group_key": str(group_key),
-            "n_lancamentos": int(payload.get("n_lancamentos", 0)),
-            "chi2_tests": chi2_tests,
-        }
-
+            entry[str(tipo)] = block
+        groups[group_key] = entry
     return {
-        "model_type": "BENFORD",
-        "created_at": datetime.now().isoformat(timespec="seconds"),
-        "input_files": {
-            "train": str(panel_paths[0]),
-            "test": str(panel_paths[1]),
-            "score": str(panel_paths[2]),
-        },
-        "output_files": {
-            "csv": str(BENFORD_OUTPUT_CSV_PATH),
-            "parquet": str(BENFORD_OUTPUT_PARQUET_PATH),
-            "json": str(BENFORD_RESULT_JSON_PATH),
-            "meta": str(BENFORD_META_PATH),
-        },
-        "parameters": {
-            "start_train": str(START_TRAIN),
-            "END_FIT": str(END_FIT),
-            "benford_min": int(BENFORD_MIN),
-            "criteria": BENFORD_CRITERIA,
-        },
-        "geral_chi2": {
-            "emp_count": int(len(geral_by_emp)),
-            "by_emp": geral_by_emp,
-        },
-        "geral_by_emp": geral_by_emp,
+        "score_window": {"start": str(START_SCORE), "end": str(END_SCORE)},
+        "train_window": reference.get("train_window"),
+        "reference_created_at": reference.get("created_at"),
+        "reference_schema_version": reference.get("score_only_schema_version"),
+        "groups": groups,
     }
 
 
-def _save_meta_result(meta_payload: dict[str, Any]) -> None:
-    """Salva metadados consolidados do processamento Benford."""
-    BENFORD_META_PATH.parent.mkdir(parents=True, exist_ok=True)
-    with open(BENFORD_META_PATH, "w", encoding="utf-8") as fp:
-        json.dump(meta_payload, fp, ensure_ascii=False, indent=2)
+def _load_ledger_window(parquet_path: Path, start: str, end: str) -> pd.DataFrame:
+    """Le apenas as colunas usadas e filtra o periodo [start, end] em data_lancto.
 
-
-def _get_first_digit(value: Any) -> int | None:
-    """Extrai o primeiro digito significativo positivo de um valor monetario."""
+    O filtro e empurrado ao leitor parquet quando a coluna e timestamp; em qualquer caso a mascara
+    em pandas e reaplicada (datas invalidas viram NaT e saem).
+    """
+    start_dt = pd.to_datetime(start)
+    end_dt = pd.to_datetime(end)
     try:
-        num = abs(float(value))
-    except (TypeError, ValueError):
-        return None
-    if not np.isfinite(num) or num <= 0.0:
-        return None
-    text = f"{num:.15g}"
-    digits = [ch for ch in text if ch.isdigit()]
-    for ch in digits:
-        if ch != "0":
-            return int(ch)
-    return None
+        df = pd.read_parquet(
+            parquet_path,
+            engine="pyarrow",
+            columns=LEDGER_COLUMNS,
+            filters=[("data_lancto", ">=", start_dt), ("data_lancto", "<=", end_dt)],
+        )
+    except Exception:
+        # data_lancto nao comparavel com timestamp no leitor (ex.: gravada como texto)
+        df = pd.read_parquet(parquet_path, engine="pyarrow", columns=LEDGER_COLUMNS)
+    df["data_lancto"] = pd.to_datetime(df["data_lancto"], errors="coerce")
+    mask = (df["data_lancto"] >= start_dt) & (df["data_lancto"] <= end_dt)
+    return df.loc[mask].reset_index(drop=True)
 
 
-def _get_second_digit(value: Any) -> int | None:
-    """Extrai o segundo digito significativo de um valor monetario."""
-    try:
-        num = abs(float(value))
-    except (TypeError, ValueError):
-        return None
-    if not np.isfinite(num) or num <= 0.0:
-        return None
-    text = f"{num:.15g}"
-    digits = [ch for ch in text if ch.isdigit()]
-    significant: list[str] = []
-    for ch in digits:
-        if ch != "0" or significant:
-            significant.append(ch)
-        if len(significant) >= 2:
-            return int(significant[1])
-    return None
+def _compute_group_statistics(
+    *,
+    group_id: np.ndarray,
+    digits: dict[str, np.ndarray],
+    valid: np.ndarray,
+    n_groups: int,
+    expected_by_test: dict[int, np.ndarray],
+) -> dict[int, dict[str, np.ndarray]]:
+    """Frequencias observadas, n, chi2 e MAD por grupo para cada tipo de teste (bincount)."""
+    gid_valid = group_id[valid]
+    n_valid = np.bincount(gid_valid, minlength=n_groups).astype(np.int64)
+    columns = {1: "first_digit", 2: "second_digit", 12: "first_two_digits"}
+    out: dict[int, dict[str, np.ndarray]] = {}
+    for tipo, first_value, size in TEST_SPECS:
+        digit_values = digits[columns[tipo]][valid]
+        counts = np.bincount(gid_valid * size + (digit_values - first_value), minlength=n_groups * size)
+        counts = counts.reshape(n_groups, size).astype(np.float64)
+        # Denominador = contagem de valores com digito valido (zeros/NaN excluidos); n == 0 -> freq 0.
+        denom = np.where(n_valid > 0, n_valid, 1).astype(np.float64)
+        freq_real = counts / denom[:, None]
+        expected = expected_by_test[tipo]
+        diff = freq_real - expected[None, :]
+        chi2_calc = np.sum((diff ** 2) / expected[None, :], axis=1) * n_valid.astype(np.float64)
+        mad = np.mean(np.abs(diff), axis=1)
+        dof = size - 1
+        out[tipo] = {
+            "n": n_valid,
+            "freq_real": freq_real,
+            "freq_esperada": expected,
+            "digitos": np.arange(first_value, first_value + size, dtype=np.int64),
+            "calc_x2": chi2_calc,
+            "df": np.int64(dof),
+            "x2_0.01": np.float64(chi2.ppf(0.99, dof)),  # significancia 1%, uma vez por teste
+            "x2_0.05": np.float64(chi2.ppf(0.95, dof)),  # significancia 5%
+            "mad": mad,
+        }
+    return out
 
 
-def _get_first_two_digits(value: Any) -> int | None:
-    """Extrai os dois primeiros digitos significativos de um valor monetario."""
-    try:
-        num = abs(float(value))
-    except (TypeError, ValueError):
-        return None
-    if not np.isfinite(num) or num <= 0.0:
-        return None
-    text = f"{num:.15g}"
-    digits = [ch for ch in text if ch.isdigit()]
-    significant: list[str] = []
-    for ch in digits:
-        if ch != "0" or significant:
-            significant.append(ch)
-        if len(significant) >= 2:
-            return int(significant[0] + significant[1])
-    return None
+def _build_frequency_frame(keys_df: pd.DataFrame, stats: dict[int, dict[str, np.ndarray]]) -> pd.DataFrame:
+    """Tabela (emp, tipo_doc, tipo_teste, digito, freq_real, freq_esperada, n), grupo a grupo, testes 1, 2, 12."""
+    n_groups = int(len(keys_df))
+    if n_groups == 0:
+        return pd.DataFrame(columns=["emp", "tipo_doc", "tipo_teste", "digito", "freq_real", "freq_esperada", "n"])
+    frames: list[pd.DataFrame] = []
+    for rank, (tipo, _first_value, size) in enumerate(TEST_SPECS):
+        block = stats[tipo]
+        group_idx = np.repeat(np.arange(n_groups, dtype=np.int64), size)
+        frames.append(
+            pd.DataFrame(
+                {
+                    "emp": keys_df["emp"].to_numpy()[group_idx],
+                    "tipo_doc": keys_df["tipo_doc"].to_numpy()[group_idx],
+                    "tipo_teste": np.full(n_groups * size, tipo, dtype=np.int64),
+                    "digito": np.tile(block["digitos"], n_groups),
+                    "freq_real": block["freq_real"].reshape(-1),
+                    "freq_esperada": np.tile(block["freq_esperada"], n_groups),
+                    "n": block["n"][group_idx],
+                    "_order": group_idx * len(TEST_SPECS) + rank,
+                }
+            )
+        )
+    result = pd.concat(frames, ignore_index=True)
+    result = result.sort_values("_order", kind="stable").drop(columns="_order").reset_index(drop=True)
+    return result
+
+
+def _build_results_json(keys_df: pd.DataFrame, stats: dict[int, dict[str, np.ndarray]]) -> dict[str, dict[int, dict]]:
+    results: dict[str, dict[int, dict]] = {}
+    emps = keys_df["emp"].to_numpy()
+    contas = keys_df["tipo_doc"].to_numpy()
+    for gidx in range(int(len(keys_df))):
+        group_key = f"{emps[gidx]}_{contas[gidx]}"
+        results[group_key] = {}
+        for tipo, _first_value, _size in TEST_SPECS:
+            block = stats[tipo]
+            n = int(block["n"][gidx])
+            mad = float(block["mad"][gidx])
+            results[group_key][tipo] = {
+                "tipo_teste": tipo,
+                "n": n,
+                "df": int(block["df"]),
+                "calc_x2": float(block["calc_x2"][gidx]),
+                "x2_0.01": float(block["x2_0.01"]),
+                "x2_0.05": float(block["x2_0.05"]),
+                "mad": mad,
+                "mad_result": _evaluate_mad(mad, tipo, n=n),
+            }
+    return results
 
 
 def _benford_first_digit_expected() -> dict[int, float]:
-    """Retorna frequencias esperadas de Benford para o primeiro digito."""
-    return {d: float(np.log10(1.0 + 1.0 / d)) for d in range(1, 10)}
+    """Frequência esperada pela Lei de Benford para o primeiro dígito (1-9)."""
+    return {d: float(np.log10(1 + 1/d)) for d in range(1, 10)}
 
 
 def _benford_second_digit_expected() -> dict[int, float]:
-    """Retorna frequencias esperadas de Benford para o segundo digito."""
-    probs: dict[int, float] = {}
-    for d2 in range(0, 10):
-        p = 0.0
-        for d1 in range(1, 10):
-            p += float(np.log10(1.0 + 1.0 / (10 * d1 + d2)))
-        probs[d2] = p
-    return probs
+    """Frequência esperada pela Lei de Benford para o segundo dígito (0-9).
+
+    Valor exato: P(2o = d) = soma_{k=1..9} log10(1 + 1/(10k + d)), a marginal da distribuição
+    conjunta dos dois primeiros dígitos (não é aproximação).
+    """
+    result = {}
+    for d in range(0, 10):
+        freq = 0.0
+        for k in range(1, 10):
+            freq += np.log10(1 + 1 / (10 * k + d))
+        result[d] = freq
+    return result
 
 
 def _benford_first_second_digits_expected() -> dict[int, float]:
-    """Retorna frequencias esperadas de Benford para os dois primeiros digitos."""
-    return {n: float(np.log10(1.0 + 1.0 / n)) for n in range(10, 100)}
+    """Frequência esperada pela Lei de Benford para dois primeiros dígitos (10-99)."""
+    result = {}
+    for dd in range(10, 100):
+        result[dd] = float(np.log10(1 + 1 / dd))
+    return result
 
 
-def _evaluate_mad(mad: float, tipo_teste: int) -> str:
-    """Classifica o MAD segundo os criterios configurados para o tipo de teste."""
-    criteria_key = f"tipo_teste_{int(tipo_teste)}"
-    ranges = BENFORD_CRITERIA.get(criteria_key, [])
-    if not isinstance(ranges, list):
-        return "Sem criterio"
+def _significant_digits(value) -> tuple[int, int, int] | None:
+    """(1o digito, 2o digito, dois primeiros digitos) exatos de |value| via Decimal(repr(float)).
 
-    mad_value = float(mad)
-    for item in ranges:
-        if not isinstance(item, dict):
+    Decimal descarta zeros a esquerda (0.47 -> digitos (4, 7)); um unico digito significativo
+    (10.0, 1e16, 0.001) recebe segundo digito 0. Zero, NaN, inf e nulos devolvem None.
+    """
+    if value is None:
+        return None
+    try:
+        as_float = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(as_float) or as_float == 0.0:
+        return None
+    try:
+        digits = Decimal(repr(abs(as_float))).as_tuple().digits
+    except InvalidOperation:
+        return None
+    if not digits:
+        return None
+    first = int(digits[0])
+    second = int(digits[1]) if len(digits) >= 2 else 0
+    if first == 0:
+        return None
+    return first, second, first * 10 + second
+
+
+def _extract_digits_vectorized(values: np.ndarray) -> dict[str, np.ndarray]:
+    """Digitos significativos para um vetor float64, calculados uma vez por valor distinto.
+
+    Devolve arrays int64 alinhados a `values` (-1 onde o valor e invalido: 0, NaN, inf).
+    Mesmo resultado de _significant_digits elemento a elemento.
+    """
+    arr = np.asarray(values, dtype=np.float64)
+    if arr.size == 0:
+        empty = np.empty((0,), dtype=np.int64)
+        return {"first_digit": empty, "second_digit": empty.copy(), "first_two_digits": empty.copy()}
+    uniq, inverse = np.unique(arr, return_inverse=True)
+    first_u = np.full(uniq.shape, -1, dtype=np.int64)
+    second_u = np.full(uniq.shape, -1, dtype=np.int64)
+    both_u = np.full(uniq.shape, -1, dtype=np.int64)
+    for idx, value in enumerate(uniq.tolist()):
+        digits = _significant_digits(value)
+        if digits is None:
             continue
-        min_v = float(item.get("min", float("-inf")))
-        max_v = float(item.get("max", float("inf")))
-        if mad_value > min_v and mad_value <= max_v:
-            return str(item.get("resultado", "Sem criterio"))
+        first_u[idx], second_u[idx], both_u[idx] = digits
+    inverse = inverse.reshape(-1)
+    return {
+        "first_digit": first_u[inverse],
+        "second_digit": second_u[inverse],
+        "first_two_digits": both_u[inverse],
+    }
+
+
+def _evaluate_mad(mad_value: float, tipo_teste: int, n: int | None = None) -> str:
+    """Avalia o MAD de acordo com os critérios de Nigrini em config.py.
+
+    A lógica trata cada intervalo como:
+    - Se não há 'min': 0.000 <= MAD <= max
+    - Se há 'min': min < MAD <= max
+    - Acima de tudo = "Atípico"
+    - Se n for informado e n < BENFORD_MIN_N[tipo_teste]: "insuficiente" (amostra pequena demais
+      para o teste ter significado; MAD continua calculado e gravado).
+    """
+    if n is not None and int(n) < int(BENFORD_MIN_N[f"tipo_teste_{tipo_teste}"]):
+        return INSUFFICIENT_LABEL
+    if not math.isfinite(float(mad_value)):
+        return INSUFFICIENT_LABEL
+
+    criterios = BENFORD_CRITERIA[f"tipo_teste_{tipo_teste}"]
+
+    for criteria in criterios:
+        min_val = criteria.get("min", 0.0)
+        max_val = criteria.get("max", float('inf'))
+
+        # Se não há 'min' no dicionário, significa que é inclusive desde 0
+        if "min" not in criteria:
+            # 0.000 <= MAD <= max
+            if mad_value <= max_val:
+                return criteria["resultado"]
+        else:
+            # min < MAD <= max
+            if min_val < mad_value <= max_val:
+                return criteria["resultado"]
+
+    # Se MAD estiver acima de tudo (Atípico)
     return "Atípico"
 
 
 if __name__ == "__main__":
-    main()
+    import argparse
 
-
+    parser = argparse.ArgumentParser(
+        description="Benford: referencia no treino (START_TRAIN..END_TRAIN) + score (START_SCORE..END_SCORE) contra ela (padrao)."
+    )
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--score-only", action="store_true", help="Pontua o periodo de score com a referencia existente em model_artifacts/, sem treinar.")
+    mode.add_argument("--train-only", action="store_true", help="Apenas grava a referencia do treino em model_artifacts/, sem pontuar.")
+    mode.add_argument(
+        "--recalibrate",
+        action="store_true",
+        help="No-op por paridade com os modelos com contamination: Benford nao usa contamination (limite = faixas de MAD); nao le ledger nem artefatos.",
+    )
+    args = parser.parse_args()
+    main(score_only=args.score_only, train_only=args.train_only, recalibrate=args.recalibrate)

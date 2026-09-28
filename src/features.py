@@ -144,6 +144,8 @@ def main(score_only: bool = False) -> None:
         df = _apply_natureza_sign(df)
         # area_depto derivado de user2 na vigencia da base_users e normalizado (AUTO para nulo/vazio, strip).
         df = _attach_area_depto_from_users(df, _load_base_users(BASE_USERS))
+        # tipo_doc normalizado uma unica vez (chave de fallback do dict_iqr, winsorizacao e estratificacao).
+        df["tipo_doc"] = _tipo_doc_key(df["tipo_doc"])
         history_rows = _check_history_coverage(df)
         step_end = datetime.now()
         log_execution_event(
@@ -477,7 +479,7 @@ def _save_iqr_dictionary(path: Path, df: pd.DataFrame, multiplier: float) -> Non
     """Salva o dicionario IQR de mont_mi BRUTO por (destino, area_depto, sign) e fallback por (tipo_doc, sign).
 
     O sinal e os quartis sao do valor real do lancamento (sem winsorizacao), a mesma escala que o
-    _iqr.py compara no score. tipo_doc do fallback segue a normalizacao de _tipo_doc_key (mesma regra do score).
+    _iqr.py compara no score. tipo_doc ja vem normalizado por _tipo_doc_key (mesma chave dos paineis).
     Cada linha persiste n, q1, q3, iqr, lower_bound, upper_bound, avg e median.
     """
     required = ["destino", "area_depto", "tipo_doc", "mont_mi"]
@@ -489,7 +491,7 @@ def _save_iqr_dictionary(path: Path, df: pd.DataFrame, multiplier: float) -> Non
     ref = pd.DataFrame(
         {
             "destino": df["destino"].astype("string"),
-            "tipo_doc": _tipo_doc_key(df["tipo_doc"]),
+            "tipo_doc": df["tipo_doc"].astype(str),
             "area_depto": df["area_depto"].astype("string"),
             "mont_mi": mont,
         }
@@ -702,9 +704,13 @@ def _drop_missing_amount(df: pd.DataFrame, panel: str) -> pd.DataFrame:
 
 
 def _tipo_doc_key(tipo_doc: pd.Series) -> pd.Series:
-    """tipo_doc normalizado (strip/upper) como string; nulo/vazio fica NA (grupo proprio, nunca 'nan')."""
+    """Normaliza tipo_doc (strip/upper); nulo/vazio vira 'AUTO' (categoria legitima, como area_depto).
+
+    tipo_doc substitui no_conta_1d do argos_account como nivel grosso de agrupamento; sem nulos a chave
+    e identica no dict_iqr, no ruler.json e nos paineis lidos pelos modelos.
+    """
     key = tipo_doc.astype("string").str.strip().str.upper()
-    return key.mask(key == "", pd.NA)
+    return key.where(key.notna() & (key != ""), "AUTO").astype(object)
 
 
 def _winsor_cuts_by_tipo_doc(
@@ -715,19 +721,18 @@ def _winsor_cuts_by_tipo_doc(
 ) -> dict:
     """Cortes de winsorizacao (quantis) de `column` por tipo_doc, calculados so em df.
 
-    Deve receber apenas o painel_train. Retorna {"by_tipo_doc": {tipo_doc|None: (lower, upper, n)},
+    Deve receber apenas o painel_train (tipo_doc ja normalizado por _tipo_doc_key). Retorna
+    {"by_tipo_doc": {tipo_doc: (lower, upper, n)},
     "global": (lower, upper, n), "lower_quantile": q, "upper_quantile": q}; o corte global (todo o df)
     e o fallback para tipo_doc ausentes de df.
     """
     values = pd.to_numeric(df[column], errors="coerce").astype("float64")
-    key = _tipo_doc_key(df["tipo_doc"])
     by_tipo_doc: dict = {}
-    for tipo_doc, grp in values.groupby(key, dropna=False, sort=True):
+    for tipo_doc, grp in values.groupby(df["tipo_doc"].astype(str), sort=True):
         grp = grp.dropna()
         if grp.empty:
             continue
-        k = None if pd.isna(tipo_doc) else str(tipo_doc)
-        by_tipo_doc[k] = (float(grp.quantile(lower_quantile)), float(grp.quantile(upper_quantile)), int(grp.size))
+        by_tipo_doc[str(tipo_doc)] = (float(grp.quantile(lower_quantile)), float(grp.quantile(upper_quantile)), int(grp.size))
     valid = values.dropna()
     global_cut = (
         (float(valid.quantile(lower_quantile)), float(valid.quantile(upper_quantile)), int(valid.size))
@@ -745,16 +750,11 @@ def _winsor_cuts_by_tipo_doc(
 def _apply_winsor_cuts(df: pd.DataFrame, cuts: dict, column: str = "mont_mi") -> tuple[pd.Series, int]:
     """Aplica os cortes do painel_train a df (treino ou teste). Retorna (serie winsorizada, linhas no fallback global)."""
     values = pd.to_numeric(df[column], errors="coerce").astype("float64")
-    key = _tipo_doc_key(df["tipo_doc"]).astype(object)
-    is_na = key.isna().to_numpy(dtype=bool)
+    key = df["tipo_doc"].astype(str)
     by_tipo_doc = cuts["by_tipo_doc"]
-    known_types = {k: v for k, v in by_tipo_doc.items() if k is not None}
-    lower = key.map({k: v[0] for k, v in known_types.items()}).to_numpy(dtype=np.float64)
-    upper = key.map({k: v[1] for k, v in known_types.items()}).to_numpy(dtype=np.float64)
-    known = key.isin(list(known_types)).to_numpy(dtype=bool) & ~is_na
-    if None in by_tipo_doc:
-        lower[is_na], upper[is_na] = by_tipo_doc[None][0], by_tipo_doc[None][1]
-        known |= is_na
+    lower = key.map({k: v[0] for k, v in by_tipo_doc.items()}).to_numpy(dtype=np.float64)
+    upper = key.map({k: v[1] for k, v in by_tipo_doc.items()}).to_numpy(dtype=np.float64)
+    known = key.isin(list(by_tipo_doc)).to_numpy(dtype=bool)
     g_lo, g_hi, _ = cuts["global"]
     lower = np.where(known, lower, g_lo)
     upper = np.where(known, upper, g_hi)
@@ -763,13 +763,13 @@ def _apply_winsor_cuts(df: pd.DataFrame, cuts: dict, column: str = "mont_mi") ->
 
 
 def _winsor_cuts_to_json(cuts: dict) -> dict:
-    """Serializa os cortes de winsorizacao (chave tipo_doc nula vira null)."""
+    """Serializa os cortes de winsorizacao por tipo_doc (ordem alfabetica) e o corte global."""
     return {
         "lower_quantile": cuts["lower_quantile"],
         "upper_quantile": cuts["upper_quantile"],
         "tipo_doc": [
             {"tipo_doc": k, "lower": lo, "upper": hi, "n": n}
-            for k, (lo, hi, n) in sorted(cuts["by_tipo_doc"].items(), key=lambda kv: (kv[0] is None, kv[0] or ""))
+            for k, (lo, hi, n) in sorted(cuts["by_tipo_doc"].items())
         ],
         "global": {"lower": cuts["global"][0], "upper": cuts["global"][1], "n": cuts["global"][2]},
     }
@@ -857,7 +857,7 @@ def build_train(df: pd.DataFrame, dias_lookup: pd.DataFrame, var_3m_lookup: pd.D
     # painel_train = meses anteriores. Mede deriva temporal e preserva a continuidade das series.
     cutoff = _temporal_holdout_cutoff(END_TRAIN, TEST_HOLDOUT_MONTHS)
     test_mask = _temporal_split_mask(train_df["data_lancto"], cutoff)
-    tipo_doc = _tipo_doc_key(train_df["tipo_doc"]).fillna("null").to_numpy(dtype=object)
+    tipo_doc = train_df["tipo_doc"].astype(str).to_numpy(dtype=object)
     counts_by_tipo_doc = {}
     for key in sorted(pd.unique(tipo_doc)):
         in_group = tipo_doc == key

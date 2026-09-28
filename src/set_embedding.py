@@ -1,4 +1,4 @@
-﻿from __future__ import annotations
+from __future__ import annotations
 
 from datetime import datetime
 from pathlib import Path
@@ -15,19 +15,24 @@ import sys
 import tempfile
 import traceback
 
-from config import IK_SET_EMBEDDING_MAX_DIM, IK_SET_EMBEDDING_MIN_DIM
 from helpers import get_general_logger, log_execution_event
-from paths import ANALYZE_DIR, AUDIT_DIR, CONFIG_PATH, PROJ_DIR as PATHS_PROJ_DIR
+from paths import ANALYZE_DIR, PROJ_DIR, SRC_DIR
 
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"
 
-PROJ_DIR = PATHS_PROJ_DIR
-CONFIG_KEY = "EMBEDDING_DIM_IK"
+PROCESS_STEP = "set_embedding - pipeline completo"
+CONFIG_PATH = SRC_DIR / "config.py"
+# Mesmo diretorio onde analyze_embedding.py grava (paths.ANALYZE_DIR = output/analyze).
+ANALYSIS_DIR = ANALYZE_DIR
+AUDIT_DIR = PROJ_DIR / "audit"
+CONFIG_KEY = "IK_EMBEDDING_DIM"
+
+MIN_DIM = 5
+MAX_DIM = 50
 
 
 def _load_json(path: Path) -> dict[str, Any]:
-    """Carrega um arquivo JSON e valida que a raiz e um objeto."""
     with open(path, "r", encoding="utf-8-sig") as fp:
         payload = json.load(fp)
     if not isinstance(payload, dict):
@@ -36,22 +41,49 @@ def _load_json(path: Path) -> dict[str, Any]:
 
 
 def _sha256_bytes(data: bytes) -> str:
-    """Calcula o hash SHA-256 de um bloco de bytes."""
     return hashlib.sha256(data).hexdigest()
 
 
 def _canonical_path(path: Path) -> str:
-    """Normaliza o caminho para comparacoes deterministicas entre ambientes."""
-    return str(path.resolve()).replace("\\", "/").lower()
+    """Caminho absoluto normalizado para comparacao.
+
+    `os.path.normcase` so ignora a caixa onde o sistema de arquivos tambem ignora
+    (Windows); no POSIX `A.json` e `a.json` sao arquivos distintos e continuam distintos.
+    """
+    return os.path.normcase(str(path.resolve()))
+
+
+def _log_event(result: str) -> None:
+    now = datetime.now()
+    log_execution_event(
+        get_general_logger(__file__),
+        executed_file=__file__,
+        process_step="set_embedding - validacao",
+        start_time=now,
+        end_time=now,
+        result=result,
+    )
+
+
+def _report_errors(errors: list[str]) -> None:
+    """Erros no stderr e como evento JSON no pipeline_log.jsonl."""
+    for err in errors:
+        print(f"ERRO: {err}", file=sys.stderr)
+    _log_event("erro: " + " | ".join(errors))
+
+
+def _report_warnings(warnings: list[str]) -> None:
+    for msg in warnings:
+        print(f"WARNING: {msg}")
+    if warnings:
+        _log_event("aviso: " + " | ".join(warnings))
 
 
 def _is_number(value: Any) -> bool:
-    """Verifica se o valor e numerico (int ou float), excluindo booleanos."""
     return isinstance(value, (int, float)) and not isinstance(value, bool)
 
 
 def _parse_current_value(config_text: str) -> int:
-    """Extrai o valor atual de EMBEDDING_DIM_IK do arquivo de configuracao."""
     pattern = rf"^{re.escape(CONFIG_KEY)}\s*=\s*([0-9eE+\-.]+)\s*(?:#.*)?$"
     match = re.search(pattern, config_text, flags=re.MULTILINE)
     if match is None:
@@ -67,8 +99,8 @@ def _parse_current_value(config_text: str) -> int:
 
 
 def _update_config_value(content: str, key: str, new_value: int) -> str:
-    """Atualiza o valor de EMBEDDING_DIM_IK no texto de configuracao."""
-    pattern = rf"^({re.escape(key)}\s*=\s*)([0-9]+)([ \t]*(?:#[^\n]*)?$)"
+    # Aceita valor atual inteiro ou float (ex.: 10, 10.0, 1e1); grava sempre inteiro.
+    pattern = rf"^({re.escape(key)}\s*=\s*)([0-9]+(?:\.[0-9]*)?(?:[eE][+-]?[0-9]+)?)([ \t]*(?:#[^\n]*)?$)"
     replacement = rf"\g<1>{int(new_value)}\g<3>"
     new_content, n_subs = re.subn(pattern, replacement, content, flags=re.MULTILINE)
     if n_subs == 0:
@@ -79,13 +111,16 @@ def _update_config_value(content: str, key: str, new_value: int) -> str:
 
 
 def _write_config_atomically(target_path: Path, content: str) -> None:
-    """Grava o arquivo de configuracao de forma atomica com arquivo temporario."""
+    """Grava via arquivo temporario + replace, preservando as permissoes do config original."""
     with tempfile.NamedTemporaryFile(
         "w", encoding="utf-8", delete=False, dir=str(target_path.parent)
     ) as tf:
         tf.write(content)
         temp_name = tf.name
     try:
+        if target_path.exists():
+            # NamedTemporaryFile cria com 0600; sem copymode o config perderia as permissoes.
+            shutil.copymode(target_path, temp_name)
         Path(temp_name).replace(target_path)
     except Exception:
         Path(temp_name).unlink(missing_ok=True)
@@ -99,7 +134,6 @@ def _validate_all(
     decisions_doc: dict[str, Any],
     config_text: str,
 ) -> tuple[list[str], list[str], int | None]:
-    """Valida consistencia entre analise, decisoes e estado atual da configuracao."""
     errors: list[str] = []
     warnings: list[str] = []
 
@@ -151,11 +185,8 @@ def _validate_all(
             new_dim = None
         else:
             new_dim = as_int
-            if new_dim < IK_SET_EMBEDDING_MIN_DIM or new_dim > IK_SET_EMBEDDING_MAX_DIM:
-                errors.append(
-                    "ik_embedding_dim deve estar em "
-                    f"[{IK_SET_EMBEDDING_MIN_DIM}, {IK_SET_EMBEDDING_MAX_DIM}]"
-                )
+            if new_dim < MIN_DIM or new_dim > MAX_DIM:
+                errors.append(f"ik_embedding_dim deve estar em [{MIN_DIM}, {MAX_DIM}]")
 
     rec = analysis.get("recommendation")
     if not isinstance(rec, dict) or "ik_embedding_dim_suggested" not in rec:
@@ -175,7 +206,6 @@ def _build_audit_record(
     config_before: str,
     config_after: str,
 ) -> dict[str, Any]:
-    """Monta o registro de auditoria com diff aplicado e metadados de execucao."""
     metadata = decisions_doc.get("_metadata", {})
     no_change = bool(int(dim_before) == int(dim_after))
     return {
@@ -195,7 +225,7 @@ def _build_audit_record(
             "after": int(dim_after),
         },
         "no_change": no_change,
-        "next_step": "Rodar train_embedding_ik.py para gerar dicts IK com o novo EMBEDDING_DIM_IK.",
+        "next_step": "Rodar train_embedding_ik.py para gerar dicts IK com o novo IK_EMBEDDING_DIM.",
         "hashes_sha256": {
             "analysis_file": _sha256_bytes(analysis_file.read_bytes()),
             "decisions_file": _sha256_bytes(decisions_file.read_bytes()),
@@ -214,7 +244,6 @@ def _build_audit_record(
 
 
 def _prompt_yes_no(label: str, default: bool = False) -> bool:
-    """Solicita confirmacao booleana ao usuario no terminal."""
     suffix = "[Y/n]" if default else "[y/N]"
     value = input(f"{label} {suffix}: ").strip().lower()
     if not value:
@@ -223,7 +252,6 @@ def _prompt_yes_no(label: str, default: bool = False) -> bool:
 
 
 def _choose_file(prompt: str, files: list[Path]) -> Path:
-    """Permite selecionar um arquivo por indice ou caminho informado."""
     print(prompt)
     for idx, path in enumerate(files, start=1):
         print(f"  {idx}. {path}")
@@ -249,16 +277,14 @@ def apply_embedding_set(
     decisions_file: Path,
     no_confirm: bool,
 ) -> int:
-    """Aplica a decisao de embedding no config e registra auditoria."""
-    if not analysis_file.exists():
-        print(f"ERRO: analysis file not found: {analysis_file}")
-        return 1
-    if not decisions_file.exists():
-        print(f"ERRO: decisions file not found: {decisions_file}")
-        return 1
-    if not CONFIG_PATH.exists():
-        print(f"ERRO: config file not found: {CONFIG_PATH}")
-        return 1
+    for label, path in (
+        ("arquivo de analise", analysis_file),
+        ("arquivo de decisao", decisions_file),
+        ("config.py", CONFIG_PATH),
+    ):
+        if not path.exists():
+            _report_errors([f"{label} nao encontrado: {path}"])
+            return 1
 
     analysis = _load_json(analysis_file)
     decisions_doc = _load_json(decisions_file)
@@ -271,16 +297,14 @@ def apply_embedding_set(
         config_text=config_before,
     )
 
-    for msg in warnings:
-        print(f"WARNING: {msg}")
+    _report_warnings(warnings)
 
     if errors:
-        for err in errors:
-            print(f"ERRO: {err}")
+        _report_errors(errors)
         return 1
 
     if curr_dim is None:
-        print("ERRO: valor atual de EMBEDDING_DIM_IK nao disponivel")
+        _report_errors([f"valor atual de {CONFIG_KEY} nao disponivel"])
         return 1
 
     new_dim = int(float(decisions_doc["ik_embedding_dim"]))
@@ -332,29 +356,23 @@ def apply_embedding_set(
 
 
 def _collect_decision_candidates() -> list[Path]:
-    """Coleta arquivos candidatos de decisao de embedding no workspace."""
-    candidates = sorted(PROJ_DIR.glob("**/*.json"), reverse=True)
-    out: list[Path] = []
-    for p in candidates:
-        low = str(p).replace("\\", "/").lower()
-        if "/audit/" in low:
-            continue
-        if "decision" in p.name.lower() and "embedding" in p.name.lower():
-            out.append(p)
-    return out
+    """Arquivos de decisao (*embedding*decision*.json) somente em ANALYSIS_DIR (sem varrer o projeto)."""
+    candidates = sorted(ANALYSIS_DIR.glob("*.json"), reverse=True)
+    return [
+        p for p in candidates
+        if "decision" in p.name.lower() and "embedding" in p.name.lower()
+    ]
 
 
 def _run_interactive() -> int:
-    # Ajuste: procurar arquivos na pasta atual do script
-    """Executa o fluxo interativo para selecionar arquivos e aplicar a decisao."""
-    analysis_candidates = sorted(ANALYZE_DIR.glob("embedding_size_analysis_*.json"), reverse=True)
+    analysis_candidates = sorted(ANALYSIS_DIR.glob("embedding_size_analysis_*.json"), reverse=True)
     if not analysis_candidates:
-        print(f"ERRO: no analysis files found in {ANALYZE_DIR}")
+        _report_errors([f"nenhum arquivo embedding_size_analysis_*.json em {ANALYSIS_DIR}"])
         return 1
 
     decision_candidates = _collect_decision_candidates()
     if not decision_candidates:
-        print("ERRO: no embedding decision JSON files found in workspace.")
+        _report_errors([f"nenhum arquivo de decisao (*embedding*decision*.json) em {ANALYSIS_DIR}"])
         return 1
 
     print("Embedding set apply")
@@ -373,8 +391,7 @@ def _run_interactive() -> int:
 
 
 def _run_cli() -> int:
-    """Executa o fluxo de linha de comando para aplicar a decisao de embedding."""
-    parser = argparse.ArgumentParser(description="Apply EMBEDDING_DIM_IK decision to config.py")
+    parser = argparse.ArgumentParser(description="Apply IK_EMBEDDING_DIM decision to config.py")
     parser.add_argument("--analysis-file", type=str, default=None)
     parser.add_argument("--decisions-file", type=str, default=None)
     parser.add_argument("--no-confirm", action="store_true")
@@ -385,7 +402,7 @@ def _run_cli() -> int:
         return _run_interactive()
 
     if not args.analysis_file or not args.decisions_file:
-        print("ERRO: --analysis-file e --decisions-file sao obrigatorios no modo CLI")
+        _report_errors(["--analysis-file e --decisions-file sao obrigatorios no modo CLI"])
         return 1
 
     return apply_embedding_set(
@@ -396,7 +413,6 @@ def _run_cli() -> int:
 
 
 def main() -> int:
-    """Executa o fluxo principal deste modulo."""
     logger = get_general_logger(__file__)
     step_start = datetime.now()
     result = "ok"
@@ -415,7 +431,7 @@ def main() -> int:
         log_execution_event(
             logger,
             executed_file=__file__,
-            process_step="set_embedding - pipeline completo",
+            process_step=PROCESS_STEP,
             start_time=step_start,
             end_time=step_end,
             result=result,
@@ -424,4 +440,3 @@ def main() -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
-
