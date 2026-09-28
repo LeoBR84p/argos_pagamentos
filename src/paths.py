@@ -1,36 +1,39 @@
-﻿# %%
+# %%
 import os
 from pathlib import Path
 
 _THIS = Path(__file__).resolve()
-SRC_DIR = _THIS.parents[0]           # .../contabil/src
-_DEFAULT_PROJ_DIR = _THIS.parents[1]  # .../contabil
+SRC_DIR = _THIS.parents[0]           # .../pagamentos/src
+_DEFAULT_PROJ_DIR = _THIS.parents[1]  # .../pagamentos
 _RUNTIME_ROOT = os.getenv("CONTABIL_RUNTIME_ROOT", "").strip()
 PROJ_DIR = Path(_RUNTIME_ROOT).resolve() if _RUNTIME_ROOT else _DEFAULT_PROJ_DIR
-HOME = SRC_DIR
 
 MODELS_DIR = SRC_DIR / "models"
 MODEL_ARTIFACTS_DIR = PROJ_DIR / "model_artifacts"
 INPUT_DIR = PROJ_DIR / "input"
+# Destino dos extratos FBL1N (xlsx/parquet por periodo) gerados pela ingestao SAP
 ETL_PATH = INPUT_DIR
 PROCESSED_DIR = INPUT_DIR / "processed"
 OUTPUT_DIR = PROJ_DIR / "output"
 ANALYZE_DIR = OUTPUT_DIR / "analyze"
-AUDIT_DIR = PROJ_DIR / "audit"
 LOG_DIR = PROJ_DIR / "log"
 TESTS_DIR = PROJ_DIR / "tests"
-AWS_KEY_PATH = PROJ_DIR / "aws.key"
-CONFIG_PATH = SRC_DIR / "config.py"
 
 # Shared input files
+# Base consolidada de pagamentos (FBL1N) gravada pela ingestao; fonte unica de features.py
+RAW_PAYMENTS_PATH = INPUT_DIR / "base_pagamentos_raw.parquet"
+# Vigencia userid -> area_depto (base_users.py); usada por features.py para derivar area_depto de user2
 BASE_USERS = PROCESSED_DIR / "base_users.parquet"
-GENERAL_LEDGER_PATH = PROCESSED_DIR / "general_ledger.parquet"
+# Cadastro de parceiros de negocio (base_bp.py): nome/cpf_cnpj/termo por destino
+BASE_BP_PATH = PROCESSED_DIR / "base_bp.parquet"
+# Registro das revisoes humanas (uma linha por no_doc revisado); base da estimativa de phi
+REVIEWS_DIR = INPUT_DIR / "revisoes"
+REVIEWS_PATH = REVIEWS_DIR / "revisoes_piloto.csv"
 PANEL_TRAIN_PATH = PROCESSED_DIR / "painel_train.parquet"
 PANEL_TEST_PATH = PROCESSED_DIR / "painel_test.parquet"
-PANEL_SCORE_PATH = PROCESSED_DIR / "painel_fit.parquet"
-BASE_BP_PATH = PROCESSED_DIR / "base_bp.parquet"
-RAW_PAYMENTS_PATH = INPUT_DIR / "base_pagamentos_raw.parquet"
-RAW_LEDGER_PATH = INPUT_DIR / "lanc_contabeis_sap.parquet"
+PANEL_SCORE_PATH = PROCESSED_DIR / "painel_score.parquet"
+# Contexto do TCN no score: ultimas linhas anteriores a START_SCORE de cada grupo (gravado por features.py)
+PANEL_SCORE_CONTEXT_PATH = PROCESSED_DIR / "painel_score_context.parquet"
 
 # Shared dictionaries/config artifacts
 DICT_IQR_PATH = MODEL_ARTIFACTS_DIR / "dict_iqr.json"
@@ -39,10 +42,6 @@ DICT_ACCOUNT_AUTOENCODER_PATH = MODEL_ARTIFACTS_DIR / "dict_account_autoencoder.
 DICT_UNIT_AUTOENCODER_PATH = MODEL_ARTIFACTS_DIR / "dict_unit_autoencoder.json"
 DICT_ACCOUNT_TCN_AUTOENCODER_PATH = MODEL_ARTIFACTS_DIR / "dict_account_tcnautoencoder.json"
 DICT_UNIT_TCN_AUTOENCODER_PATH = MODEL_ARTIFACTS_DIR / "dict_unit_tcnautoencoder.json"
-
-# Backward-compatible aliases (pointing to autoencoder dictionaries)
-DICT_ACCOUNT_PATH = DICT_ACCOUNT_AUTOENCODER_PATH
-DICT_UNIT_PATH = DICT_UNIT_AUTOENCODER_PATH
 
 # Autoencoder artifacts
 AUTOENCODER_MODEL_PATH = MODEL_ARTIFACTS_DIR / "autoencoder.pt"
@@ -95,6 +94,9 @@ BENFORDREGRESSION_OUTPUT_PARQUET_PATH = OUTPUT_DIR / "benfordregression.parquet"
 # Isolation Kernel Embeddings (IK) artifacts
 DICT_DESTINO_IK_PATH = MODEL_ARTIFACTS_DIR / "dict_destino_ik.json"
 DICT_AREA_DEPTO_IK_PATH = MODEL_ARTIFACTS_DIR / "dict_area_depto_ik.json"
+# Dicts IK ajustados SO no painel_train (auxiliares do diagnostico fora da amostra dos modelos IK)
+DICT_DESTINO_IK_TRAIN_PATH = MODEL_ARTIFACTS_DIR / "dict_destino_ik_train.json"
+DICT_AREA_DEPTO_IK_TRAIN_PATH = MODEL_ARTIFACTS_DIR / "dict_area_depto_ik_train.json"
 IK_META_PATH = MODEL_ARTIFACTS_DIR / "ik_meta.json"
 
 # KDEAdaptive artifacts
@@ -137,7 +139,7 @@ GMM_OUTPUT_PARQUET_PATH = OUTPUT_DIR / "gmm.parquet"
 BENFORD_OUTPUT_CSV_PATH = OUTPUT_DIR / "benford.csv"
 BENFORD_OUTPUT_PARQUET_PATH = OUTPUT_DIR / "benford.parquet"
 BENFORD_RESULT_JSON_PATH = MODEL_ARTIFACTS_DIR / "result_benford.json"
-BENFORD_META_PATH = MODEL_ARTIFACTS_DIR / "benford_meta.json"
+BENFORD_SCORE_JSON_PATH = OUTPUT_DIR / "benford_score.json"
 
 # IQR artifacts
 IQR_OUTPUT_CSV_PATH = OUTPUT_DIR / "iqr.csv"
@@ -147,13 +149,4 @@ IQR_OUTPUT_PARQUET_PATH = OUTPUT_DIR / "iqr.parquet"
 GENERAL_LOG_PATH = LOG_DIR / "pipeline_log.jsonl"
 DRIFT_MONITOR_LOG_PATH = LOG_DIR / "drift_monitor.jsonl"
 TESTS_LOG_PATH = LOG_DIR / "tests_log.jsonl"
-
-"""
-print(f"Models dir: {MODELS_DIR}")
-print(f"Input dir: {INPUT_DIR}")
-print(f"Output dir: {OUTPUT_DIR}")
-print(f"Project dir: {PROJ_DIR}")
-print(f"Source dir: {SRC_DIR}")
-print(f"Current file: {_THIS}")
-"""
 
