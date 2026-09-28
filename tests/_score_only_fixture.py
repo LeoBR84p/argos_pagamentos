@@ -4,8 +4,8 @@ Cria um runtime root isolado (usado via CONTABIL_RUNTIME_ROOT) contendo:
 - input/processed/painel_train.parquet, painel_test.parquet, painel_score.parquet
 - input/processed/painel_score_context.parquet (contrato C2: ultimas TCN_CONTEXT_ROWS linhas por grupo TCN
   antes do score, SCORE_COLS, na ordem do TCN)
-- model_artifacts/dict_iqr.json, ruler.json, dict_account_ik.json, dict_unit_ik.json e os dicts IK so do
-  painel_train (dict_account_ik_train.json, dict_unit_ik_train.json; contrato C1)
+- model_artifacts/dict_iqr.json, ruler.json, dict_destino_ik.json, dict_area_depto_ik.json e os dicts IK so do
+  painel_train (dict_destino_ik_train.json, dict_area_depto_ik_train.json; contrato C1)
 
 Os esquemas seguem features.py (TRAIN_COLS/SCORE_COLS), features._save_iqr_dictionary
 e train_embedding_ik._save_dict. Nenhum dado real e necessario.
@@ -36,13 +36,13 @@ EMPS = ["E1", "E2"]
 
 TRAIN_COLS = [
     "id", "emp", "data_lancto", "no_doc", "destino",
-    "mont_mi", "mont_mi_z", "mont_mi_w", "mont_mi_wz", "tipo_doc", "tipo_doc_hot", "conta_contr_5d", "area_depto",
+    "mont_mi", "mont_mi_z", "mont_mi_w", "mont_mi_wz", "tipo_doc", "tipo_doc_hot", "area_depto",
     "sin_data", "cos_data", "dias_ultimo", "e_primeiro", "log1p_var_median_3m",
 ]
 SCORE_COLS = [
     "id", "emp", "data_lancto", "no_doc", "destino",
     "mont_mi", "mont_mi_z", "tipo_doc", "tipo_doc_hot",
-    "conta_contr_5d", "area_depto",
+    "area_depto",
     "sin_data", "cos_data", "dias_ultimo", "e_primeiro", "log1p_var_median_3m",
 ]
 
@@ -65,7 +65,6 @@ def _base_frame(n: int, start: str, end: str, id_offset: int, rng: np.random.Gen
             "destino": conta,
             "mont_mi": np.round(mont, 2),
             "tipo_doc": rng.choice(["AA", "SA", "KR", "00"], size=n),
-            "conta_contr_5d": rng.choice(ACCOUNTS, size=n),
             "area_depto": area,
         }
     )
@@ -111,9 +110,9 @@ def _iqr_stats(ref: pd.DataFrame, keys: list[str]) -> list[dict]:
 
 
 def _write_dict_iqr(path: Path, train: pd.DataFrame) -> None:
-    ref = train[["destino", "area_depto", "mont_mi"]].rename(columns={"mont_mi": "mont_mi_w"}).copy()
+    ref = train[["destino", "tipo_doc", "area_depto", "mont_mi"]].rename(columns={"mont_mi": "mont_mi_w"}).copy()
     ref["destino"] = ref["destino"].astype(str)
-    ref["tipo_doc"] = ref["destino"].str[0]
+    ref["tipo_doc"] = ref["tipo_doc"].astype(str)
     ref["area_depto"] = ref["area_depto"].astype(str).str.strip().replace({"": "AUTO"})
     ref["sign"] = np.where(ref["mont_mi_w"] >= 0, "positive", "negative")
     payload = {
@@ -182,10 +181,10 @@ def build_runtime_root(root: Path, *, n_train: int = 12_000, n_test: int = 3_000
 
     (artifacts / "ruler.json").write_text(json.dumps({"feature": "mont_mi_w", "mean": mean, "std": std}, indent=2), encoding="utf-8")
     _write_dict_iqr(artifacts / "dict_iqr.json", train)
-    _write_ik_dict(artifacts / "dict_account_ik.json", ACCOUNTS, rng)
-    _write_ik_dict(artifacts / "dict_unit_ik.json", AREAS + ["AUTO"], rng)
-    _write_ik_dict(artifacts / "dict_account_ik_train.json", ACCOUNTS, rng)
-    _write_ik_dict(artifacts / "dict_unit_ik_train.json", AREAS + ["AUTO"], rng)
+    _write_ik_dict(artifacts / "dict_destino_ik.json", ACCOUNTS, rng)
+    _write_ik_dict(artifacts / "dict_area_depto_ik.json", AREAS + ["AUTO"], rng)
+    _write_ik_dict(artifacts / "dict_destino_ik_train.json", ACCOUNTS, rng)
+    _write_ik_dict(artifacts / "dict_area_depto_ik_train.json", AREAS + ["AUTO"], rng)
     return root
 
 
