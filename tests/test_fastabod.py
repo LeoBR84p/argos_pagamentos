@@ -177,7 +177,6 @@ class TestFastABOD(unittest.TestCase):
                 "id": ["1", "2", "3"],
                 "emp": ["E1", "E1", "E1"],
                 "no_doc": ["D1", "D2", "D3"],
-                "tipo_doc": ["AA", "AA", "AA"],
                 "destino": ["10000", "10000", "10000"],
                 "area_depto": ["ADM", "ADM", "ADM"],
                 "data_lancto": pd.to_datetime(["2025-10-01", "2025-10-02", "2025-10-03"]),

@@ -26,14 +26,14 @@ def _one_d(tipo_doc="1", sign="positive", n=10, lower=0.0, upper=50.0, avg=20.0,
             "lower_bound": lower, "upper_bound": upper, "avg": avg, "median": median}
 
 
-def _panel(values, contas=None, areas=None) -> pd.DataFrame:
+def _panel(values, contas=None, areas=None, tipos=None) -> pd.DataFrame:
     n = len(values)
     return pd.DataFrame(
         {
             "id": [str(i) for i in range(n)],
             "emp": ["E"] * n,
             "no_doc": ["D"] * n,
-            "tipo_doc": ["T"] * n,
+            "tipo_doc": tipos or ["1"] * n,
             "destino": contas or ["12345"] * n,
             "area_depto": areas or ["A"] * n,
             "data_lancto": ["2024-01-01"] * n,
@@ -50,9 +50,16 @@ class TestIqr(unittest.TestCase):
 
     def test_prepare_account_keys(self):
         """Verifica preparacao de chaves de conta e classificacao de sinal positivo/negativo."""
-        df = pd.DataFrame({"destino": ["12345", "22345", "32345"], "area_depto": [" ADM ", None, ""], "mont_mi": [10.0, -1.0, np.nan]})
+        df = pd.DataFrame(
+            {
+                "destino": ["12345", "22345", "32345"],
+                "tipo_doc": ["RP", "AB", "AUTO"],
+                "area_depto": [" ADM ", None, ""],
+                "mont_mi": [10.0, -1.0, np.nan],
+            }
+        )
         out = iqr._prepare_account_keys(df)
-        self.assertIn("tipo_doc", out.columns)
+        self.assertEqual(out["tipo_doc"].tolist(), ["RP", "AB", "AUTO"])
         self.assertEqual(out.loc[0, "sign"], "positive")
         self.assertEqual(out.loc[1, "sign"], "negative")
         # mont_mi NaN nao tem sinal (nao vira "negative")
@@ -92,7 +99,6 @@ class TestIqr(unittest.TestCase):
                 "id": ["1"],
                 "emp": ["E"],
                 "no_doc": ["D"],
-                "tipo_doc": ["T"],
                 "destino": ["12345"],
                 "tipo_doc": ["1"],
                 "area_depto": ["A"],
@@ -146,7 +152,7 @@ class TestIqr(unittest.TestCase):
             ]
         )
         dict_1d = pd.DataFrame([_one_d(tipo_doc="2", sign="negative"), _one_d(tipo_doc="2", sign="positive")])
-        df = iqr._prepare_account_keys(_panel([1e9, -1e9, 100.0], contas=["21002"] * 3, areas=["ADM ", " ADM", "ADM"]))
+        df = iqr._prepare_account_keys(_panel([1e9, -1e9, 100.0], contas=["21002"] * 3, areas=["ADM ", " ADM", "ADM"], tipos=["2"] * 3))
         out, counts = iqr._build_output(df, dict_df, dict_1d, return_level_counts=True)
         self.assertEqual(sorted(out["id"].tolist()), ["0", "1"])
         self.assertEqual(counts[iqr.LEVEL_PAIR], 3)
@@ -190,17 +196,17 @@ class TestIqrLoadDictionaryErrors(unittest.TestCase):
 				iqr._load_iqr_dictionary(Path("x.json"))
 
 
-class TestIqrPrepareAccountKeysWithNoConta(unittest.TestCase):
-	def test_tipo_doc_from_destino(self):
-		"""tipo_doc vem de destino (mesma chave do dict_iqr e dos modelos)."""
+class TestIqrPrepareAccountKeysTipoDoc(unittest.TestCase):
+	def test_tipo_doc_from_own_column_not_destino(self):
+		"""tipo_doc vem da propria coluna do painel como str (mesma chave do dict_iqr), nunca de destino."""
 		df = pd.DataFrame({
-			"no_conta": ["92345"],
+			"tipo_doc": [9],
 			"destino": ["12345"],
 			"area_depto": ["A"],
 			"mont_mi": [5.0],
 		})
 		out = iqr._prepare_account_keys(df)
-		self.assertEqual(out.iloc[0]["tipo_doc"], "1")
+		self.assertEqual(out.iloc[0]["tipo_doc"], "9")
 
 
 class TestIqrSaveParquet(unittest.TestCase):
@@ -292,7 +298,7 @@ class TestIqrMainHappyPath(unittest.TestCase):
 				"id": ["1"],
 				"emp": ["E"],
 				"no_doc": ["D"],
-				"tipo_doc": ["T"],
+				"tipo_doc": ["1"],
 				"destino": ["12345"],
 				"area_depto": ["A"],
 				"data_lancto": ["2026-01-01"],

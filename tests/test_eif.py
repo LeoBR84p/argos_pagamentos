@@ -354,7 +354,6 @@ class TestEifMainRaisesWhenMissing(unittest.TestCase):
                 "id": ["1"],
                 "emp": ["E1"],
                 "no_doc": ["D1"],
-                "tipo_doc": ["A"],
                 "destino": ["10000"],
                 "area_depto": ["ADM"],
                 "data_lancto": pd.to_datetime(["2025-01-01"]),

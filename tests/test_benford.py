@@ -201,7 +201,7 @@ def _ledger_frame(rows: list[tuple[str, str | None, str, float]]):
 	return pd.DataFrame(
 		{
 			"emp": [r[0] for r in rows],
-			"no_conta": [r[1] for r in rows],
+			"tipo_doc": [r[1] for r in rows],
 			"data_lancto": pd.to_datetime([r[2] for r in rows]),
 			"mont_mi": np.array([r[3] for r in rows], dtype=np.float64),
 			"extra_col": 1,
@@ -209,8 +209,8 @@ def _ledger_frame(rows: list[tuple[str, str | None, str, float]]):
 	)
 
 
-def _rows(emp: str, conta: str | None, date: str, values) -> list[tuple[str, str | None, str, float]]:
-	return [(emp, conta, date, float(v)) for v in values]
+def _rows(emp: str, tipo_doc: str | None, date: str, values) -> list[tuple[str, str | None, str, float]]:
+	return [(emp, tipo_doc, date, float(v)) for v in values]
 
 
 class _BenfordRunMixin:
@@ -267,14 +267,14 @@ class _BenfordRunMixin:
 
 		rng = np.random.default_rng(rng_seed)
 		big = np.round(np.exp(rng.uniform(0.0, 10.0, 1200)), 2)
-		rows = _rows("E1", "11111", "2025-06-01", big)
-		rows += _rows("E2", "22222", "2025-06-01", [0.47, 0.0, np.nan, 10.0, -3.5])
+		rows = _rows("E1", "1", "2025-06-01", big)
+		rows += _rows("E2", "2", "2025-06-01", [0.47, 0.0, np.nan, 10.0, -3.5])
 		rows += [("E3", None, "2025-06-02", 1.0), ("E3", "  ", "2025-06-03", 2.0)]
 		if with_score:
-			rows += _rows("E1", "11111", "2026-02-15", [9.1] * 500)  # entre treino e score: ignorado por ambos
-			rows += _rows("E1", "11111", "2026-04-10", [7.5] * 350 + [8.25] * 50)
-			rows += _rows("E2", "22222", "2026-04-11", [0.47, 10.0, -3.5])
-			rows += _rows("E4", "44444", "2026-04-12", [1.0, 2.0])
+			rows += _rows("E1", "1", "2026-02-15", [9.1] * 500)  # entre treino e score: ignorado por ambos
+			rows += _rows("E1", "1", "2026-04-10", [7.5] * 350 + [8.25] * 50)
+			rows += _rows("E2", "2", "2026-04-11", [0.47, 10.0, -3.5])
+			rows += _rows("E4", "4", "2026-04-12", [1.0, 2.0])
 		return _ledger_frame(rows)
 
 
@@ -298,8 +298,9 @@ class TestBenfordMainEndToEnd(_BenfordRunMixin, unittest.TestCase):
 			reference = json.loads((artifacts / "result_benford.json").read_text(encoding="utf-8"))
 			self.assertEqual(reference["score_only_schema_version"], benford.SCORE_ONLY_SCHEMA_VERSION)
 			self.assertEqual(reference["train_window"], {"start": "2025-01-01", "end": "2025-12-31"})
-			# no_conta NA/vazio nao forma grupo; E4 so existe no score
-			self.assertEqual(sorted(reference["groups"]), ["E1_1", "E2_2"])
+			# tipo_doc nulo/vazio vira 'AUTO' (regra de features.py) e forma grupo proprio; E4 so existe no score
+			self.assertEqual(sorted(reference["groups"]), ["E1_1", "E2_2", "E3_AUTO"])
+			self.assertEqual(reference["groups"]["E3_AUTO"]["1"]["n"], 2)
 			self.assertEqual(reference["groups"]["E2_2"]["1"]["n"], 3)  # 0.47, 10.0, -3.5 (zero e NaN excluidos)
 			self.assertEqual(reference["groups"]["E2_2"]["1"]["mad_result"], "insuficiente")
 			self.assertEqual(reference["groups"]["E1_1"]["1"]["n"], 1200)

@@ -1,6 +1,6 @@
 # doc_artifacts_schemas_operacionais.md
 
-Última versão em: 29/03/2026
+Última versão em: 28/09/2026
 
 ## 1. Objetivo
 
@@ -12,14 +12,14 @@ Campos base observados na maioria dos modelos:
 
 | Campo | Tipo observado | Significado |
 | --- | --- | --- |
-| id | string | identificador técnico do lancamento |
+| id | string | identificador técnico do lançamento (gerado pela ingestão) |
 | emp | string | empresa |
-| no_doc | string | documento contabil |
-| tipo_doc | string | tipo documental |
-| no_conta_5d | string | conta reduzida |
-| area_depto | string | area/departamento |
-| data_lancto | date/string | data do lancamento |
-| mont_mi | float | valor monetario bruto |
+| no_doc | string | número do documento SAP (documento = par `emp`, `no_doc`) |
+| tipo_doc | string | tipo de documento SAP (nulo/vazio -> "AUTO") |
+| destino | string | fornecedor/beneficiário do pagamento (campo SAP "Fornecedor") |
+| area_depto | string | área/departamento derivada de `user2` x base_users (nulo/vazio -> "AUTO") |
+| data_lancto | date/string | data do lançamento |
+| mont_mi | float | valor monetário com sinal por natureza (aplicado em features.py) |
 | mont_mi_z ou mont_mi_wz | float | valor padronizado |
 | atipico | int/bool | flag final de anomalia |
 | atipico_degree | float | score de anomalia |
@@ -28,9 +28,9 @@ Campos base observados na maioria dos modelos:
 
 Campos adicionais por modelo (quando presentes):
 
-- is_new_account
+- is_new_account (BenfordRegression; nome herdado: par (destino, area_depto) sem grupo mensal no treino)
 - is_fallback
-- shap_*e shap_tcn_*
+- `shap_*` e `shap_tcn_*`
 
 Formato:
 

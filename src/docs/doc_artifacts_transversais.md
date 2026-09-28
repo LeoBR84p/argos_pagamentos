@@ -1,6 +1,6 @@
 # doc_artifacts_transversais.md
 
-Última versão em: 01/04/2026
+Última versão em: 28/09/2026
 
 ## 1. Objetivo
 
@@ -20,14 +20,13 @@ Campos de topo:
 - feature
 - period.start_train
 - period.end_train
-- iqr_multiplier_upper_bound
-- iqr_multiplier_lower_bound
+- iqr_multiplier
 - rows
-- rows_no_conta_1d
+- rows_tipo_doc
 
 Campos por linha em rows:
 
-- no_conta_5d
+- destino
 - area_depto
 - sign
 - iqr
@@ -36,13 +35,9 @@ Campos por linha em rows:
 - avg
 - median
 
-Regra de negocio vigente:
+Campos por linha em rows_tipo_doc:
 
-- `lower_bound` e truncado para piso zero (`max(0, lower_bound)`), evitando limites negativos no dict_iqr.
-
-Campos por linha em rows_no_conta_1d:
-
-- no_conta_1d
+- tipo_doc
 - sign
 - iqr
 - lower_bound
@@ -61,9 +56,12 @@ Regua de padronizacao de magnitude usada em features.py:
 
 ### 3.2 Schema as-is observado
 
-- feature
+- feature (`mont_mi_w`)
 - mean
 - std
+- applied_to (`mont_mi_z` <- `mont_mi`, `mont_mi_wz` <- `mont_mi_w`)
+- fit_panel (`painel_train`)
+- winsorization (cortes por `tipo_doc`, informativos; o score não winsoriza)
 
 Nota: dict_iqr.json e ruler.json sao artifacts distintos e ambos ativos.
 
@@ -71,9 +69,9 @@ Nota: dict_iqr.json e ruler.json sao artifacts distintos e ambos ativos.
 
 ### 4.1 Families ativas
 
-- AE: dict_account_autoencoder.json, dict_unit_autoencoder.json
+- AE: dict_account_autoencoder.json (destino), dict_unit_autoencoder.json (area_depto)
 - IK: dict_destino_ik.json, dict_area_depto_ik.json
-- TCN: dict_account_tcnautoencoder.json, dict_unit_tcnautoencoder.json
+- TCN: dict_account_tcnautoencoder.json (destino), dict_unit_tcnautoencoder.json (area_depto)
 
 ### 4.2 Schema comum observado
 
@@ -92,8 +90,8 @@ Campos principais observados:
 
 - trained_at
 - config (ik_embedding_dim, ik_n_estimators, ik_psi, ik_random_state, ik_min_lancamentos)
-- accounts (n_included, n_excluded_rare, svd_explained_variance, knn_overlap_at_10, quality_ok, output_path)
-- units (idem)
+- accounts = destinos (n_included, n_excluded_rare, svd_explained_variance, knn_overlap_at_10, quality_ok, output_path)
+- units = area_depto (idem)
 - execution_context
 - next_step
 
@@ -101,23 +99,24 @@ Campos principais observados:
 
 Uso:
 
-- resultado da análise Benford classica (modulo _benford.py)
+- resultado da análise Benford classica (modulo `_benford.py`)
 - artefato forense estrutural, fora da pontuacao do ensemble
 
-Schema as-is observado:
+Schema (score_only_schema_version=1):
 
-- chaves por grupo (ex.: BNDE_1, BNDE_2)
-- subchaves por teste (1, 2, 12)
-- campos por teste: tipo_teste, df, calc_x2, x2_0.01, x2_0.05, mad, mad_result
+- envelope: score_only_schema_version, created_at, train_window, contagens, benford_min_n, groups
+- groups: por (emp, tipo_doc), com blocos por teste (1, 2, 12)
+- campos por teste: n, df, calc_x2, x2_0.01, x2_0.05, mad, mad_result, freq_real
+- contem so dados de START_TRAIN..END_TRAIN; o score (output/benford_score.json) e comparado a esta referencia
 
 ## 7. Arrays .npy do TCN
 
 Arquivos observados:
 
-- _train_dense.npy,_test_dense.npy,_score_dense.npy
-- _train_scalar_dense.npy,_test_scalar_dense.npy,_score_scalar_dense.npy
-- _train_account_idx.npy,_test_account_idx.npy,_score_account_idx.npy
-- _train_unit_idx.npy,_test_unit_idx.npy,_score_unit_idx.npy
+- `*_train_dense.npy`, `*_test_dense.npy`, `*_score_dense.npy`
+- `*_train_scalar_dense.npy`, `*_test_scalar_dense.npy`, `*_score_scalar_dense.npy`
+- `*_train_account_idx.npy`, `*_test_account_idx.npy`, `*_score_account_idx.npy` (índices de destino)
+- `*_train_unit_idx.npy`, `*_test_unit_idx.npy`, `*_score_unit_idx.npy` (índices de area_depto)
 
 Uso:
 
@@ -125,5 +124,5 @@ Uso:
 
 ## 8. Inconsistências as-is relevantes
 
-1. Convivencia AE + IK e intencional no estado atual (transição de ecossistema de embedding).
+1. Convivencia AE + IK e intencional no estado atual: cada autoencoder treina seus próprios dicts; IF/EIF/kNN/LOF usam os dicts IK.
 2. result_benford.json tem schema operacional proprio, diferente de modelos teoricos mais amplos com summary unificado.

@@ -89,31 +89,35 @@ class TestFeatures(unittest.TestCase):
         self.assertEqual(out["tipo_doc_hot"].tolist(), [0, 1, 0])
         self.assertNotIn("NAN", out["tipo_doc"].dropna().tolist())
 
-    def test_winsor_cuts_by_digit_and_apply(self):
-        """Verifica que extremos sao clipados por grupo do primeiro digito da conta."""
+    def test_winsor_cuts_by_tipo_doc_and_apply(self):
+        """Verifica que extremos sao clipados por grupo de tipo_doc."""
         df = pd.DataFrame(
             {
-                "destino": ["10001", "10002", "10003", "10004", "20001", "20002", "20003", "20004"],
+                "tipo_doc": ["AB", "AB", "AB", "AB", "RP", "RP", "RP", "RP"],
                 "mont_mi": [1.0, 2.0, 3.0, 1000.0, 10.0, 11.0, 12.0, 13.0],
             }
         )
-        cuts = features._winsor_cuts_by_digit(df, lower_quantile=0.25, upper_quantile=0.75)
+        cuts = features._winsor_cuts_by_tipo_doc(df, lower_quantile=0.25, upper_quantile=0.75)
         out, n_fallback = features._apply_winsor_cuts(df, cuts)
         self.assertEqual(n_fallback, 0)
         self.assertLess(_as_float(out.loc[3]), _as_float(df.loc[3, "mont_mi"]))
         self.assertAlmostEqual(_as_float(out.loc[4]), 10.75, places=4)
-        self.assertEqual(sorted(cuts["by_digit"]), ["1", "2"])
+        self.assertEqual(sorted(cuts["by_tipo_doc"]), ["AB", "RP"])
 
-    def test_winsor_null_account_is_own_group_not_n(self):
-        """Conta nula forma grupo proprio (chave None), nunca o digito 'n' de "nan"; digito novo usa o corte global."""
-        train = pd.DataFrame({"destino": pd.Categorical(["11111"] * 4 + [None] * 4), "mont_mi": [1.0, 2.0, 3.0, 4.0, 10.0, 20.0, 30.0, 40.0]})
-        cuts = features._winsor_cuts_by_digit(train, lower_quantile=0.0, upper_quantile=1.0)
-        self.assertEqual(set(cuts["by_digit"]), {"1", None})
-        self.assertNotIn("n", cuts["by_digit"])
-        self.assertEqual(cuts["by_digit"][None][:2], (10.0, 40.0))
-        test = pd.DataFrame({"destino": pd.Categorical([None, "99999", "11111"]), "mont_mi": [100.0, 100.0, 100.0]})
+    def test_winsor_auto_tipo_doc_is_own_group_and_unknown_uses_global(self):
+        """tipo_doc 'AUTO' (nulo/vazio normalizado por _tipo_doc_key) forma grupo proprio; tipo_doc novo usa o corte global."""
+        train = pd.DataFrame(
+            {
+                "tipo_doc": features._tipo_doc_key(pd.Series(["RP"] * 4 + [None, "", " ", None])),
+                "mont_mi": [1.0, 2.0, 3.0, 4.0, 10.0, 20.0, 30.0, 40.0],
+            }
+        )
+        cuts = features._winsor_cuts_by_tipo_doc(train, lower_quantile=0.0, upper_quantile=1.0)
+        self.assertEqual(set(cuts["by_tipo_doc"]), {"RP", "AUTO"})
+        self.assertEqual(cuts["by_tipo_doc"]["AUTO"][:2], (10.0, 40.0))
+        test = pd.DataFrame({"tipo_doc": ["AUTO", "ZZ", "RP"], "mont_mi": [100.0, 100.0, 100.0]})
         out, n_fallback = features._apply_winsor_cuts(test, cuts)
-        self.assertEqual(out.tolist(), [40.0, 40.0, 4.0])  # None -> grupo proprio; '9' -> global [1, 40]
+        self.assertEqual(out.tolist(), [40.0, 40.0, 4.0])  # AUTO -> grupo proprio; 'ZZ' -> global [1, 40]
         self.assertEqual(n_fallback, 1)
 
     def test_build_days_since_last_lookup(self):
@@ -198,8 +202,8 @@ class TestFeatures(unittest.TestCase):
         """Verifica que o dicionario IQR gera payload com linhas por conta e fallback global."""
         df = pd.DataFrame(
             {
-                "no_conta": ["12345", "12346", "22345", "22346"],
                 "destino": ["12345", "12346", "22345", "22346"],
+                "tipo_doc": ["AB", "AB", "RP", "RP"],
                 "area_depto": ["A", "A", "B", "B"],
                 "mont_mi": [10.0, 20.0, -10.0, -20.0],
             }
@@ -284,7 +288,6 @@ class TestFeatures(unittest.TestCase):
                 "destino": pd.Categorical(rng.choice(["11111", "12222", "23333", "24444", "31111", "45555", "49999"], n)),
                 "mont_mi": np.round(rng.normal(0, 1000, n), 2),
                 "tipo_doc": rng.choice(["AB", "RP", "D0"], n),
-                "conta_contr_5d": [None] * n,
                 "area_depto": pd.Categorical(rng.choice(["FIN", "OPS", "ADM"], n)),
             }
         )
@@ -523,7 +526,7 @@ class TestFeatures(unittest.TestCase):
         # cortes de winsorizacao e regua so no painel_train.
         _path, mean, std, _cuts = ruler_mock.call_args[0]
         train_rows = df.loc[pd.to_datetime(df["data_lancto"]) <= cutoff]
-        cuts = features._winsor_cuts_by_digit(train_rows)
+        cuts = features._winsor_cuts_by_tipo_doc(train_rows)
         expected, _ = features._apply_winsor_cuts(train_rows, cuts)
         self.assertAlmostEqual(mean, float(expected.mean()), places=10)
         self.assertAlmostEqual(std, float(expected.std(ddof=0)), places=10)
@@ -554,9 +557,9 @@ class TestFeatures(unittest.TestCase):
     @staticmethod
     def _old_iqr_rows(df: pd.DataFrame, multiplier: float) -> tuple[list[dict], list[dict]]:
         """Implementacao anterior de _save_iqr_dictionary (lambda quantile + iterrows) copiada; coluna mont_mi_w."""
-        ref = df[["no_conta", "destino", "area_depto", "mont_mi_w"]].copy()
+        ref = df[["tipo_doc", "destino", "area_depto", "mont_mi_w"]].copy()
         ref["destino"] = ref["destino"].astype(str)
-        ref["tipo_doc"] = ref["no_conta"].astype(str).str[0]
+        ref["tipo_doc"] = ref["tipo_doc"].astype(str)
         ref["area_depto"] = ref["area_depto"].astype(str)
         ref["mont_mi_w"] = pd.to_numeric(ref["mont_mi_w"], errors="coerce")
         ref = ref.dropna(subset=["mont_mi_w"])
@@ -615,7 +618,6 @@ class TestFeatures(unittest.TestCase):
         """Verifica linhas e valores identicos ao dict_iqr anterior (aplicado ao mont_mi bruto); chaves n, q1, q3."""
         df = self._make_synthetic_ledger()
         df = df.dropna(subset=["mont_mi"]).reset_index(drop=True)
-        df["no_conta"] = df["destino"].astype(str) + "00001"
         old_rows, old_rows_1d = self._old_iqr_rows(df.assign(mont_mi_w=df["mont_mi"]), 3.0)
 
         with patch("features.open", mock_open()), patch("features.json.dump") as dump_mock:
@@ -646,10 +648,11 @@ class TestFeatures(unittest.TestCase):
         self.assertEqual(sum(r["n"] for r in payload["rows_tipo_doc"]), len(df))
 
     def test_save_iqr_dictionary_na_key_is_json_null(self):
-        """Verifica que destino ausente gera chave null (nao 'nan') e nao exige no_conta."""
+        """Verifica que destino ausente gera chave null (nao 'nan'); tipo_doc chega normalizado (AUTO)."""
         df = pd.DataFrame(
             {
                 "destino": pd.array(["12345", "12345", None, None], dtype="string"),
+                "tipo_doc": features._tipo_doc_key(pd.Series(["ab", "AB", None, ""])),
                 "area_depto": ["A", "A", "B", "B"],
                 "mont_mi": [10.0, 20.0, -10.0, -20.0],
             }
@@ -660,19 +663,20 @@ class TestFeatures(unittest.TestCase):
         keys_5d = {r["destino"] for r in payload["rows"]}
         keys_1d = {r["tipo_doc"] for r in payload["rows_tipo_doc"]}
         self.assertEqual(keys_5d, {"12345", None})
-        self.assertEqual(keys_1d, {"1", None})
+        self.assertEqual(keys_1d, {"AB", "AUTO"})
         json.dumps(payload, allow_nan=False)
 
     def test_main_score_only_runs_only_build_score(self):
         """Verifica que main(score_only=True) nao chama build_train e nao recalcula ruler/dict_iqr."""
         from unittest.mock import MagicMock as MM
-        fake_df = self._make_train_df()
+        fake_df, users_df = self._as_raw_payments(self._make_train_df())
         fake_dias = pd.DataFrame({"id": fake_df["id"], "dias_ultimo": [None] * len(fake_df), "e_primeiro": [1] * len(fake_df)})
         fake_var = pd.DataFrame({"id": fake_df["id"], "log1p_var_median_3m": [0.0] * len(fake_df)})
         with (
             patch("features.get_general_logger", return_value=MM()),
             patch("features.log_execution_event") as log_mock,
             patch("features.load_data", return_value=fake_df),
+            patch("features._load_base_users", return_value=users_df),
             patch("features._build_days_since_last_lookup", return_value=fake_dias),
             patch("features._build_log1p_var_median_3m_lookup", return_value=fake_var),
             patch("features.build_train") as build_train_mock,
@@ -706,6 +710,29 @@ class TestFeatures(unittest.TestCase):
                 features.main(score_only=True)
         load_mock.assert_not_called()
 
+    @staticmethod
+    def _as_raw_payments(df: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
+        """Converte um painel sintetico no formato de base_pagamentos_raw e na base_users correspondente.
+
+        mont_mi vai em valor absoluto com o sinal em natureza (1 = negativo) e area_depto sai do
+        parquet: cada area vira o usuario "U_<area>" com vigencia unica cobrindo todas as datas,
+        de modo que main() reconstrua exatamente o mesmo mont_mi e a mesma area_depto.
+        """
+        raw_df = df.drop(columns=["area_depto"]).copy()
+        mont = pd.to_numeric(df["mont_mi"], errors="coerce")
+        raw_df["natureza"] = (mont < 0).astype("int64").to_numpy()
+        raw_df["mont_mi"] = mont.abs().to_numpy()
+        raw_df["user2"] = ("U_" + df["area_depto"].astype(str)).to_numpy()
+        areas = sorted(df["area_depto"].astype(str).unique().tolist())
+        users_df = pd.DataFrame(
+            {
+                "userid": pd.Series([f"U_{a}" for a in areas], dtype="string"),
+                "area_depto": pd.Series(areas, dtype="string"),
+                "valid_until": pd.to_datetime(["2099-12-31"] * len(areas)),
+            }
+        )
+        return raw_df, users_df
+
     def _make_train_df(self):
         """Cria um DataFrame de treino minimo compativel com build_train."""
         n = 20
@@ -716,10 +743,8 @@ class TestFeatures(unittest.TestCase):
                 "data_lancto": pd.date_range("2020-01-01", periods=n, freq="ME"),
                 "no_doc": [str(i) for i in range(n)],
                 "destino": (["10001"] * 10) + (["20001"] * 10),
-                "no_conta": (["10001"] * 10) + (["20001"] * 10),
                 "mont_mi": [float(10 + i) for i in range(n)],
                 "tipo_doc": ["AB"] * n,
-                "conta_contr_5d": [None] * n,
                 "area_depto": ["A"] * n,
             }
         )
@@ -771,13 +796,14 @@ class TestFeatures(unittest.TestCase):
     def test_main_function(self):
         """Verifica execucao do pipeline main() com todas as dependencias mockadas."""
         from unittest.mock import MagicMock as MM
-        fake_df = self._make_train_df()
+        fake_df, users_df = self._as_raw_payments(self._make_train_df())
         fake_dias = pd.DataFrame({"id": fake_df["id"], "dias_ultimo": [None] * len(fake_df), "e_primeiro": [1] * len(fake_df)})
         fake_var = pd.DataFrame({"id": fake_df["id"], "log1p_var_median_3m": [0.0] * len(fake_df)})
         with (
             patch("features.get_general_logger", return_value=MM()),
             patch("features.log_execution_event"),
             patch("features.load_data", return_value=fake_df),
+            patch("features._load_base_users", return_value=users_df),
             patch("features._build_days_since_last_lookup", return_value=fake_dias),
             patch("features._build_log1p_var_median_3m_lookup", return_value=fake_var),
             patch("features.build_train", return_value=Path("train.parquet")),
@@ -805,7 +831,6 @@ class TestFeatures(unittest.TestCase):
                 "destino": pd.Categorical(rng.choice(["11111", "12222", "21111", "31111"], n)),
                 "mont_mi": np.exp(rng.normal(6, 1.5, n)) * rng.choice([-1.0, 1.0], n, p=[0.2, 0.8]),
                 "tipo_doc": rng.choice(["AB", "RP"], n),
-                "conta_contr_5d": None,
                 "area_depto": pd.Categorical(rng.choice(["A", "B"], n)),
             }
         )
@@ -921,7 +946,7 @@ class TestFeatures(unittest.TestCase):
         """C2: main() normal e --score-only gravam painel_score_context.parquet; a ordenacao dos lookups e feita uma vez."""
         import tempfile
 
-        df = self._make_ledger_with_history(n=2000, seed=6)
+        df, users_df = self._as_raw_payments(self._make_ledger_with_history(n=2000, seed=6))
         for score_only in (False, True):
             written: dict[str, pd.DataFrame] = {}
             with tempfile.TemporaryDirectory() as tmp:
@@ -936,6 +961,7 @@ class TestFeatures(unittest.TestCase):
                     patch("features.RULER_PATH", ruler),
                     patch("features.PROCESSED_DIR"),
                     patch("features.load_data", return_value=df.copy()),
+                    patch("features._load_base_users", return_value=users_df),
                     patch("features._save_iqr_dictionary"),
                     patch("features.log_execution_event"),
                     patch("features._count_parquet_rows", return_value=0),
@@ -1089,6 +1115,7 @@ class TestFeatures(unittest.TestCase):
         df = pd.DataFrame(
             {
                 "destino": ["11111"] * 5,
+                "tipo_doc": ["AB"] * 5,
                 "area_depto": ["A"] * 5,
                 "mont_mi": [1.0, 2.0, 3.0, 4.0, 1_000_000.0],
                 "mont_mi_w": [1.0, 2.0, 3.0, 4.0, 5.0],

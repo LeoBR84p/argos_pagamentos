@@ -609,7 +609,7 @@ class TestHbosFixes(unittest.TestCase):
         """C4: apenas linhas com atipico == 1 chegam aos merges."""
         result_df = pd.DataFrame(
             {
-                "id": ["1", "2", "3"], "emp": ["E"] * 3, "no_doc": ["D"] * 3, "tipo_doc": ["AA"] * 3,
+                "id": ["1", "2", "3"], "emp": ["E"] * 3, "no_doc": ["D"] * 3, 
                 "destino": ["11001"] * 3, "area_depto": ["ADM"] * 3, "data_lancto": ["2024-01-01"] * 3,
                 "mont_mi": [1.0, 2.0, 3.0], "mont_mi_z": [0.1, 0.2, 0.3], "tipo_doc": ["1"] * 3,
                 "sign": ["positive"] * 3, "atipico": [1, 0, 1], "atipico_degree": [0.9, 0.1, 1.5],
