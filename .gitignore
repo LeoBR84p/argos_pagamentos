@@ -8,6 +8,11 @@
 !/*.txt
 !/*.py
 !.github/*
+!/tests/
+!/tests/**
+!/.gitattributes
+!/.python-version
+!/uv.lock
 
 # Ambientes e cache
 .venv/
@@ -23,6 +28,8 @@ output/*
 
 # Pastas específicas do pytest
 **/tests/mock_run/
+**/tests/end2end/
+**/aux_test/
 .coverage
 .coverage.*
 coverage.xml
@@ -46,6 +53,8 @@ nosetests.xml
 *.npy
 *.npz
 *.key
+# config.json e gerado de config.py (convert_config2json) e versionado junto
+!/src/config.json
 
 # Arquivos específicos
 FUTURE.md

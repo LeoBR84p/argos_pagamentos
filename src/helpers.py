@@ -1,26 +1,24 @@
 from __future__ import annotations
 
-from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Generator
+from typing import Any
 import getpass
 import json
 import logging
-import numpy as np
-import pandas as pd
 import sys
 import time
-import traceback
 import unittest
 
-from pathlib import Path as _Path
-
-from paths import DRIFT_MONITOR_LOG_PATH, GENERAL_LOG_PATH, LOG_DIR, TESTS_LOG_PATH
+from paths import DRIFT_MONITOR_LOG_PATH, GENERAL_LOG_PATH, TESTS_LOG_PATH
 
 
-def ensure_project_dirs(*dirs: _Path) -> None:
-    """Garante que os diretórios informados existam criando-os recursivamente."""
+def ensure_project_dirs(*dirs: Path) -> None:
+    """Cria recursivamente cada diretorio de `dirs` (usado pela ingestao antes de gravar input/processed/log).
+
+    Args:
+        dirs: Diretorios a garantir; os ja existentes sao mantidos (exist_ok=True).
+    """
     for dir_path in dirs:
         dir_path.mkdir(parents=True, exist_ok=True)
 
@@ -28,16 +26,26 @@ def ensure_project_dirs(*dirs: _Path) -> None:
 def log_pipeline_step(
     logger: logging.Logger,
     *,
-    executed_file: str | _Path,
+    executed_file: str | Path,
     step_idx: int,
     total_steps: int,
     step_name: str,
     step_start: datetime,
     result: str,
 ) -> None:
-    """Registra etapa de pipeline com formato padronizado, eliminando boilerplate."""
-    # Marcador lido pelo _monitor do Argos para atualizar barra de progresso na UI.
-    print(f"ARGOS_STEP:{step_idx}/{total_steps}", flush=True)
+    """Registra no pipeline_log.jsonl a etapa `step_idx/total_steps - step_name`, com fim = agora.
+
+    Atalho usado pela ingestao (src/ingestion.py) sobre log_execution_event.
+
+    Args:
+        logger: Logger JSONL obtido por get_general_logger.
+        executed_file: Arquivo que executou a etapa (gravado so o nome).
+        step_idx: Numero da etapa (1-based).
+        total_steps: Total de etapas do script.
+        step_name: Descricao da etapa.
+        step_start: Inicio da etapa.
+        result: Texto do campo "resultado".
+    """
     log_execution_event(
         logger,
         executed_file=executed_file,
@@ -48,69 +56,16 @@ def log_pipeline_step(
     )
 
 
-class _StepContext:
-    """Contexto mutável passado ao bloco `with pipeline_step(...) as ctx`."""
+def _get_jsonl_logger(name: str, log_path: Path) -> logging.Logger:
+    """Logger JSONL (mensagem crua por linha) gravando em `log_path`; handlers nao sao duplicados.
 
-    result: str = "ok"
-
-
-@contextmanager
-def pipeline_step(
-    logger: logging.Logger,
-    executed_file: str | _Path,
-    pbar: Any | None,
-    step_idx: int,
-    total_steps: int,
-    step_name: str,
-    *,
-    postfix: str | None = None,
-) -> Generator[_StepContext, None, None]:
-    """Context manager que cronometra, loga e avança a barra de progresso de uma etapa.
-
-    Uso::
-
-        with pipeline_step(logger, __file__, pbar, 1, total, "carregar paineis") as ctx:
-            df = _load_data()
-            ctx.result = f"rows={len(df)}"
-
-    - ``ctx.result`` pode ser atribuído dentro do bloco; o valor final é gravado no log.
-    - Em caso de exceção, ``ctx.result`` recebe ``"erro: <tipo>: <msg>"`` automaticamente
-      e o traceback é anexado antes de relançar.
-    - ``postfix`` define o texto exibido na barra; se omitido usa ``step_name``.
+    O nome do logger inclui o caminho resolvido quando `log_path` difere do padrao, entao chamadas com
+    caminhos diferentes gravam em arquivos diferentes (antes, o primeiro caminho usado valia para todos).
     """
-    ctx = _StepContext()
-    step_start = datetime.now()
-    try:
-        yield ctx
-    except Exception as exc:
-        ctx.result = f"erro: {type(exc).__name__}: {exc} | traceback={traceback.format_exc()}"
-        raise
-    finally:
-        # Marcador lido pelo _monitor do Argos para atualizar barra de progresso na UI.
-        print(f"ARGOS_STEP:{step_idx}/{total_steps}", flush=True)
-        log_execution_event(
-            logger,
-            executed_file=executed_file,
-            process_step=f"{step_idx}/{total_steps} - {step_name}",
-            start_time=step_start,
-            end_time=datetime.now(),
-            result=ctx.result,
-        )
-        if pbar is not None:
-            pbar.set_postfix_str(postfix if postfix is not None else step_name)
-            pbar.update(1)
-
-
-def get_general_logger(executed_file: str | Path, log_path: Path = GENERAL_LOG_PATH) -> logging.Logger:
-    """Create or retrieve a reusable file logger for project pipelines.
-
-    The logger writes structured JSONL records and guarantees the log folder
-    exists at the project root level.
-    """
-    LOG_DIR.mkdir(parents=True, exist_ok=True)
+    log_path = Path(log_path)
     log_path.parent.mkdir(parents=True, exist_ok=True)
 
-    logger = logging.getLogger("contabil")
+    logger = logging.getLogger(name)
     logger.setLevel(logging.INFO)
     logger.propagate = False
 
@@ -125,42 +80,31 @@ def get_general_logger(executed_file: str | Path, log_path: Path = GENERAL_LOG_P
     return logger
 
 
+def _logger_name(base: str, log_path: Path, default_path: Path) -> str:
+    resolved = Path(log_path).resolve()
+    if resolved == Path(default_path).resolve():
+        return base
+    return f"{base}.file.{resolved.as_posix()}"
+
+
+def get_general_logger(executed_file: str | Path | None = None, log_path: Path = GENERAL_LOG_PATH) -> logging.Logger:
+    """Logger do pipeline (JSONL em `log_path`, padrao log/pipeline_log.jsonl).
+
+    `executed_file` nao e usado: o arquivo de origem de cada evento e informado em log_execution_event
+    (parametro mantido porque todos os scripts chamam get_general_logger(__file__)). Grave apenas
+    eventos JSON via log_execution_event; texto puro (logger.info("...")) quebra o formato JSONL.
+    """
+    return _get_jsonl_logger(_logger_name("contabil", log_path, GENERAL_LOG_PATH), log_path)
+
+
 def get_drift_logger(log_path: Path = DRIFT_MONITOR_LOG_PATH) -> logging.Logger:
-    """Create or retrieve the drift monitor JSONL logger."""
-    LOG_DIR.mkdir(parents=True, exist_ok=True)
-    log_path.parent.mkdir(parents=True, exist_ok=True)
-
-    logger = logging.getLogger("contabil.drift")
-    logger.setLevel(logging.INFO)
-    logger.propagate = False
-
-    if logger.handlers:
-        return logger
-
-    handler = logging.FileHandler(log_path, encoding="utf-8")
-    handler.setLevel(logging.INFO)
-    handler.setFormatter(logging.Formatter("%(message)s"))
-    logger.addHandler(handler)
-    return logger
+    """Logger JSONL do monitor de drift (padrao log/drift_monitor.jsonl)."""
+    return _get_jsonl_logger(_logger_name("contabil.drift", log_path, DRIFT_MONITOR_LOG_PATH), log_path)
 
 
 def get_tests_logger(log_path: Path = TESTS_LOG_PATH) -> logging.Logger:
-    """Create or retrieve the JSONL logger dedicated to test execution summaries."""
-    LOG_DIR.mkdir(parents=True, exist_ok=True)
-    log_path.parent.mkdir(parents=True, exist_ok=True)
-
-    logger = logging.getLogger("contabil.tests")
-    logger.setLevel(logging.INFO)
-    logger.propagate = False
-
-    if logger.handlers:
-        return logger
-
-    handler = logging.FileHandler(log_path, encoding="utf-8")
-    handler.setLevel(logging.INFO)
-    handler.setFormatter(logging.Formatter("%(message)s"))
-    logger.addHandler(handler)
-    return logger
+    """Logger JSONL dos resumos de execucao de testes (padrao log/tests_log.jsonl)."""
+    return _get_jsonl_logger(_logger_name("contabil.tests", log_path, TESTS_LOG_PATH), log_path)
 
 
 def log_execution_event(
@@ -282,31 +226,8 @@ def run_logged_unittest_main(*, module_name: str = "__main__", module_file: str 
 
 
 def _format_dt(value: datetime | str | None) -> str:
-    """Formata dt."""
     if value is None:
         return ""
     if isinstance(value, datetime):
         return value.isoformat(timespec="seconds")
     return str(value)
-
-
-def _format_brl_series(series: pd.Series) -> pd.Series:
-    """Formata uma serie numerica no padrao brasileiro de forma vetorizada."""
-    arr = pd.to_numeric(series, errors="coerce").to_numpy(dtype=np.float64, copy=False)
-    out = np.full(arr.shape, "", dtype=object)
-    finite_mask = np.isfinite(arr)
-    if not np.any(finite_mask):
-        return pd.Series(out, index=series.index, dtype=object)
-
-    vals = arr[finite_mask]
-    scaled = np.rint(np.abs(vals) * 100.0).astype(np.int64)
-    int_part = scaled // 100
-    dec_part = scaled % 100
-
-    int_str = pd.Series(int_part, dtype="int64").astype(str).str.replace(r"(?<=\d)(?=(\d{3})+$)", ".", regex=True)
-    dec_str = pd.Series(dec_part, dtype="int64").astype(str).str.zfill(2)
-    sign_str = pd.Series(np.where((vals < 0.0) & (scaled != 0), "-", ""), dtype=object)
-    formatted = (sign_str + int_str + "," + dec_str).to_numpy(dtype=object, copy=False)
-
-    out[np.flatnonzero(finite_mask)] = formatted
-    return pd.Series(out, index=series.index, dtype=object)
