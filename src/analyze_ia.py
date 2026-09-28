@@ -1,3 +1,9 @@
+"""Gera relatorio de motivos de atipicidade (LLM via AWS Bedrock) para os documentos do analyze_ia_<periodo>.csv.
+
+Enriquece deterministicamente cada lancamento (sinais dos modelos, regua IQR, cadastro base_bp por destino e
+textos do pagamento de base_pagamentos_raw) e usa a LLM apenas para inferir motivo e confianca por documento.
+Nao recalcula scores nem sinais dos modelos (isso pertence a outcome_reader.py/probability.py).
+"""
 from __future__ import annotations
 
 import argparse
@@ -13,60 +19,66 @@ from pathlib import Path
 from typing import Any
 
 import boto3
-import numpy as np
 import pandas as pd
+import pyarrow as pa
 from botocore.exceptions import ProxyConnectionError
-import proxy as proxy_helper
 from tqdm import tqdm
 
+import proxy as proxy_helper
 from helpers import get_general_logger, log_execution_event
-
-from paths import (
-    ANALYZE_DIR,
-    AWS_KEY_PATH,
-    BASE_BP_PATH,
-    DICT_ACCOUNT_AUTOENCODER_PATH,
-    DICT_DESTINO_IK_PATH,
-    DICT_ACCOUNT_TCN_AUTOENCODER_PATH,
-    DICT_UNIT_AUTOENCODER_PATH,
-    DICT_AREA_DEPTO_IK_PATH,
-    DICT_UNIT_TCN_AUTOENCODER_PATH,
-    OUTPUT_DIR,
-    PANEL_SCORE_PATH,
-    RAW_LEDGER_PATH,
-    RAW_PAYMENTS_PATH,
-)
+from paths import ANALYZE_DIR, BASE_BP_PATH, OUTPUT_DIR, PANEL_SCORE_PATH, PROJ_DIR, RAW_PAYMENTS_PATH
 
 DEFAULT_MODEL_ID = "mistral.mistral-large-3-675b-instruct"
 DEFAULT_REGION = "sa-east-1"
 
-THIS_FILE = Path(__file__).resolve()
-SRC_DIR = THIS_FILE.parent
 ANALYZE_OUTPUT_DIR = ANALYZE_DIR
+ENV_LOCAL_PATH = PROJ_DIR / ".env.local"
+
+# Textos livres do pagamento (base_pagamentos_raw) exibidos no relatorio; nao entram no prompt da LLM.
+PAYMENT_TEXT_COLUMNS = ["txt_hist_completo", "txt_hist_padrao", "txt_referencia", "txt_cabecalho"]
+PAYMENT_TEXT_LABELS = {
+    "txt_hist_completo": "Texto Historico (completo)",
+    "txt_hist_padrao": "Texto Historico (padrao)",
+    "txt_referencia": "Texto Referencia",
+    "txt_cabecalho": "Texto do Cabecalho",
+}
+BASE_BP_COLUMNS = ["destino", "cpf_cnpj", "termo", "nome"]
 
 
 @dataclass
 class LLMOutput:
+    """Resposta interpretada da LLM para um documento.
+
+    Attributes:
+        motivo: Motivo de atipicidade em texto livre (ou mensagem de indisponibilidade da LLM).
+        confianca: Confianca da LLM em [0, 100]; `None` quando ausente ou nao numerica.
+        bruto: Texto bruto devolvido pela LLM; prefixo `LLM_ERROR:` indica falha na chamada.
+    """
+
     motivo: str
     confianca: float | None
     bruto: str
 
 
-@dataclass
-class EmbeddingLookup:
-    model_name: str
-    vectors_by_category: dict[str, list[float]]
-    centroid: list[float]
-    has_oov: bool
-
-
 def main() -> None:
-    """Executa o fluxo principal deste modulo."""
+    """Executa o pipeline analyze_ia em 7 etapas e grava HTML, CSV e parquet do relatorio.
+
+    Etapas: resolver caminhos; carregar CSV do outcome_reader e dados de analise (parquet
+    `analise_<periodo>.parquet` ou, na ausencia dele, painel_score + saidas dos modelos); casar
+    registros alvo; enriquecer com ids, textos do pagamento (RAW_PAYMENTS_PATH, por id) e cadastro
+    base_bp (por destino); preparar acesso a LLM; gerar uma explicacao por documento
+    (emp, no_doc, data_lancto); persistir as saidas em `output/analyze/`.
+
+    Raises:
+        FileNotFoundError: Se o CSV de entrada nao existir, ou se nem o parquet de analise nem o
+            painel_score existirem.
+        RuntimeError: Se o proxy nao puder ser configurado ou houver falha de proxy na chamada LLM.
+    """
     logger = get_general_logger(__file__)
     total_steps = 7
 
     def _log_step(step_idx: int, step_name: str, step_start: datetime, result: str) -> None:
-        """Executa log step."""
+        """Registra a etapa `step_idx` no pipeline_log com inicio em `step_start` e fim agora."""
         log_execution_event(
             logger,
             executed_file=__file__,
@@ -80,21 +92,24 @@ def main() -> None:
 
     with tqdm(total=total_steps, desc="Pipeline Analyze IA", unit="etapa") as pbar:
         step_start = datetime.now()
-        csv_path = _resolve_input_csv_path(args.csv, non_interactive=bool(getattr(args, "non_interactive", False)))
+        csv_path = _resolve_input_csv_path(args.csv, non_interactive=bool(args.non_interactive))
         if not csv_path.exists():
             raise FileNotFoundError(f"CSV nao encontrado: {csv_path}")
 
         parquet_path = _make_input_parquet_path(csv_path, args.parquet)
-        if not parquet_path.exists():
-            raise FileNotFoundError(f"Parquet nao encontrado: {parquet_path}")
+        use_score_fallback = not parquet_path.exists()
 
         output_html, output_csv, output_parquet = _resolve_output_paths(csv_path, args.output_stem)
-        _log_step(1, "resolver caminhos", step_start, f"csv={csv_path.name}; parquet={parquet_path.name}")
+        analysis_source_label = parquet_path.name if not use_score_fallback else f"{PANEL_SCORE_PATH.name} (fallback)"
+        _log_step(1, "resolver caminhos", step_start, f"csv={csv_path.name}; parquet={analysis_source_label}")
         pbar.update(1)
 
         step_start = datetime.now()
         input_df = _load_input_csv(csv_path)
-        analysis_df = _load_analysis_parquet(parquet_path)
+        if use_score_fallback:
+            analysis_df = _load_analysis_from_score_panel(PANEL_SCORE_PATH, input_df)
+        else:
+            analysis_df = _load_analysis_parquet(parquet_path)
         _log_step(2, "carregar csv e parquet", step_start, f"csv_rows={len(input_df)}; parquet_rows={len(analysis_df)}")
         pbar.update(1)
 
@@ -106,13 +121,12 @@ def main() -> None:
         )
         if args.limit is not None and args.limit > 0:
             matched = matched.head(args.limit).copy()
-        matched = _ensure_destino_column(matched)
         _log_step(3, "filtrar registros alvo", step_start, f"matched_rows={len(matched)}")
         pbar.update(1)
 
         if matched.empty:
             step_start = datetime.now()
-            html = _render_html([], csv_path.name, parquet_path.name)
+            html = _render_html([], csv_path.name, analysis_source_label)
             _save_outputs(
                 html=html,
                 rows=[],
@@ -122,7 +136,7 @@ def main() -> None:
             )
             _log_step(4, "persistir saida vazia", step_start, "sem_registros")
             pbar.update(4)
-            print(f"Nenhum registro encontrado para as chaves do CSV.")
+            print("Nenhum registro encontrado para as chaves do CSV.")
             print(f"HTML: {output_html}")
             print(f"CSV: {output_csv}")
             print(f"Parquet: {output_parquet}")
@@ -133,25 +147,20 @@ def main() -> None:
         id_lookup = _build_id_lookup_from_analysis(analysis_df, target_keys)
         matched = _attach_ids(matched, id_lookup)
         matched["id"] = matched["id"].apply(_canonical_doc_number)
-        matched = _attach_destino_from_score_panel(matched)
-        matched = _collapse_to_unique_no_doc(matched)
 
-        bp_subset = _load_base_bp_by_destino(matched["destino"])
-        enriched = matched.merge(bp_subset, on="destino", how="left")
-        payment_subset = _load_payment_info_by_doc_keys(matched)
-        enriched = enriched.merge(
-            payment_subset,
-            on=["emp_key", "no_doc_key", "data_lancto_key"],
-            how="left",
-        )
-        embedding_context_df = _build_embedding_context_for_rows(enriched)
-        enriched = enriched.merge(
-            embedding_context_df,
-            on=["id", "area_depto", "destino"],
-            how="left",
-        )
+        payments_subset = _load_payments_by_ids(matched["id"])
+        enriched = matched.merge(payments_subset, on="id", how="left")
+        enriched["destino"] = _norm_no_doc(enriched["destino"])
+        bp_subset = _load_base_bp_by_destino(enriched["destino"])
+        enriched = enriched.merge(bp_subset, on="destino", how="left")
+        # mont_mi do painel ja e o valor real com sinal por natureza (features.py); a base bruta guarda |mont_mi|.
         enriched["mont_mi_original"] = enriched["mont_mi"]
-        _log_step(4, "enriquecer com ids e base_bp", step_start, f"enriched_rows={len(enriched)}")
+        _log_step(
+            4,
+            "enriquecer com ids, pagamentos e base_bp",
+            step_start,
+            f"enriched_rows={len(enriched)}; ids_com_pagamento={len(payments_subset)}; destinos_base_bp={len(bp_subset)}",
+        )
         pbar.update(1)
 
         step_start = datetime.now()
@@ -159,11 +168,10 @@ def main() -> None:
         inference_profile_id = (args.inference_profile_id or os.getenv("AWS_BEDROCK_INFERENCE_PROFILE_ID", "").strip()) or None
         if not args.dry_run:
             _ensure_proxy_configured_for_bedrock(
-                non_interactive=bool(getattr(args, "non_interactive", False)),
-                skip_proxy_setup=bool(getattr(args, "skip_proxy_setup", False)),
+                non_interactive=bool(args.non_interactive),
+                skip_proxy_setup=bool(args.skip_proxy_setup),
             )
-            token_file = Path(args.aws_token_file) if args.aws_token_file else AWS_KEY_PATH
-            _prepare_token(token_file)
+            _prepare_token()
             bedrock_client = _build_bedrock_client(args.region)
             invoke_target = inference_profile_id or args.model_id
             mode_result = f"llm_on; invoke_target={invoke_target}; region={args.region}"
@@ -177,44 +185,50 @@ def main() -> None:
         llm_ok_count = 0
         llm_error_count = 0
         first_non_proxy_error_logged = False
-        records = enriched.to_dict(orient="records")
-        total_groups = len(records)
+        group_cols = ["emp", "no_doc", "data_lancto"]
+        grouped_records = list(enriched.groupby(group_cols, dropna=False, sort=False))
+        total_groups = len(grouped_records)
 
-        for row_dict in tqdm(
-            records,
+        for (emp_key, no_doc_key, _data_key), group_df in tqdm(
+            grouped_records,
             total=total_groups,
-            desc="Gerando explicacoes IA (por registro)",
-            unit="registro",
+            desc="Gerando explicacoes IA (por grupo)",
+            unit="grupo",
         ):
-            row_s = pd.Series(row_dict)
-            modelos = _extract_signaled_models(row_s)
-            data_lancto_ts = pd.to_datetime(pd.Series([row_s.get("data_lancto")]), errors="coerce").iloc[0]
-            data_lancto_fmt = data_lancto_ts.strftime("%d/%m/%Y") if pd.notna(data_lancto_ts) else ""
+            group_items: list[dict[str, Any]] = []
+            models_union: set[str] = set()
+            data_lancto_fmt = ""
 
-            llm_payload = {
-                "emp": row_s.get("emp"),
-                "no_doc": row_s.get("no_doc"),
-                "data_lancto": data_lancto_fmt,
-                "n_registros_grupo": 1,
-                "n_modelos_sinalizado": int(len(modelos)),
-                "modelos_detectaram": sorted(modelos),
-                "area_depto_envolvidos": [str(row_s.get("area_depto") or "").strip()],
-                "destinos_envolvidos": [_canonical_doc_number(row_s.get("destino"))],
-                "registro": {
+            for row_dict in group_df.to_dict(orient="records"):
+                row_s = pd.Series(row_dict)
+                modelos = _extract_signaled_models(row_s)
+                models_union.update(modelos)
+
+                data_lancto_ts = pd.to_datetime(pd.Series([row_s.get("data_lancto")]), errors="coerce").iloc[0]
+                if not data_lancto_fmt and pd.notna(data_lancto_ts):
+                    data_lancto_fmt = data_lancto_ts.strftime("%d/%m/%Y")
+
+                item_payload = {
                     "area_depto": row_s.get("area_depto"),
                     "id": _canonical_doc_number(row_s.get("id")),
                     "destino": _canonical_doc_number(row_s.get("destino")),
                     "cpf_cnpj": _canonical_doc_number(row_s.get("cpf_cnpj")),
-                    "termo": row_s.get("termo"),
-                    "nome": row_s.get("nome"),
+                    "termo": _safe_strip(row_s.get("termo")),
+                    "nome": _safe_strip(row_s.get("nome")),
                     "mont_mi": _round_2(row_s.get("mont_mi_original")),
-                    "avg": _round_2(row_s.get("avg")),
-                    "median": _round_2(row_s.get("median")),
-                    "lower_bound": _round_2(row_s.get("lower_bound")),
-                    "upper_bound": _round_2(row_s.get("upper_bound")),
+                    "n_modelos_sinalizado": len(modelos),
                     "features_context": _extract_feature_context(row_s),
-                    "embedding_context": row_s.get("embedding_context"),
-                },
+                }
+                group_items.append(_prune_empty_dict(item_payload))
+
+            llm_payload = {
+                "emp": emp_key,
+                "no_doc": no_doc_key,
+                "data_lancto": data_lancto_fmt,
+                "n_registros_grupo": int(len(group_items)),
+                "n_modelos_sinalizado": int(len(models_union)),
+                "modelos_detectaram": sorted(models_union),
+                "registros_grupo": group_items,
             }
             llm_payload = _prune_empty_dict(llm_payload)
 
@@ -235,48 +249,16 @@ def main() -> None:
                 if llm.bruto.startswith("LLM_ERROR:"):
                     llm_error_count += 1
                     if not first_non_proxy_error_logged:
-                        logger.warning("Falha nao-proxy na LLM detectada; mantendo envio 1 a 1 por registro.")
-                        logger.warning("Detalhe da falha LLM: %s", llm.bruto[:500])
+                        _log_note(
+                            logger,
+                            f"Falha nao-proxy na LLM detectada; mantendo envio 1 a 1 por grupo. Detalhe: {llm.bruto[:500]}",
+                        )
                         first_non_proxy_error_logged = True
                 else:
                     llm_ok_count += 1
 
-            rows.append(
-                {
-                    "csv_row": _safe_int(row_s.get("csv_row"), default=0),
-                    "emp": row_s.get("emp"),
-                    "no_doc": row_s.get("no_doc"),
-                    "data_lancto_fmt": data_lancto_fmt,
-                    "area_depto": row_s.get("area_depto"),
-                    "id": _canonical_doc_number(row_s.get("id", "")),
-                    "destino": _canonical_doc_number(row_s.get("destino", "")),
-                    "cpf_cnpj": _canonical_doc_number(row_s.get("cpf_cnpj", "")),
-                    "termo": row_s.get("termo"),
-                    "nome": row_s.get("nome"),
-                    "mont_mi_original": _safe_float(row_s.get("mont_mi_original")),
-                    "mont_mi_original_fmt": _format_brl(row_s.get("mont_mi_original"), decimals=2),
-                    "score_r_pct": _safe_float(row_s.get("score_r_pct")),
-                    "n_modelos_sinalizado": len(modelos),
-                    "modelos_detectaram": sorted(modelos),
-                    "avg": _safe_float(row_s.get("avg")),
-                    "median": _safe_float(row_s.get("median")),
-                    "lower_bound": _safe_float(row_s.get("lower_bound")),
-                    "upper_bound": _safe_float(row_s.get("upper_bound")),
-                    "avg_fmt": _format_brl(row_s.get("avg"), decimals=2),
-                    "median_fmt": _format_brl(row_s.get("median"), decimals=2),
-                    "lower_bound_fmt": _format_brl(row_s.get("lower_bound"), decimals=2),
-                    "upper_bound_fmt": _format_brl(row_s.get("upper_bound"), decimals=2),
-                    "txt_hist_completo": _safe_strip(row_s.get("txt_hist_completo")),
-                    "txt_hist_padrao": _safe_strip(row_s.get("txt_hist_padrao")),
-                    "txt_referencia": _safe_strip(row_s.get("txt_referencia")),
-                    "txt_cabecalho": _safe_strip(row_s.get("txt_cabecalho")),
-                    "features_context": _extract_feature_context(row_s),
-                    "embedding_context": row_s.get("embedding_context"),
-                    "motivo_atipicidade": llm.motivo,
-                    "confianca_ia": llm.confianca,
-                    "llm_bruto": llm.bruto,
-                }
-            )
+            for row_dict in group_df.to_dict(orient="records"):
+                rows.append(_build_output_row(pd.Series(row_dict), models_union, llm))
         _log_step(
             6,
             "gerar explicacoes llm",
@@ -289,7 +271,7 @@ def main() -> None:
         pbar.update(1)
 
         step_start = datetime.now()
-        html = _render_html(rows, csv_path.name, parquet_path.name)
+        html = _render_html(rows, csv_path.name, analysis_source_label)
         _save_outputs(
             html=html,
             rows=rows,
@@ -307,7 +289,12 @@ def main() -> None:
 
 
 def parse_args() -> argparse.Namespace:
-    """Interpreta args."""
+    """Interpreta os argumentos de linha de comando do analyze_ia.
+
+    Returns:
+        Namespace com `csv`, `parquet`, `output_stem`, `model_id`, `inference_profile_id`, `region`,
+        `limit`, `dry_run`, `non_interactive` e `skip_proxy_setup`.
+    """
     parser = argparse.ArgumentParser(
         description=(
             "Enriquece registros do analyze_ia_[period].csv com dados deterministas em Python "
@@ -343,11 +330,6 @@ def parse_args() -> argparse.Namespace:
             "Para Mistral Large 3, use regiao com In-Region habilitado (ex.: sa-east-1)."
         ),
     )
-    parser.add_argument(
-        "--aws-token-file",
-        default=None,
-        help=f"Arquivo de chave AWS. Se omitido, usa {AWS_KEY_PATH.name} no root.",
-    )
     parser.add_argument("--limit", type=int, default=None, help="Limita quantidade de registros analisados")
     parser.add_argument(
         "--dry-run",
@@ -371,7 +353,17 @@ def parse_args() -> argparse.Namespace:
 
 
 def _infer_period_from_csv_name(path: Path) -> str:
-    """Executa infer period from csv name."""
+    """Extrai o periodo do nome `analyze_ia_<periodo>.csv` (aceita a grafia antiga `analyse_ia_`).
+
+    Args:
+        path: Caminho do CSV de entrada.
+
+    Returns:
+        Texto do periodo (ex.: `202510-202512`).
+
+    Raises:
+        ValueError: Se o nome nao seguir o padrao esperado.
+    """
     patterns = [r"^analyze_ia_(.+)\.csv$", r"^analyse_ia_(.+)\.csv$"]
     for pattern in patterns:
         m = re.match(pattern, path.name, flags=re.IGNORECASE)
@@ -383,13 +375,27 @@ def _infer_period_from_csv_name(path: Path) -> str:
 
 
 def _resolve_input_csv_path(explicit_csv: str | None, *, non_interactive: bool = False) -> Path:
-    """Executa resolve input csv path."""
+    """Resolve o CSV de entrada: explicito, mais recente em output/ ou escolhido interativamente.
+
+    Caminho explicito inexistente e reinterpretado como relativo a `OUTPUT_DIR` (a existencia
+    e verificada em main). Sem CSV explicito, lista `analyze_ia_*.csv` por data de modificacao e
+    usa o mais recente quando nao interativo; em terminal, pede o indice ao usuario.
+
+    Args:
+        explicit_csv: Caminho informado em `--csv`, ou `None`.
+        non_interactive: Se True, nunca pergunta ao usuario.
+
+    Returns:
+        Caminho do CSV selecionado.
+
+    Raises:
+        FileNotFoundError: Se nenhum `analyze_ia_*.csv` existir em `OUTPUT_DIR`.
+    """
     if explicit_csv:
         candidate = Path(explicit_csv)
         if candidate.exists():
             return candidate
-        fallback = OUTPUT_DIR / explicit_csv
-        return fallback
+        return OUTPUT_DIR / explicit_csv
 
     candidates = sorted(
         list(OUTPUT_DIR.glob("analyze_ia_*.csv")) + list(OUTPUT_DIR.glob("analyse_ia_*.csv")),
@@ -418,30 +424,25 @@ def _resolve_input_csv_path(explicit_csv: str | None, *, non_interactive: bool =
         print("Selecao invalida. Informe um numero da lista.")
 
 
-def _parse_brl_number(value: Any) -> float | None:
-    """Converte string em formato BR (`1.234,56`) ou numero nativo para `float`.
+def _is_missing_scalar(value: Any) -> bool:
+    """Indica se `value` e um escalar nulo (None, NaN, NaT ou pd.NA); listas e dicts nunca sao nulos."""
+    return bool(pd.api.types.is_scalar(value) and pd.isna(value))
 
-    Aceita tres entradas: `None` (retorna `None`), numero (`int`/`float`,
-    convertido direto e protegido contra `NaN`), ou string com separadores BR.
-    A conversao remove pontos de milhar e troca virgula decimal por ponto
-    antes de `float(...)`. Retorna `None` para entradas vazias ou nao
-    interpretaveis em vez de levantar excecao.
+
+def _parse_brl_number(value: Any) -> float | None:
+    """Converte numero nativo ou texto no formato BR (`1.234,56`) para `float`.
 
     Args:
-        value: Valor numerico ou texto a ser convertido.
+        value: Numero, texto BR ou nulo.
 
     Returns:
-        `float` interpretado, ou `None` quando a conversao nao e possivel.
+        Valor convertido, ou `None` para nulo, texto vazio ou nao numerico.
     """
     if value is None:
         return None
     if isinstance(value, (int, float)):
-        try:
-            if pd.isna(value):
-                return None
-        except TypeError:
-            # pd.isna levanta TypeError para tipos ambíguos; tratar como não-nulo
-            pass
+        if _is_missing_scalar(value):
+            return None
         return float(value)
     text = str(value).strip()
     if not text:
@@ -454,15 +455,16 @@ def _parse_brl_number(value: Any) -> float | None:
 
 
 def _canonical_doc_number(value: Any) -> str:
-    """Executa canonical doc number."""
-    if value is None:
+    """Normaliza codigos (id, destino, cpf_cnpj) para texto: `'123.0'` vira `'123'`, nulo vira `''`.
+
+    Args:
+        value: Codigo em qualquer tipo.
+
+    Returns:
+        Texto sem espacos e sem sufixo decimal `.0` em codigos numericos.
+    """
+    if value is None or _is_missing_scalar(value):
         return ""
-    try:
-        if pd.isna(value):
-            return ""
-    except TypeError:
-        # pd.isna levanta TypeError para tipos ambíguos; tratar como não-nulo
-        pass
     text = str(value).strip()
     if not text:
         return ""
@@ -472,7 +474,14 @@ def _canonical_doc_number(value: Any) -> str:
 
 
 def _round_2(value: Any) -> float | int | None:
-    """Executa round 2."""
+    """Arredonda para 2 casas para o prompt; zero vira `None` e valores inteiros viram `int`.
+
+    Args:
+        value: Valor numerico ou conversivel por `float`.
+
+    Returns:
+        Numero arredondado, ou `None` para nulo, nao numerico ou |valor| < 1e-12 apos arredondar.
+    """
     num = _safe_float(value)
     if num is None:
         return None
@@ -485,18 +494,16 @@ def _round_2(value: Any) -> float | int | None:
 
 
 def _normalize_prompt_value(value: Any) -> Any:
-    """Normaliza valor para insercao em prompt textual da LLM.
+    """Normaliza um valor para o payload da LLM, reduzindo tokens e padronizando numeros.
 
-    Strings vazias viram `None`; strings que parecem numero BR sao convertidas
-    via `_parse_brl_number` e arredondadas a duas casas; numeros nativos sao
-    arredondados; demais tipos sao retornados sem alteracao. O objetivo e
-    minimizar tokens e padronizar o formato numerico apresentado a LLM.
+    Texto vazio vira `None`; texto numerico BR vira numero arredondado (`_round_2`); numeros
+    nativos sao arredondados; demais tipos passam inalterados.
 
     Args:
-        value: Valor bruto vindo do dataframe ou da regua.
+        value: Valor bruto de uma coluna do registro.
 
     Returns:
-        Valor normalizado (numero arredondado, string limpa ou `None`).
+        Valor normalizado ou `None`.
     """
     if value is None:
         return None
@@ -517,18 +524,13 @@ def _normalize_prompt_value(value: Any) -> Any:
 
 
 def _prune_empty_dict(payload: dict[str, Any]) -> dict[str, Any]:
-    """Remove recursivamente chaves com valores nulos/vazios de um dicionario.
-
-    Considera vazios: `None`, strings com whitespace, listas vazias e
-    sub-dicts que ficam vazios apos a poda recursiva. Util para reduzir o
-    payload enviado a LLM, evitando ruido em `motivo_atipicidade` e economia
-    de tokens.
+    """Remove recursivamente chaves com `None`, texto em branco, lista vazia ou dict vazio.
 
     Args:
-        payload: Dicionario potencialmente com chaves vazias.
+        payload: Dicionario do payload da LLM.
 
     Returns:
-        Novo dicionario contendo apenas chaves com valores nao-vazios.
+        Novo dicionario apenas com valores nao vazios (zero numerico e mantido).
     """
     out: dict[str, Any] = {}
     for key, value in payload.items():
@@ -549,7 +551,15 @@ def _prune_empty_dict(payload: dict[str, Any]) -> dict[str, Any]:
 
 
 def _format_brl(value: Any, decimals: int = 2) -> str:
-    """Formata brl."""
+    """Formata numero no padrao BR (`1.234,56`).
+
+    Args:
+        value: Numero ou texto BR.
+        decimals: Casas decimais (negativos viram 0).
+
+    Returns:
+        Texto formatado, ou `''` quando `value` nao e numerico.
+    """
     num = _parse_brl_number(value)
     if num is None:
         return ""
@@ -558,12 +568,12 @@ def _format_brl(value: Any, decimals: int = 2) -> str:
 
 
 def _norm_emp(series: pd.Series) -> pd.Series:
-    """Executa norm emp."""
+    """Normaliza a chave `emp` para texto sem espacos e em maiusculas."""
     return series.astype("string").str.strip().str.upper()
 
 
 def _norm_no_doc(series: pd.Series) -> pd.Series:
-    """Executa norm no doc."""
+    """Normaliza codigos (no_doc, destino) para texto sem espacos e sem sufixo `.0` quando numericos."""
     as_str = series.astype("string").str.strip()
     numeric_mask = as_str.str.fullmatch(r"[-+]?\d+(\.0+)?", na=False)
     out = as_str.copy()
@@ -572,7 +582,7 @@ def _norm_no_doc(series: pd.Series) -> pd.Series:
 
 
 def _norm_date_ddmmyyyy(series: pd.Series) -> pd.Series:
-    """Executa norm date ddmmyyyy."""
+    """Converte datas `dd/mm/aaaa` (com parse livre dayfirst para os demais formatos) em datas normalizadas."""
     parsed = pd.to_datetime(series, format="%d/%m/%Y", errors="coerce", dayfirst=True)
     fallback = pd.to_datetime(series, errors="coerce", dayfirst=True)
     out = parsed.fillna(fallback)
@@ -580,70 +590,23 @@ def _norm_date_ddmmyyyy(series: pd.Series) -> pd.Series:
 
 
 def _norm_date_any(series: pd.Series) -> pd.Series:
-    """Executa norm date any."""
+    """Converte datas em qualquer formato reconhecido pelo pandas (dayfirst) em datas normalizadas."""
     return pd.to_datetime(series, errors="coerce", dayfirst=True).dt.normalize()
 
 
-def _ensure_destino_column(df: pd.DataFrame) -> pd.DataFrame:
-    """Garante coluna destino com fallback para no_conta_5d em cenarios legados."""
-    out = df.copy()
-    if "destino" not in out.columns and "no_doc" in out.columns:
-        out["destino"] = out["no_doc"]
-    if "destino" not in out.columns and "no_conta_5d" in out.columns:
-        out["destino"] = out["no_conta_5d"]
-    if "destino" not in out.columns:
-        out["destino"] = ""
-    out["destino"] = _norm_no_doc(out["destino"])
-    return out
-
-
-def _attach_destino_from_score_panel(df: pd.DataFrame) -> pd.DataFrame:
-    """Enriquece destino a partir do PAINEL_FIT pelas chaves de emp/no_doc/data_lancto."""
-    out = _ensure_destino_column(df)
-    if not PANEL_SCORE_PATH.exists():
-        return out
-
-    try:
-        score_df = pd.read_parquet(PANEL_SCORE_PATH, columns=["emp", "no_doc", "data_lancto", "destino"])
-    except Exception as exc:  # noqa: BLE001 - log e segue sem enriquecimento
-        get_general_logger(__file__).warning(
-            "falha ao ler PANEL_SCORE para enriquecer destino: %s", exc
-        )
-        return out
-
-    score_df["emp_key"] = _norm_emp(score_df["emp"])
-    score_df["no_doc_key"] = _norm_no_doc(score_df["no_doc"])
-    score_df["data_lancto_key"] = _norm_date_any(score_df["data_lancto"])
-    score_df["destino"] = _norm_no_doc(score_df["destino"])
-    score_df = score_df[
-        ["emp_key", "no_doc_key", "data_lancto_key", "destino"]
-    ].dropna(subset=["emp_key", "no_doc_key", "data_lancto_key", "destino"]).drop_duplicates()
-
-    merged = out.merge(
-        score_df,
-        on=["emp_key", "no_doc_key", "data_lancto_key"],
-        how="left",
-        suffixes=("", "_score"),
-    )
-    merged["destino"] = merged["destino_score"].where(
-        merged["destino_score"].notna() & merged["destino_score"].astype("string").str.strip().ne(""),
-        merged["destino"],
-    )
-    merged = merged.drop(columns=["destino_score"], errors="ignore")
-    merged["destino"] = _norm_no_doc(merged["destino"])
-    return merged
-
-
-def _collapse_to_unique_no_doc(df: pd.DataFrame) -> pd.DataFrame:
-    """Garante um registro por no_doc mantendo a primeira ocorrencia por ordem de CSV."""
-    if df.empty:
-        return df
-    ordered = df.sort_values(["csv_row", "emp", "no_doc", "data_lancto"], kind="stable").copy()
-    return ordered.drop_duplicates(subset=["emp", "no_doc"], keep="first").reset_index(drop=True)
-
-
 def _load_input_csv(csv_path: Path) -> pd.DataFrame:
-    """Carrega input csv."""
+    """Le o CSV do outcome_reader e cria as chaves de juncao por documento.
+
+    Args:
+        csv_path: CSV `;` com colunas `emp`, `no_doc`, `data_lancto` e, opcionalmente, `score_r_pct`.
+
+    Returns:
+        DataFrame com `csv_row` (1-based), `emp_key`, `no_doc_key`, `data_lancto_key` e `score_r_pct`
+        normalizado em [0, 100]; linhas com data invalida sao descartadas.
+
+    Raises:
+        ValueError: Se faltar alguma coluna obrigatoria.
+    """
     df = pd.read_csv(csv_path, sep=";", encoding="utf-8-sig", dtype=str)
     expected = {"emp", "no_doc", "data_lancto"}
     missing = expected - set(df.columns)
@@ -662,20 +625,207 @@ def _load_input_csv(csv_path: Path) -> pd.DataFrame:
     return out
 
 
+_AE_SHAP_COLS: list[str] = [
+    "shap_mont_mi_z", "shap_tipo_doc_hot", "shap_sin_data", "shap_cos_data",
+    "shap_dias_ultimo", "shap_e_primeiro", "shap_log1p_var_median_3m",
+]
+_TCN_SHAP_COLS: list[str] = [
+    "shap_peak_timestep", "shap_peak_contribution", "shap_mont_mi_z",
+    "shap_tipo_doc_hot", "shap_sin_data", "shap_cos_data",
+    "shap_dias_ultimo", "shap_e_primeiro", "shap_log1p_var_median_3m",
+]
+_ENSEMBLE_MODELS: list[str] = [
+    "isoforest", "lof", "autoencoder", "tcnautoencoder", "ecod", "hbos", "copod",
+    "benfordregression", "kdeadaptive", "eif", "knn", "fastabod", "mcd", "gmm",
+]
+
+
+def _load_model_for_ensemble(
+    path: Path,
+    target_ids: set[str],
+    extra_cols: list[str] | None = None,
+) -> tuple[pd.DataFrame, float]:
+    """Le a saida parquet de um modelo filtrada aos ids alvo.
+
+    Args:
+        path: Parquet de saida do modelo (`output/<modelo>.parquet`).
+        target_ids: Ids canonicos dos registros do relatorio.
+        extra_cols: Colunas adicionais (ex.: SHAP) mantidas quando existirem.
+
+    Returns:
+        Tupla `(df, max_atipico_degree)`: df com `_id_key`, deduplicado por id; o maximo de
+        |atipico_degree| em todo o arquivo (1.0 quando ausente ou nulo). Arquivo ausente ou
+        ilegivel devolve `(DataFrame vazio, 1.0)`.
+    """
+    if not path.exists():
+        return pd.DataFrame(), 1.0
+    try:
+        df = pd.read_parquet(path, engine="pyarrow")
+    except (OSError, pa.ArrowException) as exc:
+        # Fallback (argos_account): modelo ilegivel conta como "nao sinalizou" para nao abortar o relatorio.
+        _log_note(get_general_logger(__file__), f"falha ao ler saida do modelo {path.name}: {exc}", level="erro")
+        return pd.DataFrame(), 1.0
+
+    max_deg = 1.0
+    if "atipico_degree" in df.columns:
+        raw_max = float(df["atipico_degree"].abs().max())
+        if raw_max > 0:
+            max_deg = raw_max
+
+    want = ["id"]
+    for c in (["atipico", "atipico_degree"] + (extra_cols or [])):
+        if c in df.columns and c not in want:
+            want.append(c)
+
+    df = df[want].copy()
+    df["_id_key"] = df["id"].apply(_canonical_doc_number)
+    df = df[df["_id_key"].isin(target_ids)].drop_duplicates(subset=["_id_key"]).copy()
+    return df, max_deg
+
+
+def _load_analysis_from_score_panel(panel_score_path: Path, input_df: pd.DataFrame) -> pd.DataFrame:
+    """Monta o dataset de analise a partir do painel_score e das saidas parquet de todos os modelos.
+
+    Equivale ao `analise_<periodo>.parquet`: filtra o painel as chaves do CSV, junta limites e
+    medias do IQR e, para cada modelo, `atipico_<m>`, `atipico_degree_<m>`, o grau relativo
+    `atipico_degree_<m>_pct` (|grau| / maximo do modelo, em [0, 1]) e os SHAP dos autoencoders.
+    Modelos sem arquivo ficam com sinal 0.
+
+    Args:
+        panel_score_path: Caminho do painel_score.parquet.
+        input_df: Saida de `_load_input_csv` (usa `emp_key`, `no_doc_key`, `data_lancto_key`).
+
+    Returns:
+        DataFrame com colunas do painel, chaves normalizadas e colunas por modelo.
+
+    Raises:
+        FileNotFoundError: Se o painel_score nao existir.
+    """
+    if not panel_score_path.exists():
+        raise FileNotFoundError(
+            f"Parquet de analise nao encontrado e painel_score tambem ausente: {panel_score_path}"
+        )
+
+    base_cols = [
+        "id", "emp", "data_lancto", "no_doc", "destino", "mont_mi",
+        "tipo_doc", "tipo_doc_hot", "area_depto", "dias_ultimo", "e_primeiro",
+    ]
+    score_df = pd.read_parquet(panel_score_path, engine="pyarrow", columns=base_cols)
+    score_df["emp_key"] = _norm_emp(score_df["emp"])
+    score_df["no_doc_key"] = _norm_no_doc(score_df["no_doc"])
+    score_df["data_lancto_key"] = _norm_date_any(score_df["data_lancto"])
+    score_df = score_df.dropna(subset=["data_lancto_key"]).copy()
+
+    keys = input_df[["emp_key", "no_doc_key", "data_lancto_key"]].drop_duplicates()
+    out = score_df.merge(keys, on=["emp_key", "no_doc_key", "data_lancto_key"], how="inner").copy()
+    if out.empty:
+        return out
+
+    out["_id_key"] = out["id"].apply(_canonical_doc_number)
+    target_ids: set[str] = set(out["_id_key"])
+
+    iqr_df, _ = _load_model_for_ensemble(
+        OUTPUT_DIR / "iqr.parquet", target_ids,
+        extra_cols=["upper_bound", "lower_bound", "avg", "median"],
+    )
+    if not iqr_df.empty:
+        iqr_df = iqr_df.rename(columns={"atipico": "atipico_iqr"})
+        iqr_df["signal"] = iqr_df["atipico_iqr"]
+        iqr_merge = [c for c in ["_id_key", "upper_bound", "lower_bound", "avg", "median", "signal", "atipico_iqr"] if c in iqr_df.columns]
+        out = out.merge(iqr_df[iqr_merge], on="_id_key", how="left")
+    else:
+        for c in ["upper_bound", "lower_bound", "avg", "median"]:
+            out[c] = None
+        out["signal"] = 0
+        out["atipico_iqr"] = 0
+    out["atipico_iqr"] = pd.to_numeric(out["atipico_iqr"], errors="coerce").fillna(0).astype("int8")
+    out["signal"] = pd.to_numeric(out["signal"], errors="coerce").fillna(0).astype("int8")
+    out["atipico_degree_iqr"] = 0.0
+    out["atipico_degree_iqr_pct"] = 0.0
+
+    for model in _ENSEMBLE_MODELS:
+        out = _merge_model_signals(out, model, target_ids)
+
+    out = out.drop(columns=["_id_key"])
+    return out
+
+
+def _merge_model_signals(out: pd.DataFrame, model: str, target_ids: set[str]) -> pd.DataFrame:
+    """Junta em `out` (por `_id_key`) o sinal, o grau e o grau relativo de um modelo.
+
+    SHAP do autoencoder mantem o nome; SHAP do TCN e renomeado de `shap_X` para `shap_tcn_X`.
+    Colunas ausentes sao criadas com 0 e nulos viram 0.
+
+    Args:
+        out: Dataset de analise com `_id_key`.
+        model: Nome do modelo (arquivo `output/<model>.parquet`).
+        target_ids: Ids canonicos dos registros alvo.
+
+    Returns:
+        `out` com `atipico_<model>` (int8), `atipico_degree_<model>` e `atipico_degree_<model>_pct`.
+    """
+    extra: list[str] = (
+        _AE_SHAP_COLS if model == "autoencoder"
+        else (_TCN_SHAP_COLS if model == "tcnautoencoder" else [])
+    )
+    m_df, max_deg = _load_model_for_ensemble(OUTPUT_DIR / f"{model}.parquet", target_ids, extra)
+
+    atipico_col = f"atipico_{model}"
+    degree_col = f"atipico_degree_{model}"
+    pct_col = f"atipico_degree_{model}_pct"
+
+    if not m_df.empty:
+        rename_map: dict[str, str] = {}
+        if "atipico" in m_df.columns:
+            rename_map["atipico"] = atipico_col
+        if "atipico_degree" in m_df.columns:
+            rename_map["atipico_degree"] = degree_col
+        if model == "tcnautoencoder":
+            for c in _TCN_SHAP_COLS:
+                if c in m_df.columns:
+                    rename_map[c] = "shap_tcn_" + c[5:]
+        m_df = m_df.rename(columns=rename_map)
+        if degree_col in m_df.columns:
+            m_df[pct_col] = (m_df[degree_col].abs() / max_deg).clip(0, 1)
+
+        keep = ["_id_key"] + [c for c in [atipico_col, degree_col, pct_col] if c in m_df.columns]
+        if model == "autoencoder":
+            keep += [c for c in _AE_SHAP_COLS if c in m_df.columns]
+        elif model == "tcnautoencoder":
+            keep += [f"shap_tcn_{c[5:]}" for c in _TCN_SHAP_COLS if f"shap_tcn_{c[5:]}" in m_df.columns]
+        out = out.merge(m_df[keep], on="_id_key", how="left")
+
+    if atipico_col not in out.columns:
+        out[atipico_col] = 0
+    if degree_col not in out.columns:
+        out[degree_col] = 0.0
+    if pct_col not in out.columns:
+        out[pct_col] = 0.0
+    out[atipico_col] = pd.to_numeric(out[atipico_col], errors="coerce").fillna(0).astype("int8")
+    out[degree_col] = pd.to_numeric(out[degree_col], errors="coerce").fillna(0.0)
+    out[pct_col] = pd.to_numeric(out[pct_col], errors="coerce").fillna(0.0)
+    return out
+
+
 def _load_analysis_parquet(parquet_path: Path) -> pd.DataFrame:
-    """Carrega analysis parquet."""
-    df = pd.read_parquet(parquet_path)
-    required_common = {"emp", "no_doc", "data_lancto", "area_depto", "mont_mi"}
-    has_destino = "destino" in set(df.columns)
-    has_no_conta_5d = "no_conta_5d" in set(df.columns)
-    required = set(required_common)
-    if not has_destino and not has_no_conta_5d:
-        required.add("destino")
+    """Le o `analise_<periodo>.parquet` e cria as chaves de juncao por documento.
+
+    Args:
+        parquet_path: Parquet de analise com `emp`, `no_doc`, `data_lancto`, `destino`, `area_depto`, `mont_mi`.
+
+    Returns:
+        DataFrame com `emp_key`, `no_doc_key` e `data_lancto_key`; linhas sem data valida sao descartadas.
+
+    Raises:
+        ValueError: Se faltar alguma coluna obrigatoria.
+    """
+    df = pd.read_parquet(parquet_path, engine="pyarrow")
+    required = {"emp", "no_doc", "data_lancto", "destino", "area_depto", "mont_mi"}
     missing = required - set(df.columns)
     if missing:
         raise ValueError(f"Parquet sem colunas obrigatorias: {sorted(missing)}")
 
-    out = _ensure_destino_column(df)
+    out = df.copy()
     out["emp_key"] = _norm_emp(out["emp"])
     out["no_doc_key"] = _norm_no_doc(out["no_doc"])
     out["data_lancto_key"] = _norm_date_any(out["data_lancto"])
@@ -684,30 +834,50 @@ def _load_analysis_parquet(parquet_path: Path) -> pd.DataFrame:
 
 
 def _build_id_lookup_from_analysis(analysis_df: pd.DataFrame, target_keys: pd.DataFrame) -> pd.DataFrame:
-    """Constroi id lookup from analysis."""
-    normalized = _ensure_destino_column(analysis_df)
-    key_entity_col = "destino" if "destino" in normalized.columns else "no_conta_5d"
-    cols = ["id", "emp_key", "no_doc_key", "data_lancto_key", key_entity_col, "area_depto", "mont_mi"]
+    """Extrai do dataset de analise os candidatos a id dos documentos alvo.
+
+    Args:
+        analysis_df: Dataset de analise com `id`, chaves, `destino`, `area_depto` e `mont_mi`.
+        target_keys: Chaves (`emp_key`, `no_doc_key`, `data_lancto_key`) dos documentos alvo.
+
+    Returns:
+        Subconjunto de `analysis_df` restrito as chaves alvo, com `id` canonico.
+
+    Raises:
+        ValueError: Se faltar alguma coluna necessaria ao lookup.
+    """
+    cols = ["id", "emp_key", "no_doc_key", "data_lancto_key", "destino", "area_depto", "mont_mi"]
     missing = [col for col in cols if col not in analysis_df.columns]
-    if key_entity_col == "destino":
-        missing = [col for col in cols if col not in normalized.columns]
     if missing:
         raise ValueError(f"Parquet de analise sem colunas necessarias para lookup de id: {missing}")
 
     key_df = target_keys[["emp_key", "no_doc_key", "data_lancto_key"]].drop_duplicates()
-    lookup = normalized[cols].copy()
-    if key_entity_col != "destino":
-        lookup = lookup.rename(columns={key_entity_col: "destino"})
+    lookup = analysis_df[cols].copy()
     out = lookup.merge(key_df, on=["emp_key", "no_doc_key", "data_lancto_key"], how="inner")
     out["id"] = out["id"].apply(_canonical_doc_number)
     return out
 
 
 def _attach_ids(analysis_df: pd.DataFrame, painel_df: pd.DataFrame) -> pd.DataFrame:
-    """Executa attach ids."""
-    working = _ensure_destino_column(analysis_df)
-    painel = _ensure_destino_column(painel_df)
+    """Atribui `id` a cada registro alvo, preservando o id de origem quando existir.
+
+    Sem id de origem, usa o candidato unico por (chaves, destino, area_depto); com varios
+    candidatos, escolhe o de menor |mont_mi_candidato - mont_mi_registro| e, no empate, a
+    primeira ocorrencia.
+
+    Args:
+        analysis_df: Registros alvo (podem ou nao ter `id`).
+        painel_df: Candidatos com `id`, chaves, `destino`, `area_depto` e `mont_mi`.
+
+    Returns:
+        `analysis_df` com coluna `id` canonica (`''` quando nao resolvido).
+
+    Raises:
+        ValueError: Se um merge interno nao produzir a coluna esperada.
+    """
     key_cols = ["emp_key", "no_doc_key", "data_lancto_key", "destino", "area_depto"]
+    working = analysis_df.copy()
+    painel = painel_df.copy()
 
     if "id" in working.columns:
         working = working.rename(columns={"id": "id_src"})
@@ -744,89 +914,144 @@ def _attach_ids(analysis_df: pd.DataFrame, painel_df: pd.DataFrame) -> pd.DataFr
         raise ValueError("Falha interna em _attach_ids: merge de candidato unico nao retornou coluna id_single.")
 
     working["id"] = working["id_src"].where(working["id_src"].notna(), working["id_single"])
-    if "id" not in working.columns:
-        raise ValueError("Falha interna em _attach_ids: coluna id canônica nao foi criada apos merge inicial.")
 
     unresolved = working[working["id"].isna()].copy()
     if not unresolved.empty:
-        multi_keys = group_sizes[group_sizes["__cand_count"] > 1][key_cols]
-        multi_candidates = candidates.merge(multi_keys, on=key_cols, how="inner")
-
-        candidate_pairs = unresolved[
-            key_cols + ["__row_id", "mont_mi"]
-        ].merge(
-            multi_candidates,
-            on=key_cols,
-            how="left",
-            suffixes=("_row", "_cand"),
-        )
-
-        candidate_pairs = candidate_pairs[candidate_pairs["id"].notna()].copy()
-        if not candidate_pairs.empty:
-            candidate_pairs["__abs_delta"] = (
-                candidate_pairs["mont_mi_cand"] - candidate_pairs["mont_mi_row"]
-            ).abs()
-            candidate_pairs["__abs_delta"] = candidate_pairs["__abs_delta"].fillna(float("inf"))
-
-            picked = (
-                candidate_pairs.sort_values(["__row_id", "__abs_delta", "__cand_order"])
-                .drop_duplicates(subset=["__row_id"], keep="first")[["__row_id", "id"]]
-            )
-            working = working.merge(
-                picked.rename(columns={"id": "id_multi"}),
-                on="__row_id",
-                how="left",
-            )
-            if "id_multi" not in working.columns:
-                raise ValueError("Falha interna em _attach_ids: merge de candidato multiplo nao retornou coluna id_multi.")
-            working["id"] = working["id"].where(working["id"].notna(), working["id_multi"])
-            working = working.drop(columns=["id_multi"])
+        working = _attach_ids_from_multiple_candidates(working, unresolved, candidates, group_sizes, key_cols)
 
     working["id"] = working["id"].apply(_canonical_doc_number)
     working = working.drop(columns=["__row_id", "id_src", "id_single"], errors="ignore")
     return working
 
 
-def _load_ledger_by_ids(ids: pd.Series) -> pd.DataFrame:
-    """Compatibilidade legada: carrega ledger por id com colunas classicas."""
+def _attach_ids_from_multiple_candidates(
+    working: pd.DataFrame,
+    unresolved: pd.DataFrame,
+    candidates: pd.DataFrame,
+    group_sizes: pd.DataFrame,
+    key_cols: list[str],
+) -> pd.DataFrame:
+    """Resolve ids pendentes escolhendo, entre varios candidatos, o de mont_mi mais proximo.
+
+    Args:
+        working: Registros com `__row_id` e `id` parcialmente preenchido.
+        unresolved: Linhas de `working` com `id` nulo.
+        candidates: Candidatos com `__cand_order` (ordem de ocorrencia por chave).
+        group_sizes: Quantidade de candidatos por chave (`__cand_count`).
+        key_cols: Colunas de chave da juncao.
+
+    Returns:
+        `working` com `id` preenchido pelos candidatos escolhidos.
+
+    Raises:
+        ValueError: Se o merge interno nao produzir a coluna `id_multi`.
+    """
+    multi_keys = group_sizes[group_sizes["__cand_count"] > 1][key_cols]
+    multi_candidates = candidates.merge(multi_keys, on=key_cols, how="inner")
+
+    candidate_pairs = unresolved[key_cols + ["__row_id", "mont_mi"]].merge(
+        multi_candidates,
+        on=key_cols,
+        how="left",
+        suffixes=("_row", "_cand"),
+    )
+
+    candidate_pairs = candidate_pairs[candidate_pairs["id"].notna()].copy()
+    if candidate_pairs.empty:
+        return working
+    candidate_pairs["__abs_delta"] = (
+        candidate_pairs["mont_mi_cand"] - candidate_pairs["mont_mi_row"]
+    ).abs()
+    candidate_pairs["__abs_delta"] = candidate_pairs["__abs_delta"].fillna(float("inf"))
+
+    picked = (
+        candidate_pairs.sort_values(["__row_id", "__abs_delta", "__cand_order"])
+        .drop_duplicates(subset=["__row_id"], keep="first")[["__row_id", "id"]]
+    )
+    working = working.merge(
+        picked.rename(columns={"id": "id_multi"}),
+        on="__row_id",
+        how="left",
+    )
+    if "id_multi" not in working.columns:
+        raise ValueError("Falha interna em _attach_ids: merge de candidato multiplo nao retornou coluna id_multi.")
+    working["id"] = working["id"].where(working["id"].notna(), working["id_multi"])
+    return working.drop(columns=["id_multi"])
+
+
+def _load_payments_by_ids(ids: pd.Series) -> pd.DataFrame:
+    """Le de base_pagamentos_raw os textos livres do pagamento para os ids pedidos.
+
+    Leitura seletiva (colunas `id` + PAYMENT_TEXT_COLUMNS) com filtro de ids no pyarrow.
+    Textos nulos viram `''`; ids duplicados mantem a primeira ocorrencia.
+
+    Args:
+        ids: Ids dos registros do relatorio (qualquer tipo; canonicalizados).
+
+    Returns:
+        DataFrame com `id` canonico e as colunas de PAYMENT_TEXT_COLUMNS.
+
+    Raises:
+        FileNotFoundError: Se RAW_PAYMENTS_PATH nao existir.
+    """
     valid_ids = pd.Series(ids.dropna().unique()).apply(_canonical_doc_number)
     valid_ids = valid_ids[valid_ids != ""]
     if valid_ids.empty:
-        return pd.DataFrame(columns=["id", "no_conta", "conta_contr", "mont_mi"])
+        return pd.DataFrame(columns=["id", *PAYMENT_TEXT_COLUMNS])
 
-    ledger = pd.read_parquet(RAW_LEDGER_PATH, columns=["id", "no_conta", "conta_contr", "mont_mi"])
-    ledger = ledger.copy()
-    ledger["id"] = ledger["id"].apply(_canonical_doc_number)
-    ledger["no_conta"] = ledger["no_conta"].apply(_canonical_doc_number)
-    ledger["conta_contr"] = ledger["conta_contr"].apply(_canonical_doc_number)
-    ledger = ledger[ledger["id"].isin(valid_ids)].copy()
-    return ledger.drop_duplicates(subset=["id"], keep="first")
+    payments = pd.read_parquet(
+        RAW_PAYMENTS_PATH,
+        columns=["id", *PAYMENT_TEXT_COLUMNS],
+        filters=[("id", "in", valid_ids.tolist())],
+        engine="pyarrow",
+    )
+    payments["id"] = payments["id"].apply(_canonical_doc_number)
+    for col in PAYMENT_TEXT_COLUMNS:
+        payments[col] = payments[col].astype("string").fillna("").str.strip()
+    payments = payments[payments["id"].isin(valid_ids)]
+    return payments.drop_duplicates(subset=["id"], keep="first").reset_index(drop=True)
 
 
 def _load_base_bp_by_destino(destinos: pd.Series) -> pd.DataFrame:
-    """Carrega base_bp e retorna dimensoes cadastrais por destino."""
+    """Le do cadastro base_bp nome, cpf_cnpj e termo de cada destino pedido.
+
+    Com mais de uma linha por destino, prioriza a mais completa (mais campos nao vazios entre
+    cpf_cnpj, termo e nome), para nao preservar linha vazia quando houver alternativa.
+
+    Args:
+        destinos: Codigos de destino dos registros do relatorio.
+
+    Returns:
+        DataFrame com `destino` normalizado, `cpf_cnpj`, `termo` e `nome` (um por destino).
+        Vazio quando nao ha destino valido ou quando BASE_BP_PATH nao existe.
+
+    Raises:
+        ValueError: Se base_bp nao tiver as colunas `destino`, `cpf_cnpj`, `termo`, `nome`.
+    """
     destino_values = _norm_no_doc(pd.Series(destinos, dtype="string")).dropna()
     destino_values = destino_values[destino_values != ""]
     if destino_values.empty:
-        return pd.DataFrame(columns=["destino", "cpf_cnpj", "termo", "nome"])
+        return pd.DataFrame(columns=BASE_BP_COLUMNS)
 
     if not BASE_BP_PATH.exists():
-        return pd.DataFrame(columns=["destino", "cpf_cnpj", "termo", "nome"])
+        # Fallback (versao anterior do argos_pagamentos): base_bp depende de consulta SAP BP e pode ainda nao
+        # existir; o relatorio segue sem nome/cpf_cnpj/termo.
+        _log_note(
+            get_general_logger(__file__), f"{BASE_BP_PATH} nao encontrado; relatorio sem nome/cpf_cnpj/termo do destino."
+        )
+        return pd.DataFrame(columns=BASE_BP_COLUMNS)
 
-    base_bp = pd.read_parquet(BASE_BP_PATH)
-    available = set(str(c) for c in base_bp.columns)
-    required = {"destino", "cpf_cnpj", "termo", "nome"}
-    missing = required - available
+    base_bp = pd.read_parquet(BASE_BP_PATH, engine="pyarrow")
+    missing = set(BASE_BP_COLUMNS) - {str(c) for c in base_bp.columns}
     if missing:
         raise ValueError(f"base_bp sem colunas obrigatorias: {sorted(missing)}")
 
-    subset = base_bp[["destino", "cpf_cnpj", "termo", "nome"]].copy()
+    subset = base_bp[BASE_BP_COLUMNS].copy()
     subset["destino"] = _norm_no_doc(subset["destino"])
     subset["cpf_cnpj"] = subset["cpf_cnpj"].apply(_canonical_doc_number)
     subset["termo"] = subset["termo"].astype("string").str.strip()
     subset["nome"] = subset["nome"].astype("string").str.strip()
     subset = subset[subset["destino"].isin(destino_values)].copy()
-    # Prioriza por completude para evitar preservar linha vazia quando houver alternativa para o mesmo destino.
     subset["__fill_score"] = (
         subset["cpf_cnpj"].astype("string").str.strip().ne("").astype("int64")
         + subset["termo"].astype("string").str.strip().ne("").astype("int64")
@@ -834,88 +1059,23 @@ def _load_base_bp_by_destino(destinos: pd.Series) -> pd.DataFrame:
     )
     subset = subset.sort_values(["destino", "__fill_score"], ascending=[True, False], kind="stable")
     subset = subset.drop_duplicates(subset=["destino"], keep="first")
-    subset = subset.drop(columns=["__fill_score"], errors="ignore")
-    return subset
-
-
-def _resolve_source_sap_path() -> Path:
-    """Resolve caminho da base consolidada de pagamentos (base_pagamentos_raw.parquet)."""
-    return RAW_PAYMENTS_PATH
-
-
-def _load_payment_info_by_doc_keys(df: pd.DataFrame) -> pd.DataFrame:
-    """Carrega textos de pagamento por chave de documento para enriquecer a saida."""
-    out_cols = [
-        "emp_key",
-        "no_doc_key",
-        "data_lancto_key",
-        "txt_hist_completo",
-        "txt_hist_padrao",
-        "txt_referencia",
-        "txt_cabecalho",
-    ]
-    if df.empty:
-        return pd.DataFrame(columns=out_cols)
-
-    source_path = _resolve_source_sap_path()
-    if not source_path.exists():
-        return pd.DataFrame(columns=out_cols)
-
-    source_df = pd.read_parquet(source_path)
-    if not {"emp", "no_doc", "data_lancto"}.issubset(set(source_df.columns)):
-        return pd.DataFrame(columns=out_cols)
-
-    desired_cols = [
-        "emp",
-        "no_doc",
-        "data_lancto",
-        "txt_hist_completo",
-        "txt_hist_padrao",
-        "txt_referencia",
-        "txt_cabecalho",
-    ]
-    available_cols = [col for col in desired_cols if col in source_df.columns]
-    info = source_df[available_cols].copy()
-    for txt_col in ["txt_hist_completo", "txt_hist_padrao", "txt_referencia", "txt_cabecalho"]:
-        if txt_col not in info.columns:
-            info[txt_col] = ""
-
-    info["emp_key"] = _norm_emp(info["emp"])
-    info["no_doc_key"] = _norm_no_doc(info["no_doc"])
-    info["data_lancto_key"] = _norm_date_any(info["data_lancto"])
-    for txt_col in ["txt_hist_completo", "txt_hist_padrao", "txt_referencia", "txt_cabecalho"]:
-        info[txt_col] = info[txt_col].astype("string").fillna("").str.strip()
-
-    key_df = df[["emp_key", "no_doc_key", "data_lancto_key"]].drop_duplicates().copy()
-    filtered = info.merge(key_df, on=["emp_key", "no_doc_key", "data_lancto_key"], how="inner")
-    if filtered.empty:
-        return pd.DataFrame(columns=out_cols)
-
-    filtered["__fill_score"] = (
-        filtered["txt_hist_completo"].ne("").astype("int64")
-        + filtered["txt_hist_padrao"].ne("").astype("int64")
-        + filtered["txt_referencia"].ne("").astype("int64")
-        + filtered["txt_cabecalho"].ne("").astype("int64")
-    )
-    filtered = filtered.sort_values(
-        ["emp_key", "no_doc_key", "data_lancto_key", "__fill_score"],
-        ascending=[True, True, True, False],
-        kind="stable",
-    )
-    filtered = filtered.drop_duplicates(subset=["emp_key", "no_doc_key", "data_lancto_key"], keep="first")
-    filtered = filtered.drop(columns=["__fill_score", "emp", "no_doc", "data_lancto"], errors="ignore")
-    return filtered[out_cols]
+    return subset.drop(columns=["__fill_score"]).reset_index(drop=True)
 
 
 def _extract_signaled_models(row: pd.Series) -> list[str]:
-    """Executa extract signaled models."""
+    """Lista os modelos com `atipico_<modelo> == 1` no registro (ignora graus e a coluna `atipico`).
+
+    Args:
+        row: Registro do dataset enriquecido.
+
+    Returns:
+        Nomes dos modelos sinalizadores em ordem alfabetica.
+    """
     models: list[str] = []
     for col in row.index:
         if not col.startswith("atipico_"):
             continue
         if col.startswith("atipico_degree_"):
-            continue
-        if col == "atipico":
             continue
         try:
             value = float(row[col])
@@ -929,7 +1089,18 @@ def _extract_signaled_models(row: pd.Series) -> list[str]:
 
 
 def _extract_feature_context(row: pd.Series) -> dict[str, Any]:
-    """Executa extract feature context."""
+    """Seleciona as features do registro enviadas a LLM em `features_context`.
+
+    Exclui chaves de documento, identificadores, cadastro base_bp, textos do pagamento, sinais
+    `atipico_*` e campos de saida da LLM. `e_primeiro` e `tipo_doc_hot` sao mantidos mesmo com
+    valor zero (nulo vira 0); as demais features nulas ou zeradas sao omitidas.
+
+    Args:
+        row: Registro do dataset enriquecido.
+
+    Returns:
+        Dicionario feature -> valor normalizado por `_normalize_prompt_value`.
+    """
     categorical_always_keep = {"e_primeiro", "tipo_doc_hot"}
     blacklist = {
         "csv_row",
@@ -944,18 +1115,9 @@ def _extract_feature_context(row: pd.Series) -> dict[str, Any]:
         "cpf_cnpj",
         "termo",
         "nome",
-        "embedding_context",
+        *PAYMENT_TEXT_COLUMNS,
         "motivo_atipicidade",
         "confianca_ia",
-        "score_r_pct",
-        "signal",
-        "txt_hist_completo",
-        "txt_hist_padrao",
-        "txt_referencia",
-        "txt_cabecalho",
-        "mont_mi_original",
-        "sin_data",
-        "cos_data",
     }
 
     out: dict[str, Any] = {}
@@ -967,9 +1129,8 @@ def _extract_feature_context(row: pd.Series) -> dict[str, Any]:
 
         value = row[col]
 
-        # Keep key categorical flags even when value is zero.
         if col in categorical_always_keep:
-            if pd.isna(value):
+            if _is_missing_scalar(value):
                 out[col] = 0
                 continue
 
@@ -981,7 +1142,7 @@ def _extract_feature_context(row: pd.Series) -> dict[str, Any]:
                 out[col] = normalized_keep
             continue
 
-        if pd.isna(value):
+        if _is_missing_scalar(value):
             continue
         normalized = _normalize_prompt_value(value)
         if normalized is None:
@@ -990,19 +1151,56 @@ def _extract_feature_context(row: pd.Series) -> dict[str, Any]:
     return out
 
 
-def _safe_float(value: Any) -> float | None:
-    """Converte `value` em `float`, retornando `None` para falhas e `NaN`.
-
-    Captura `TypeError`/`ValueError` de `float(...)` e trata `NaN` como
-    indisponivel. Util para serializar campos opcionais de `payload_score`
-    sem propagar erros para o JSON enviado a LLM.
+def _build_output_row(row_s: pd.Series, models_union: set[str], llm: LLMOutput) -> dict[str, Any]:
+    """Monta a linha de saida de um registro com os campos deterministas e a resposta da LLM do grupo.
 
     Args:
-        value: Valor a converter.
+        row_s: Registro do dataset enriquecido (inclui base_bp e textos do pagamento).
+        models_union: Modelos que sinalizaram algum registro do documento.
+        llm: Resposta da LLM para o documento.
 
     Returns:
-        `float` valido (nao-NaN) ou `None`.
+        Dicionario consumido por `_render_html` e `_to_export_dataframe`.
     """
+    row_data_lancto_fmt = ""
+    row_data_lancto_ts = pd.to_datetime(pd.Series([row_s.get("data_lancto")]), errors="coerce").iloc[0]
+    if pd.notna(row_data_lancto_ts):
+        row_data_lancto_fmt = row_data_lancto_ts.strftime("%d/%m/%Y")
+
+    return {
+        "csv_row": _safe_int(row_s.get("csv_row"), default=0),
+        "emp": row_s.get("emp"),
+        "no_doc": row_s.get("no_doc"),
+        "data_lancto_fmt": row_data_lancto_fmt,
+        "area_depto": row_s.get("area_depto"),
+        "id": _canonical_doc_number(row_s.get("id", "")),
+        "destino": _canonical_doc_number(row_s.get("destino", "")),
+        "cpf_cnpj": _canonical_doc_number(row_s.get("cpf_cnpj", "")),
+        "termo": _safe_strip(row_s.get("termo")),
+        "nome": _safe_strip(row_s.get("nome")),
+        "mont_mi_original": _safe_float(row_s.get("mont_mi_original")),
+        "mont_mi_original_fmt": _format_brl(row_s.get("mont_mi_original"), decimals=2),
+        "score_r_pct": _safe_float(row_s.get("score_r_pct")),
+        "n_modelos_sinalizado": len(models_union),
+        "modelos_detectaram": sorted(models_union),
+        "avg": _safe_float(row_s.get("avg")),
+        "median": _safe_float(row_s.get("median")),
+        "lower_bound": _safe_float(row_s.get("lower_bound")),
+        "upper_bound": _safe_float(row_s.get("upper_bound")),
+        "avg_fmt": _format_brl(row_s.get("avg"), decimals=2),
+        "median_fmt": _format_brl(row_s.get("median"), decimals=2),
+        "lower_bound_fmt": _format_brl(row_s.get("lower_bound"), decimals=2),
+        "upper_bound_fmt": _format_brl(row_s.get("upper_bound"), decimals=2),
+        **{col: _safe_strip(row_s.get(col)) for col in PAYMENT_TEXT_COLUMNS},
+        "features_context": _extract_feature_context(row_s),
+        "motivo_atipicidade": llm.motivo,
+        "confianca_ia": llm.confianca,
+        "llm_bruto": llm.bruto,
+    }
+
+
+def _safe_float(value: Any) -> float | None:
+    """Converte para `float`; falha de conversao ou NaN viram `None`."""
     try:
         num = float(value)
     except (TypeError, ValueError):
@@ -1013,24 +1211,14 @@ def _safe_float(value: Any) -> float | None:
 
 
 def _safe_strip(value: Any) -> str:
-    """Converte para string tratada, retornando vazio para nulos."""
-    if value is None:
-        return ""
-    if isinstance(value, float) and math.isnan(value):
+    """Converte para texto sem espacos nas pontas; nulos (None, NaN, pd.NA) viram `''`."""
+    if value is None or _is_missing_scalar(value):
         return ""
     return str(value).strip()
 
 
-def _display_text_or_blank_base(value: Any) -> str:
-    """Retorna texto ou fallback quando o campo encontra-se vazio na base."""
-    cleaned = _safe_strip(value)
-    if cleaned:
-        return cleaned
-    return "encontra-se em branco na base"
-
-
 def _safe_int(value: Any, *, default: int = 0) -> int:
-    """Executa safe int."""
+    """Converte para `int` (truncando); falha de conversao ou NaN devolvem `default`."""
     try:
         num = float(value)
     except (TypeError, ValueError):
@@ -1040,163 +1228,80 @@ def _safe_int(value: Any, *, default: int = 0) -> int:
     return int(num)
 
 
-def _normalize_score_r_pct(value: Any) -> float | None:
-    """Normaliza score r pct."""
-    num = _parse_brl_number(value)
-    if num is None:
+def _parse_score_r_pct(value: Any) -> float | None:
+    """Le o score_r_pct do CSV do outcome_reader: numero com PONTO decimal, em pontos percentuais (ex.: "18.75").
+
+    Nao e BRL: "0.25" e 0,25% (o parse BRL removeria o ponto e leria 25). Texto com virgula (CSV
+    antigo ou editado em planilha, ex.: "18,75") e aceito como decimal BRL. Nao ha reescala de [0, 1] para %.
+
+    Args:
+        value: Valor da coluna score_r_pct.
+
+    Returns:
+        Valor em pontos percentuais, ou `None` para nulo, vazio ou nao numerico.
+    """
+    if value is None:
         return None
-    if 0.0 <= num <= 1.0:
-        num *= 100.0
+    if isinstance(value, (int, float)):
+        if _is_missing_scalar(value):
+            return None
+        return float(value)
+    text = str(value).strip()
+    if not text:
+        return None
+    if "," in text:
+        return _parse_brl_number(text)
+    try:
+        return float(text)
+    except ValueError:
+        return None
+
+
+def _normalize_score_r_pct(value: Any) -> float | None:
+    """Interpreta score_r_pct (`_parse_score_r_pct`) e limita ao intervalo [0, 100]."""
+    num = _parse_score_r_pct(value)
+    if num is None or math.isnan(num):
+        return None
     return max(0.0, min(100.0, float(num)))
 
 
-def _load_embedding_lookup(path: Path, model_name: str) -> EmbeddingLookup:
-    """Carrega dicionario de embedding e calcula centroide para o modelo."""
-    if not path.exists():
-        return EmbeddingLookup(model_name=model_name, vectors_by_category={}, centroid=[], has_oov=False)
-
-    payload = json.loads(path.read_text(encoding="utf-8"))
-    vectors_raw = payload.get("category_to_vector")
-    if not isinstance(vectors_raw, dict):
-        return EmbeddingLookup(model_name=model_name, vectors_by_category={}, centroid=[], has_oov=False)
-
-    vectors: dict[str, list[float]] = {}
-    for key, values in vectors_raw.items():
-        if not isinstance(values, list) or not values:
-            continue
-        try:
-            vectors[str(key)] = [float(v) for v in values]
-        except (TypeError, ValueError):
-            continue
-
-    non_oov_vectors = [v for k, v in vectors.items() if str(k).strip().upper() != "OOV"]
-    centroid_source = non_oov_vectors if non_oov_vectors else list(vectors.values())
-    if centroid_source:
-        centroid_arr = np.mean(np.asarray(centroid_source, dtype=np.float64), axis=0)
-        centroid = [round(float(v), 6) for v in centroid_arr.tolist()]
-    else:
-        centroid = []
-
-    has_oov = "OOV" in vectors
-    return EmbeddingLookup(
-        model_name=model_name,
-        vectors_by_category=vectors,
-        centroid=centroid,
-        has_oov=has_oov,
-    )
-
-
-def _resolve_vector_for_category(lookup: EmbeddingLookup, category: str) -> tuple[list[float], bool]:
-    """Resolve vetor da categoria ou OOV quando ausente."""
-    if category in lookup.vectors_by_category:
-        return lookup.vectors_by_category[category], False
-    if lookup.has_oov:
-        return lookup.vectors_by_category.get("OOV", []), True
-    return [], True
-
-
-def _vector_distance(vector: list[float], centroid: list[float]) -> float | None:
-    """Calcula distancia euclidiana entre vetor e centroide."""
-    if not vector or not centroid:
-        return None
-    if len(vector) != len(centroid):
-        return None
-    vec = np.asarray(vector, dtype=np.float64)
-    cen = np.asarray(centroid, dtype=np.float64)
-    return round(float(np.linalg.norm(vec - cen)), 6)
-
-
-def _build_embedding_entry(lookup: EmbeddingLookup, category: str) -> dict[str, Any]:
-    """Monta contexto de embedding para uma categoria e modelo."""
-    vector, is_oov = _resolve_vector_for_category(lookup, category)
-    centroid = lookup.centroid
-    return {
-        "embedding_distance": _vector_distance(vector, centroid),
-        "centroid": centroid,
-        "embedding_vector": [round(float(v), 6) for v in vector],
-        "is_oov": bool(is_oov),
-    }
-
-
-def _build_embedding_context_for_rows(df: pd.DataFrame) -> pd.DataFrame:
-    """Gera contexto de embedding para area_depto e destino nos registros alvo da LLM."""
-    if df.empty:
-        return pd.DataFrame(columns=["id", "area_depto", "destino", "embedding_context"])
-
-    unit_lookups = {
-        "ik": _load_embedding_lookup(DICT_AREA_DEPTO_IK_PATH, "ik"),
-        "autoencoder": _load_embedding_lookup(DICT_UNIT_AUTOENCODER_PATH, "autoencoder"),
-        "tcnautoencoder": _load_embedding_lookup(DICT_UNIT_TCN_AUTOENCODER_PATH, "tcnautoencoder"),
-    }
-    account_lookups = {
-        "ik": _load_embedding_lookup(DICT_DESTINO_IK_PATH, "ik"),
-        "autoencoder": _load_embedding_lookup(DICT_ACCOUNT_AUTOENCODER_PATH, "autoencoder"),
-        "tcnautoencoder": _load_embedding_lookup(DICT_ACCOUNT_TCN_AUTOENCODER_PATH, "tcnautoencoder"),
-    }
-
-    normalized_df = _ensure_destino_column(df)
-    work = normalized_df[["id", "area_depto", "destino"]].copy()
-    work["id"] = work["id"].apply(_canonical_doc_number)
-    work["area_depto"] = work["area_depto"].astype("string").str.strip()
-    work["destino"] = _norm_no_doc(work["destino"])
-
-    def _row_context(row: pd.Series) -> dict[str, Any]:
-        area = str(row.get("area_depto") or "").strip()
-        destino = _canonical_doc_number(row.get("destino"))
-        return {
-            "area_depto": {
-                model_name: _build_embedding_entry(lookup, area)
-                for model_name, lookup in unit_lookups.items()
-            },
-            "destino": {
-                model_name: _build_embedding_entry(lookup, destino)
-                for model_name, lookup in account_lookups.items()
-            },
-        }
-
-    work["embedding_context"] = work.apply(_row_context, axis=1)
-    return work[["id", "area_depto", "destino", "embedding_context"]]
-
-
 def _models_context_for_prompt() -> str:
-    """Executa models context for prompt."""
+    """Descreve em uma linha cada modelo detector, com os nomes usados em `modelos_detectaram`."""
     return (
         "Modelos detectores (nomes iguais aos enviados em modelos_detectaram):\n"
         "- iqr: desvio por faixa interquartil.\n"
         "- isoforest/eif: isolamento de pontos raros.\n"
-        "- lof/knn: anomalia por vizinhanca e densidade local (bairros densos).\n"
+        "- lof/knn: anomalia por vizinhanca e densidade local.\n"
         "- hbos/ecod/copod/kdeadaptive: baixa densidade, caudas e dependencia incomum.\n"
         "- gmm: baixa verossimilhanca no padrao gaussiano.\n"
         "- autoencoder/tcnautoencoder: erro de reconstrucao (padrao geral e temporal).\n"
-        "- benfordregression: padrao numerico inconsistente com a Lei de Benford para ocorrência de números naturais.\n"
+        "- benfordregression: padrao numerico inconsistente com Benford.\n"
         "- fastabod: geometria local angular atipica.\n"
         "- mcd: distancia robusta de Mahalanobis.\n"
     )
 
 
 def _features_context_for_prompt() -> str:
-    """Executa features context for prompt."""
+    """Descreve os campos do payload e a semantica obrigatoria de area_depto, tipo_doc_hot e destino."""
     return (
         "Campos relevantes do caso:\n"
         "- emp, no_doc, data_lancto, area_depto, id, destino, cpf_cnpj, termo, nome, mont_mi.\n"
         "- n_modelos_sinalizado, modelos_detectaram.\n"
-        "- area_depto_envolvidos, destinos_envolvidos por grupo.\n"
-        "- media, mediana, lower_bound (Q1 - 6xIQR), upper_bound (Q3 + 3xIQR).\n"
-        "- embedding_context por registro (area_depto e destino para ik/autoencoder/tcnautoencoder: embedding_distance, centroid, embedding_vector, is_oov).\n"
-        "- features_context (somente features dos modelos que sinalizaram anormalidade).\n"
+        "- media, mediana, lower_bound, upper_bound.\n"
+        "- features_context (somente chaves presentes).\n"
         "Semantica adicional obrigatoria:\n"
         "- area_depto=AUTO: lancamentos automatizados por sistemas.\n"
-        "- tipo_doc_hot: 0= pagamento manual (comandado por uma pessoa), 1= pagamento automatico (gerado por um sistema).\n"
+        "- tipo_doc_hot: 0=manual, 1=automatico.\n"
+        "- destino: codigo do beneficiario do pagamento; nome, cpf_cnpj e termo vem do cadastro de parceiros.\n"
         "Uso de features_context:\n"
         "- use apenas chaves presentes;\n"
         "- nao assuma significado para chaves ausentes;\n"
         "- valores sao deterministas do pipeline.\n"
-        "- nao comente campos sem inconsistencia observada; foque apenas nas inconsistencias detectadas.\n"
     )
 
 
 def _analysis_heuristics_for_prompt() -> str:
-    """Executa analysis heuristics for prompt."""
+    """Lista as heuristicas de interpretacao que a LLM so pode aplicar com evidencia no payload."""
     return (
         "Heuristicas de interpretacao (usar somente com evidencia):\n"
         "1) Inconsistencia manual x automatico:\n"
@@ -1205,39 +1310,35 @@ def _analysis_heuristics_for_prompt() -> str:
         "2) Recencia incomum:\n"
         "- dias_ultimo alto com shap_dias_ultimo ou shap_tcn_dias_ultimo altos indica longa ausencia de ocorrencia.\n"
         "3) Valor fora do padrao historico:\n"
-        "- mont_mi fora de lower_bound/upper_bound ou distante de avg/median;\n"
-        "- se iqr=0 ou lower_bound==upper_bound, nao usar lower_bound/upper_bound como evidencia principal (limite degenerado);\n"
+        "- mont_mi fora de lower_bound/upper_bound ou distante de media/mediana;\n"
         "- reforcar com shap_log1p_var_median_3m, shap_mont_mi_z, shap_tcn_log1p_var_median_3m ou shap_tcn_mont_mi_z.\n"
         "4) Novo padrao:\n"
         "- e_primeiro=1 com shap_e_primeiro ou shap_tcn_e_primeiro relevantes indica novo tipo de lancamento.\n"
-        "5) Pagamentos manuais:\n"
-        "- area_depto diferente de AUTO indica sinal de alerta caso outros motivos de atipicidade sejam identificados, mas NAO indica atipicidade por si só;\n"
-        "- reforcar com outras caracteristicas relevantes.\n"
-        "- associação com tipo_doc_hot=1 indica grave incoerência.\n"
-        "6) Destino raro para area_depto:\n"
-        "- identificar destinos incomuns para a area_depto pode indicar anomalias operacionais.\n"
-        "- cruzar embedding_distance com centroid e embedding_vector em embedding_context (modelos ik/autoencoder/tcnautoencoder).\n"
-        "- distancia maior ao centroide sugere baixa aderencia ao perfil historico da categoria.\n"
+        "5) Nivel de analise:\n"
+        "- priorize motivo no nivel do grupo no_doc (contexto completo), citando ids quando necessario.\n"
     )
 
 
 def prompts_aws(record: dict[str, Any]) -> tuple[str, str]:
-    """Executa prompts aws."""
+    """Monta os prompts de sistema e de usuario para um documento.
+
+    Args:
+        record: Payload do documento (chaves do grupo e `registros_grupo`).
+
+    Returns:
+        Tupla `(prompt_system, prompt_user)`; o prompt de usuario termina com o caso em JSON indentado.
+    """
     prompt_system = (
-        "Voce e um analista contabil-financeiro experiente, buscando outliers e erros em fluxos financeiros de saída com foco em explicabilidade. "
-        "Voce recebera informações sobre pagamentos a fornecedor, empregados, despesas gerais, impostos, operacoes bancarias e de tesouraria e desembolso de recursos (empréstimos, financiamentos e investimentos em participações acionárias e fundos). "
-        "Seu papel aqui NAO e recalcular sinais e NAO e inventar dados."
-        "Utilize linguagem simples em suas análises e fundamente de maneira objetiva e suficiente."
-        "NAO comente sobre campos ou situações sem inconsistencia observada; foque apenas nas inconsistencias detectadas.\n"
+        "Voce e um analista de anomalias em pagamentos com foco em explicabilidade. "
+        "Seu papel aqui NAO e recalcular sinais e NAO e inventar dados. "
         "Use apenas o contexto fornecido e responda em JSON estrito."
-        " Nao use markdown e nao use marcadores de negrito com asteriscos duplos."
     )
 
     prompt_user = (
         "Contexto:\n"
         "- Projeto de identificacao de registros atipicos por modelos estatisticos e de aprendizagem de maquina.\n"
         "- As informacoes numericas e cadastrais abaixo foram calculadas em Python e devem ser tratadas como fonte da verdade.\n"
-        "- Objetivo: inferir apenas o motivo de atipicidade do grupo (documento contabil com seus registros).\n\n"
+        "- Objetivo: inferir apenas o motivo de atipicidade do grupo (documento de pagamento com seus registros).\n\n"
         + _models_context_for_prompt()
         + "\n"
         + _features_context_for_prompt()
@@ -1246,12 +1347,9 @@ def prompts_aws(record: dict[str, Any]) -> tuple[str, str]:
         + "\n"
         "Regras:\n"
         "1) Nao invente campos, regras ou valores.\n"
-        "2) Relate somente o que apresenta inconsistencia; nao descreva o que esta normal.\n"
-        "3) Se evidencias forem insuficientes, diga explicitamente isso no motivo.\n"
-        "4) Confianca deve ser numero de 0 a 100.\n"
-        "5) NAO comente sobre campos ou situacoes sem inconsistencia observada; foque apenas nas inconsistencias detectadas.\n"
-        "6) Responda SOMENTE JSON no formato:\n"
-        "7) Nao use markdown e nao use marcadores de negrito com asteriscos duplos.\n"
+        "2) Se evidencias forem insuficientes, diga explicitamente isso no motivo.\n"
+        "3) Confianca deve ser numero de 0 a 100.\n"
+        "4) Responda SOMENTE JSON no formato:\n"
         "{\"motivo_atipicidade\": \"...\", \"confianca_ia\": 0}\n\n"
         f"Caso:\n{json.dumps(record, ensure_ascii=False, default=str, indent=2)}"
     )
@@ -1260,19 +1358,14 @@ def prompts_aws(record: dict[str, Any]) -> tuple[str, str]:
 
 
 def _extract_text_from_bedrock_response(response: dict[str, Any]) -> str:
-    """Extrai o texto da primeira parte de conteudo de uma resposta do Bedrock.
-
-    O Bedrock Converse API retorna `output.message.content` como lista de
-    partes; cada parte pode ser texto direto (`{"text": "..."}`) ou conteudo
-    de raciocinio (`{"reasoningContent": {"reasoningText": {"text": "..."}}}`).
-    Esta funcao trata os dois casos e cai para `str(part)` em formatos
-    desconhecidos para evitar `KeyError`.
+    """Extrai o texto da primeira parte de `output.message.content` da API Converse do Bedrock.
 
     Args:
-        response: Dicionario completo retornado pelo Bedrock Converse API.
+        response: Resposta completa do `converse`.
 
     Returns:
-        String com o texto extraido (vazia quando `content` esta vazio).
+        Texto da parte (`text` ou `reasoningContent.reasoningText.text`); `''` sem conteudo;
+        `str(part)` para formatos desconhecidos.
     """
     content = response.get("output", {}).get("message", {}).get("content", [])
     if not content:
@@ -1287,7 +1380,18 @@ def _extract_text_from_bedrock_response(response: dict[str, Any]) -> str:
 
 
 def _parse_llm_json(raw_text: str) -> LLMOutput:
-    """Interpreta llm json."""
+    """Interpreta a resposta JSON da LLM (`motivo_atipicidade`, `confianca_ia`).
+
+    Aceita texto antes do JSON (extrai o primeiro bloco `{...}`). Confianca e limitada a
+    [0, 100]; nao numerica vira `None`. JSON invalido ou nao-objeto devolve o texto bruto
+    (ate 2000 caracteres) como motivo e registra o problema via `_log_note` (nivel erro).
+
+    Args:
+        raw_text: Texto devolvido pela LLM.
+
+    Returns:
+        LLMOutput com motivo, confianca e texto bruto.
+    """
     text = (raw_text or "").strip()
     if not text:
         return LLMOutput(motivo="Sem resposta da LLM.", confianca=None, bruto="")
@@ -1300,36 +1404,19 @@ def _parse_llm_json(raw_text: str) -> LLMOutput:
 
     try:
         payload = json.loads(json_candidate)
-        motivo_raw = str(payload.get("motivo_atipicidade", "")).strip() or "Motivo nao informado pela LLM."
-        motivo = _format_motivo_for_display(motivo_raw)
-        conf = payload.get("confianca_ia")
-        conf_num = None
-        if conf is not None:
-            try:
-                conf_num = max(0.0, min(100.0, float(conf)))
-            except Exception:
-                conf_num = None
-        return LLMOutput(motivo=motivo, confianca=conf_num, bruto=text)
-    except Exception as exc:  # noqa: BLE001 - degrada para texto bruto e registra causa
-        get_general_logger(__file__).warning(
-            "falha ao parsear JSON da LLM (%s); usando texto bruto", exc
-        )
-        return LLMOutput(motivo=_format_motivo_for_display(text[:2000]), confianca=None, bruto=text)
+    except json.JSONDecodeError as exc:
+        _log_note(get_general_logger(__file__), f"resposta da LLM nao e JSON valido ({exc}); usando texto bruto.", level="erro")
+        return LLMOutput(motivo=text[:2000], confianca=None, bruto=text)
+    if not isinstance(payload, dict):
+        _log_note(get_general_logger(__file__), "JSON da LLM nao e objeto; usando texto bruto.", level="erro")
+        return LLMOutput(motivo=text[:2000], confianca=None, bruto=text)
 
-
-def _format_motivo_for_display(text: str) -> str:
-    """Padroniza quebras de linha para melhorar leitura no HTML."""
-    base = _strip_markdown_bold(str(text))
-    base = " ".join(base.replace("\r", "\n").split())
-    base = re.sub(r"(?<=[\.!\?;:])\s+", "\n", base)
-    return base.strip()
-
-
-def _strip_markdown_bold(text: str) -> str:
-    """Remove marcadores de negrito markdown para manter saída limpa no relatório."""
-    cleaned = re.sub(r"\*\*(.*?)\*\*", r"\1", text, flags=re.DOTALL)
-    cleaned = re.sub(r"__(.*?)__", r"\1", cleaned, flags=re.DOTALL)
-    return cleaned
+    motivo = str(payload.get("motivo_atipicidade", "")).strip() or "Motivo nao informado pela LLM."
+    conf = payload.get("confianca_ia")
+    conf_num = _safe_float(conf)
+    if conf_num is not None:
+        conf_num = max(0.0, min(100.0, conf_num))
+    return LLMOutput(motivo=motivo, confianca=conf_num, bruto=text)
 
 
 def _call_llm_reason(
@@ -1339,7 +1426,24 @@ def _call_llm_reason(
     record_payload: dict[str, Any],
     inference_profile_id: str | None = None,
 ) -> LLMOutput:
-    """Executa call llm reason."""
+    """Chama o Bedrock (Converse) para um documento e interpreta a resposta.
+
+    Falhas que nao sao de proxy sao devolvidas como LLMOutput com `bruto` iniciando por
+    `LLM_ERROR:` (o relatorio mantem os campos deterministas; main registra e conta as falhas). Erro de
+    modelo sem throughput on-demand gera orientacao para usar Inference Profile.
+
+    Args:
+        bedrock_client: Cliente `bedrock-runtime` (qualquer objeto com `converse`).
+        model_id: Model ID usado quando nao ha Inference Profile.
+        record_payload: Payload do documento (ver `prompts_aws`).
+        inference_profile_id: ID/ARN do Inference Profile; tem prioridade sobre `model_id`.
+
+    Returns:
+        LLMOutput com a resposta interpretada ou com a falha.
+
+    Raises:
+        RuntimeError: Em falha de conexao com o proxy (`ProxyConnectionError`).
+    """
     prompt_system, prompt_user = prompts_aws(record_payload)
     messages = [
         {
@@ -1355,90 +1459,164 @@ def _call_llm_reason(
             messages=messages,
             inferenceConfig={"temperature": 0.1, "topP": 0.9, "maxTokens": 500},
         )
-        raw_text = _extract_text_from_bedrock_response(response)
-        return _parse_llm_json(raw_text)
     except ProxyConnectionError as exc:
         raise RuntimeError(
             "Falha de conexao com proxy durante chamada LLM. "
             "Verifique credenciais/formato de usuario do proxy e conectividade de tunel HTTPS. "
             f"Detalhe: {exc}"
         ) from exc
-    except Exception as exc:
-        err_name = type(exc).__name__
-        err_text = str(exc).strip()
+    except Exception as exc:  # noqa: BLE001 - boundary do servico externo: falha vira LLM_ERROR (gravado em llm_bruto e contado em main)
+        return _llm_error_output(exc)
+    raw_text = _extract_text_from_bedrock_response(response)
+    return _parse_llm_json(raw_text)
 
-        low = err_text.lower()
-        if "inference profile" in low and "on-demand throughput" in low:
-            motivo = (
-                "LLM indisponivel para on-demand neste modelo. "
-                "Configure um Inference Profile Bedrock e tente novamente."
-            )
-            guidance = (
-                " Use --inference-profile-id <ID/ARN> ou defina AWS_BEDROCK_INFERENCE_PROFILE_ID."
-            )
-            bruto = f"LLM_ERROR: {err_name}: {err_text}{guidance}"[:2000]
-            return LLMOutput(motivo=motivo, confianca=None, bruto=bruto)
 
+def _llm_error_output(exc: Exception) -> LLMOutput:
+    """Converte uma falha da chamada LLM em LLMOutput com `bruto` iniciando por `LLM_ERROR:`.
+
+    O registro no pipeline_log fica a cargo de main (primeira falha via `_log_note` e contagem na etapa 6).
+
+    Args:
+        exc: Excecao levantada pelo cliente Bedrock.
+
+    Returns:
+        LLMOutput com motivo de indisponibilidade, confianca `None` e `bruto` com o erro (ate 2000 caracteres).
+    """
+    err_name = type(exc).__name__
+    err_text = str(exc).strip()
+
+    low = err_text.lower()
+    if "inference profile" in low and "on-demand throughput" in low:
         motivo = (
-            "LLM indisponivel (falha de conexao/rede). "
-            "Analise manteve campos deterministas; motivo IA em fallback."
+            "LLM indisponivel para on-demand neste modelo. "
+            "Configure um Inference Profile Bedrock e tente novamente."
         )
-        bruto = f"LLM_ERROR: {err_name}: {err_text}"[:2000]
-        return LLMOutput(motivo=motivo, confianca=None, bruto=bruto)
+        guidance = " Use --inference-profile-id <ID/ARN> ou defina AWS_BEDROCK_INFERENCE_PROFILE_ID."
+        return LLMOutput(motivo=motivo, confianca=None, bruto=f"LLM_ERROR: {err_name}: {err_text}{guidance}"[:2000])
+
+    motivo = (
+        "LLM indisponivel (falha de conexao/rede). "
+        "Analise manteve campos deterministas; motivo IA em fallback."
+    )
+    return LLMOutput(motivo=motivo, confianca=None, bruto=f"LLM_ERROR: {err_name}: {err_text}"[:2000])
 
 
-def _prepare_token(token_file: Path | None) -> None:
-    """Prepara token."""
-    env_token = os.getenv("AWS_BEARER_TOKEN_BEDROCK", "").strip()
-    if env_token:
+def _load_env_local(path: Path = ENV_LOCAL_PATH) -> None:
+    """Carrega variaveis `CHAVE=valor` de `.env.local` para `os.environ` (sobrescreve as existentes).
+
+    Ignora linhas vazias, comentarios e linhas sem `=`; aceita prefixo `export ` e remove aspas.
+
+    Args:
+        path: Arquivo de variaveis; inexistente nao faz nada.
+    """
+    if not path.exists():
         return
 
-    if token_file is None or not token_file.exists():
+    for raw_line in path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip()
+        if key.startswith("export "):
+            key = key[len("export "):].strip()
+        if not key:
+            continue
+        value = value.strip().strip('"').strip("'")
+        os.environ[key] = value
+
+
+def _prepare_token() -> None:
+    """Garante o token Bedrock em AWS_BEARER_TOKEN_BEDROC e AWS_BEARER_TOKEN_BEDROCK.
+
+    Carrega `.env.local` e usa AWS_BEARER_TOKEN_BEDROC (preferencial) ou AWS_BEARER_TOKEN_BEDROCK,
+    replicando o valor nas duas variaveis.
+
+    Raises:
+        FileNotFoundError: Se nenhuma das duas variaveis estiver definida.
+    """
+    _load_env_local()
+
+    token_bedroc = os.getenv("AWS_BEARER_TOKEN_BEDROC", "").strip()
+    token_bedrock = os.getenv("AWS_BEARER_TOKEN_BEDROCK", "").strip()
+    token = token_bedroc or token_bedrock
+
+    if not token:
         raise FileNotFoundError(
-            "Chave AWS nao encontrada. Defina AWS_BEARER_TOKEN_BEDROCK ou crie o arquivo aws.key na raiz do projeto."
+            "Token AWS nao encontrado. Defina AWS_BEARER_TOKEN_BEDROC em .env.local no root do projeto."
         )
 
-    token_value = token_file.read_text(encoding="utf-8").strip()
-    if not token_value:
-        raise ValueError(f"Arquivo de chave vazio: {token_file}")
-    os.environ["AWS_BEARER_TOKEN_BEDROCK"] = token_value
+    os.environ["AWS_BEARER_TOKEN_BEDROC"] = token
+    os.environ["AWS_BEARER_TOKEN_BEDROCK"] = token
 
 
 def _build_bedrock_client(region: str) -> Any:
-    """Constroi bedrock client."""
+    """Cria o cliente boto3 `bedrock-runtime` na regiao informada."""
     return boto3.client("bedrock-runtime", region_name=region)
 
 
+def _log_note(logger: Any, message: str, *, level: str = "aviso") -> None:
+    """Mostra a mensagem ao usuario (stderr) e registra evento JSON no pipeline_log.
+
+    Args:
+        logger: Logger do pipeline_log.
+        message: Texto da nota.
+        level: Rotulo do nivel (`aviso`, `info` ou `erro`), prefixado na mensagem.
+    """
+    print(f"{level.upper()}: {message}", file=sys.stderr)
+    now = datetime.now()
+    log_execution_event(
+        logger,
+        executed_file=__file__,
+        process_step="analyze_ia - proxy/llm",
+        start_time=now,
+        end_time=now,
+        result=f"{level}: {message}",
+    )
+
+
+def _looks_loopback_proxy(url: str) -> bool:
+    """Indica se a URL de proxy aponta para loopback (127.0.0.1, localhost ou 0.0.0.0)."""
+    value = url.lower()
+    return "127.0.0.1" in value or "localhost" in value or "0.0.0.0" in value
+
+
 def _ensure_proxy_configured_for_bedrock(*, non_interactive: bool = False, skip_proxy_setup: bool = False) -> None:
-    """Garante proxy configured for bedrock."""
+    """Garante proxy valido (nao-loopback) no ambiente antes de chamar o Bedrock.
+
+    Ordem: pula se `skip_proxy_setup` ou ANALYZE_IA_SKIP_PROXY_SETUP; aceita proxy nao-loopback
+    ja definido; configura via PROXY_USER/PROXY_PASSWORD; senao, configuracao interativa.
+
+    Args:
+        non_interactive: Se True, nao abre configuracao interativa.
+        skip_proxy_setup: Se True, nao verifica nem configura proxy.
+
+    Raises:
+        RuntimeError: Se nao houver proxy nem credenciais e a execucao for nao interativa.
+    """
     logger = get_general_logger(__file__)
     if skip_proxy_setup or os.getenv("ANALYZE_IA_SKIP_PROXY_SETUP", "").strip().lower() in {"1", "true", "yes", "y"}:
-        logger.info("Proxy setup pulado por configuracao explicita.")
+        _log_note(logger, "Proxy setup pulado por configuracao explicita.", level="info")
         return
 
     proxy_keys = ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "ALL_PROXY", "all_proxy"]
     proxy_values = [str(os.getenv(key, "")).strip() for key in proxy_keys]
     proxy_values = [value for value in proxy_values if value]
 
-    def _looks_loopback_proxy(url: str) -> bool:
-        """Executa looks loopback proxy."""
-        value = url.lower()
-        return "127.0.0.1" in value or "localhost" in value or "0.0.0.0" in value
-
-    has_non_loopback_proxy = any(not _looks_loopback_proxy(value) for value in proxy_values)
-    if has_non_loopback_proxy:
+    if any(not _looks_loopback_proxy(value) for value in proxy_values):
         return
 
     if proxy_values:
-        logger.warning("Proxy atual aponta para loopback/localhost; solicitando configuracao valida para Bedrock.")
+        _log_note(logger, "Proxy atual aponta para loopback/localhost; solicitando configuracao valida para Bedrock.")
 
     env_user = os.getenv("PROXY_USER", "").strip()
     env_pass = os.getenv("PROXY_PASSWORD", "").strip()
     if env_user and env_pass:
         proxy_url = proxy_helper.configure_proxy(user_id=env_user, password=env_pass)
-        logger.info(
-            "Proxy configurado automaticamente via PROXY_USER/PROXY_PASSWORD: %s",
-            proxy_helper._mask_proxy_url(proxy_url),
+        _log_note(
+            logger,
+            f"Proxy configurado automaticamente via PROXY_USER/PROXY_PASSWORD: {proxy_helper._mask_proxy_url(proxy_url)}",
+            level="info",
         )
         return
 
@@ -1448,27 +1626,35 @@ def _ensure_proxy_configured_for_bedrock(*, non_interactive: bool = False, skip_
             "Defina HTTP_PROXY/HTTPS_PROXY ou PROXY_USER/PROXY_PASSWORD."
         )
 
-    logger.info("Proxy nao detectado. Iniciando configuracao interativa via proxy.py...")
+    _log_note(logger, "Proxy nao detectado. Iniciando configuracao interativa via proxy.py...", level="info")
     proxy_helper.configure_proxy_interactive()
 
 
 def _make_input_parquet_path(csv_path: Path, explicit_parquet: str | None) -> Path:
-    """Cria input parquet path."""
-    if explicit_parquet:
-        explicit_path = Path(explicit_parquet)
-        if explicit_path.exists():
-            return explicit_path
-        explicit_in_output = OUTPUT_DIR / explicit_parquet
-        if explicit_in_output.exists():
-            return explicit_in_output
-        return explicit_path
+    """Resolve o parquet de analise: o explicito ou `OUTPUT_DIR/analise_<periodo>.parquet`.
 
+    Raises:
+        ValueError: Se for preciso inferir o periodo e o nome do CSV nao seguir o padrao.
+    """
+    if explicit_parquet:
+        return Path(explicit_parquet)
     period = _infer_period_from_csv_name(csv_path)
     return OUTPUT_DIR / f"analise_{period}.parquet"
 
 
 def _resolve_output_paths(csv_path: Path, output_stem: str | None) -> tuple[Path, Path, Path]:
-    """Executa resolve output paths."""
+    """Resolve os caminhos HTML, CSV e parquet do relatorio em ANALYZE_OUTPUT_DIR (criado se preciso).
+
+    Args:
+        csv_path: CSV de entrada (fornece o periodo quando `output_stem` e omitido).
+        output_stem: Prefixo explicito; padrao `analyze_ia_report_<periodo>`.
+
+    Returns:
+        Tupla `(html, csv, parquet)` com o mesmo prefixo.
+
+    Raises:
+        ValueError: Se for preciso inferir o periodo e o nome do CSV nao seguir o padrao.
+    """
     ANALYZE_OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 
     if output_stem:
@@ -1481,113 +1667,27 @@ def _resolve_output_paths(csv_path: Path, output_stem: str | None) -> tuple[Path
 
 
 def _render_html(rows: list[dict[str, Any]], csv_name: str, parquet_name: str) -> str:
-    """Executa render html."""
-    ordered_feature_keys = [
-        "area_depto",
-        "tipo_doc",
-        "tipo_doc_hot",
-        "e_primeiro",
-        "mont_mi",
-        "avg",
-        "median",
-        "upper_bound",
-        "lower_bound",
-        "mont_mi_z",
-        "log1p_var_median_3m",
-    ]
+    """Gera o HTML do relatorio com um card por documento (emp, no_doc, data_lancto).
 
-    currency_feature_keys = {"mont_mi", "avg", "median", "upper_bound", "lower_bound"}
+    Cada card traz os modelos que detectaram, uma tabela por registro (id, destino, cpf_cnpj,
+    termo, nome, mont_mi, n modelos, textos do pagamento, features) e o motivo/confianca da LLM.
 
-    def _ordered_feature_items(features_dict: dict[str, Any]) -> list[tuple[str, Any]]:
-        """Ordena features para exibição consistente no relatório HTML."""
-        keys = list(features_dict.keys())
-        shap_keys = sorted([key for key in keys if str(key).lower().startswith("shap")])
-        ordered: list[str] = []
-        for key in ordered_feature_keys:
-            if key in features_dict:
-                ordered.append(key)
-        ordered.extend(shap_keys)
-        remaining = sorted([key for key in keys if key not in set(ordered)])
-        ordered.extend(remaining)
-        return [(key, features_dict[key]) for key in ordered]
+    Args:
+        rows: Linhas de `_build_output_row`.
+        csv_name: Nome do CSV de entrada (cabecalho).
+        parquet_name: Nome da fonte de analise (cabecalho).
 
-    def _feature_value_for_html(key: str, value: Any) -> str:
-        """Formata valor de feature para visualização amigável no relatório HTML."""
-        if key == "e_primeiro":
-            try:
-                return "sim" if int(float(value)) == 1 else "nao"
-            except (TypeError, ValueError):
-                return "nao"
-        if key == "tipo_doc_hot":
-            try:
-                return "automatico" if int(float(value)) == 1 else "manual"
-            except (TypeError, ValueError):
-                return "manual"
-        if key in currency_feature_keys:
-            formatted = _format_brl(value, decimals=2)
-            return f"R$ {formatted}" if formatted else ""
-
-        parsed = _parse_brl_number(value)
-        if parsed is not None:
-            return _format_brl(parsed, decimals=2)
-        return str(value)
-
+    Returns:
+        Documento HTML completo.
+    """
     cards: list[str] = []
+    grouped: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
+    for row in rows:
+        key = (str(row.get("emp", "")), str(row.get("no_doc", "")), str(row.get("data_lancto_fmt", "")))
+        grouped.setdefault(key, []).append(row)
 
-    for idx, item in enumerate(rows, start=1):
-        emp = str(item.get("emp", ""))
-        no_doc = str(item.get("no_doc", ""))
-        data_lancto = str(item.get("data_lancto_fmt", ""))
-        unidade = str(item.get("area_depto", ""))
-        motivo = str(item.get("motivo_atipicidade", ""))
-        confianca = item.get("confianca_ia")
-        conf_text = "" if confianca is None else f"{float(confianca):.1f}%"
-        score_r_val = _normalize_score_r_pct(item.get("score_r_pct"))
-        score_r_text = "" if score_r_val is None else f"{score_r_val:.2f}%"
-
-        modelos = item.get("modelos_detectaram", [])
-        modelos_text = ", ".join(str(m) for m in modelos) if isinstance(modelos, list) and modelos else "(nenhum)"
-
-        features = item.get("features_context", {}) if isinstance(item.get("features_context", {}), dict) else {}
-        features_html = "<br>".join(
-            f"<span class='k'>{escape(str(k))}</span>: <span class='v'>{escape(_feature_value_for_html(str(k), v))}</span>"
-            for k, v in _ordered_feature_items(features)
-        )
-        if not features_html:
-            features_html = "-"
-
-        cards.append(
-            "<section class='card'>"
-            f"<div class='l1'>[{idx}] emp: {escape(emp)} | no_doc: {escape(no_doc)} | data_lancto: {escape(data_lancto)} | Unidade: {escape(unidade)} | ScoreR: {escape(score_r_text)}</div>"
-            "<div class='ctx-title'>Modelos que detectaram</div>"
-            f"<div class='l4'>{escape(modelos_text)}</div>"
-            "<div class='ctx-title'>Informacoes do pagamento</div>"
-            "<div class='l4'>"
-            f"<strong>Texto Historico (completo):</strong> {escape(_display_text_or_blank_base(item.get('txt_hist_completo', '')))}<br>"
-            f"<strong>Texto Historico (padrao):</strong> {escape(_display_text_or_blank_base(item.get('txt_hist_padrao', '')))}<br>"
-            f"<strong>Texto Referencia:</strong> {escape(_display_text_or_blank_base(item.get('txt_referencia', '')))}<br>"
-            f"<strong>Texto do Cabecalho:</strong> {escape(_display_text_or_blank_base(item.get('txt_cabecalho', '')))}"
-            "</div>"
-            "<table class='tbl'>"
-            "<thead><tr><th>id</th><th>destino</th><th>cpf_cnpj</th><th>termo</th><th>nome</th><th>mont_mi</th><th>n modelos</th><th>features</th></tr></thead>"
-            "<tbody>"
-            "<tr>"
-            f"<td>{escape(_canonical_doc_number(item.get('id', '')))}</td>"
-            f"<td>{escape(_canonical_doc_number(item.get('destino', '')))}</td>"
-            f"<td>{escape(_canonical_doc_number(item.get('cpf_cnpj', '')))}</td>"
-            f"<td>{escape(str(item.get('termo', '') or ''))}</td>"
-            f"<td>{escape(str(item.get('nome', '') or ''))}</td>"
-            f"<td>{escape(str(item.get('mont_mi_original_fmt', '')))}</td>"
-            f"<td>{int(item.get('n_modelos_sinalizado', 0) or 0)}</td>"
-            f"<td>{features_html}</td>"
-            "</tr>"
-            "</tbody>"
-            "</table>"
-            "<div class='ctx-title'>Motivo de atipicidade (LLM)</div>"
-            f"<div class='l6'>{escape(motivo)}</div>"
-            f"<div class='l7'>Grau de confianca da IA: {escape(conf_text)}</div>"
-            "</section>"
-        )
+    for idx, ((emp, no_doc, data_lancto), group_rows) in enumerate(grouped.items(), start=1):
+        cards.append(_render_card(idx, emp, no_doc, data_lancto, group_rows))
 
     generated_at = datetime.now().strftime("%d/%m/%Y %H:%M:%S")
     body = "\n".join(cards)
@@ -1608,7 +1708,6 @@ def _render_html(rows: list[dict[str, Any]], csv_name: str, parquet_name: str) -
         .card {{ background:var(--card); border:1px solid var(--line); border-radius:12px; padding:14px 16px; margin:0 0 14px 0; box-shadow:0 10px 28px rgba(44,22,2,.08); }}
         .ctx-title {{ margin:10px 0 6px 0; color:var(--accent); font-weight:700; }}
         .l1,.l4,.l6,.l7 {{ line-height:1.45; }}
-        .l6 {{ white-space:pre-line; }}
         .k {{ color:#4b2d12; font-weight:700; }}
         .tbl {{ width:100%; border-collapse:collapse; margin:8px 0 10px 0; font-size:14px; }}
         .tbl th,.tbl td {{ border:1px solid var(--line); padding:7px 8px; vertical-align:top; text-align:left; }}
@@ -1619,7 +1718,7 @@ def _render_html(rows: list[dict[str, Any]], csv_name: str, parquet_name: str) -
 <body>
     <div class=\"wrap\">
         <h1>Analyze IA - Motivos de Atipicidade</h1>
-        <div class=\"meta\">Gerado em: {escape(generated_at)} | CSV: {escape(csv_name)} | Parquet: {escape(parquet_name)} | Registros: {len(rows)}</div>
+        <div class=\"meta\">Gerado em: {escape(generated_at)} | CSV: {escape(csv_name)} | Parquet: {escape(parquet_name)} | Registros: {len(rows)} | Grupos no_doc: {len(grouped)}</div>
         {body}
     </div>
 </body>
@@ -1627,40 +1726,116 @@ def _render_html(rows: list[dict[str, Any]], csv_name: str, parquet_name: str) -
 """
 
 
+def _render_card(idx: int, emp: str, no_doc: str, data_lancto: str, group_rows: list[dict[str, Any]]) -> str:
+    """Gera o card HTML de um documento (motivo/confianca e unidade vem do primeiro registro).
+
+    Args:
+        idx: Posicao do documento no relatorio (1-based).
+        emp: Empresa do documento.
+        no_doc: Numero do documento.
+        data_lancto: Data do lancamento em dd/mm/aaaa.
+        group_rows: Linhas dos registros do documento.
+
+    Returns:
+        Trecho HTML `<section class='card'>`.
+    """
+    unidade = str(group_rows[0].get("area_depto", ""))
+    motivo = str(group_rows[0].get("motivo_atipicidade", ""))
+    confianca = group_rows[0].get("confianca_ia")
+    conf_text = "" if confianca is None else f"{float(confianca):.1f}%"
+    score_r_val = _normalize_score_r_pct(group_rows[0].get("score_r_pct"))
+    score_r_text = "" if score_r_val is None else f"{score_r_val:.2f}%"
+
+    modelos_set = {str(model) for item in group_rows for model in item.get("modelos_detectaram", [])}
+    modelos_text = ", ".join(sorted(modelos_set)) if modelos_set else "(nenhum)"
+
+    table_rows = "".join(_render_record_row(item) for item in group_rows)
+    return (
+        "<section class='card'>"
+        f"<div class='l1'>[{idx}] emp: {escape(emp)} | no_doc: {escape(no_doc)} | data_lancto: {escape(data_lancto)} | Unidade: {escape(unidade)} | Registros: {len(group_rows)} | ScoreR: {escape(score_r_text)}</div>"
+        "<div class='ctx-title'>Modelos que detectaram (grupo no_doc)</div>"
+        f"<div class='l4'>{escape(modelos_text)}</div>"
+        "<table class='tbl'>"
+        "<thead><tr><th>id</th><th>destino</th><th>cpf_cnpj</th><th>termo</th><th>nome</th><th>mont_mi</th>"
+        "<th>n modelos</th><th>textos do pagamento</th><th>features</th></tr></thead>"
+        f"<tbody>{table_rows}</tbody>"
+        "</table>"
+        "<div class='ctx-title'>Motivo de atipicidade (LLM)</div>"
+        f"<div class='l6'>{escape(motivo)}</div>"
+        f"<div class='l7'>Grau de confianca da IA: {escape(conf_text)}</div>"
+        "</section>"
+    )
+
+
+def _render_record_row(item: dict[str, Any]) -> str:
+    """Gera a linha `<tr>` de um registro; textos do pagamento vazios aparecem como 'encontra-se em branco na base'."""
+    raw_features = item.get("features_context", {})
+    features = raw_features if isinstance(raw_features, dict) else {}
+    features_html = "<br>".join(
+        f"<span class='k'>{escape(str(k))}</span>: <span class='v'>{escape(str(v))}</span>"
+        for k, v in features.items()
+    ) or "-"
+    texts_html = "<br>".join(
+        f"<span class='k'>{escape(PAYMENT_TEXT_LABELS[col])}</span>: "
+        f"{escape(_safe_strip(item.get(col)) or 'encontra-se em branco na base')}"
+        for col in PAYMENT_TEXT_COLUMNS
+    )
+    return (
+        "<tr>"
+        f"<td>{escape(_canonical_doc_number(item.get('id', '')))}</td>"
+        f"<td>{escape(_canonical_doc_number(item.get('destino', '')))}</td>"
+        f"<td>{escape(_canonical_doc_number(item.get('cpf_cnpj', '')))}</td>"
+        f"<td>{escape(_safe_strip(item.get('termo')))}</td>"
+        f"<td>{escape(_safe_strip(item.get('nome')))}</td>"
+        f"<td>{escape(str(item.get('mont_mi_original_fmt', '')))}</td>"
+        f"<td>{int(item.get('n_modelos_sinalizado', 0) or 0)}</td>"
+        f"<td>{texts_html}</td>"
+        f"<td>{features_html}</td>"
+        "</tr>"
+    )
+
+
+EXPORT_COLUMNS = [
+    "csv_row",
+    "emp",
+    "no_doc",
+    "data_lancto",
+    "unidade",
+    "id",
+    "destino",
+    "cpf_cnpj",
+    "termo",
+    "nome",
+    "mont_mi",
+    "score_r_pct",
+    "n_modelos_sinalizado",
+    "media",
+    "mediana",
+    "lower_bound",
+    "upper_bound",
+    "modelos_detectaram",
+    "motivo_atipicidade",
+    "confianca_ia",
+    "llm_bruto",
+    "features_context_json",
+    *PAYMENT_TEXT_COLUMNS,
+]
+
+
 def _to_export_dataframe(records_out: list[dict[str, Any]]) -> pd.DataFrame:
-    """Executa to export dataframe."""
+    """Converte as linhas de saida no DataFrame tipado do parquet do relatorio (colunas EXPORT_COLUMNS).
+
+    Args:
+        records_out: Linhas de `_build_output_row`.
+
+    Returns:
+        DataFrame com EXPORT_COLUMNS; vazio (so colunas) quando nao ha linhas.
+
+    Raises:
+        KeyError: Se alguma linha nao tiver um campo obrigatorio (score_r_pct e opcional).
+    """
     if not records_out:
-        return pd.DataFrame(
-            columns=[
-                "csv_row",
-                "emp",
-                "no_doc",
-                "data_lancto",
-                "unidade",
-                "id",
-                "destino",
-                "cpf_cnpj",
-                "termo",
-                "nome",
-                "mont_mi",
-                "score_r_pct",
-                "n_modelos_sinalizado",
-                "media",
-                "mediana",
-                "lower_bound",
-                "upper_bound",
-                "modelos_detectaram",
-                "motivo_atipicidade",
-                "confianca_ia",
-                "llm_bruto",
-                "features_context_json",
-                "embedding_context_json",
-                "txt_hist_completo",
-                "txt_hist_padrao",
-                "txt_referencia",
-                "txt_cabecalho",
-            ]
-        )
+        return pd.DataFrame(columns=EXPORT_COLUMNS)
 
     df = pd.DataFrame(records_out)
     out = pd.DataFrame()
@@ -1670,15 +1845,8 @@ def _to_export_dataframe(records_out: list[dict[str, Any]]) -> pd.DataFrame:
     out["data_lancto"] = df["data_lancto_fmt"].astype("string")
     out["unidade"] = df["area_depto"].astype("string")
     out["id"] = df["id"].astype("string")
-    if "destino" in df.columns:
-        out["destino"] = df["destino"].astype("string")
-    elif "no_conta" in df.columns:
-        out["destino"] = df["no_conta"].astype("string")
-    else:
-        out["destino"] = pd.Series(["" for _ in range(len(df))], dtype="string")
-    out["cpf_cnpj"] = (df["cpf_cnpj"] if "cpf_cnpj" in df.columns else pd.Series(["" for _ in range(len(df))])).astype("string")
-    out["termo"] = (df["termo"] if "termo" in df.columns else pd.Series(["" for _ in range(len(df))])).astype("string")
-    out["nome"] = (df["nome"] if "nome" in df.columns else pd.Series(["" for _ in range(len(df))])).astype("string")
+    for col in ["destino", "cpf_cnpj", "termo", "nome"]:
+        out[col] = df[col].astype("string")
     out["mont_mi"] = pd.to_numeric(df["mont_mi_original"], errors="coerce")
     score_r_col = df["score_r_pct"] if "score_r_pct" in df.columns else pd.Series([None] * len(df))
     out["score_r_pct"] = score_r_col.apply(_normalize_score_r_pct)
@@ -1692,34 +1860,15 @@ def _to_export_dataframe(records_out: list[dict[str, Any]]) -> pd.DataFrame:
     out["confianca_ia"] = pd.to_numeric(df["confianca_ia"], errors="coerce")
     out["llm_bruto"] = df["llm_bruto"].astype("string")
     out["features_context_json"] = df["features_context"].apply(lambda d: json.dumps(d, ensure_ascii=False, default=str))
-    embedding_col = df["embedding_context"] if "embedding_context" in df.columns else pd.Series([{} for _ in range(len(df))])
-    out["embedding_context_json"] = embedding_col.apply(lambda d: json.dumps(d, ensure_ascii=False, default=str))
-    out["txt_hist_completo"] = (df["txt_hist_completo"] if "txt_hist_completo" in df.columns else pd.Series(["" for _ in range(len(df))])).astype("string")
-    out["txt_hist_padrao"] = (df["txt_hist_padrao"] if "txt_hist_padrao" in df.columns else pd.Series(["" for _ in range(len(df))])).astype("string")
-    out["txt_referencia"] = (df["txt_referencia"] if "txt_referencia" in df.columns else pd.Series(["" for _ in range(len(df))])).astype("string")
-    out["txt_cabecalho"] = (df["txt_cabecalho"] if "txt_cabecalho" in df.columns else pd.Series(["" for _ in range(len(df))])).astype("string")
+    for col in PAYMENT_TEXT_COLUMNS:
+        out[col] = df[col].astype("string")
     return out
 
 
 def _to_brazilian_csv_frame(parquet_like_df: pd.DataFrame) -> pd.DataFrame:
-    """Executa to brazilian csv frame."""
+    """Formata as colunas numericas do relatorio no padrao BR para o CSV (confianca com 1 casa, demais com 2)."""
     out = parquet_like_df.copy()
-    fixed_format_columns = {
-        "mont_mi",
-        "score_r_pct",
-        "media",
-        "mediana",
-        "lower_bound",
-        "upper_bound",
-        "avg",
-        "median",
-        "atipico_degree",
-    }
-    shap_columns = [col for col in out.columns if col.lower().startswith("shap")]
-    columns_to_format = [
-        col for col in out.columns if col in fixed_format_columns or col in shap_columns
-    ]
-    for col in columns_to_format:
+    for col in ["mont_mi", "score_r_pct", "media", "mediana", "lower_bound", "upper_bound"]:
         out[col] = out[col].apply(lambda v: _format_brl(v, decimals=2))
     out["confianca_ia"] = out["confianca_ia"].apply(lambda v: _format_brl(v, decimals=1))
     return out
@@ -1733,7 +1882,15 @@ def _save_outputs(
     csv_path: Path,
     parquet_path: Path,
 ) -> None:
-    """Salva outputs."""
+    """Grava o HTML, o parquet (snappy) e o CSV `;` com numeros no padrao BR do relatorio.
+
+    Args:
+        html: Documento HTML do relatorio.
+        rows: Linhas de `_build_output_row`.
+        html_path: Destino do HTML.
+        csv_path: Destino do CSV.
+        parquet_path: Destino do parquet.
+    """
     html_path.write_text(html, encoding="utf-8")
 
     parquet_df = _to_export_dataframe(rows)

@@ -1,4 +1,4 @@
-﻿import sys
+import sys
 import unittest
 from pathlib import Path
 
@@ -48,6 +48,17 @@ class TestPaths(unittest.TestCase):
         self.assertEqual(paths.DICT_AREA_DEPTO_IK_TRAIN_PATH, paths.MODEL_ARTIFACTS_DIR / "dict_area_depto_ik_train.json")
         self.assertNotEqual(paths.DICT_DESTINO_IK_TRAIN_PATH, paths.DICT_DESTINO_IK_PATH)
         self.assertNotEqual(paths.DICT_AREA_DEPTO_IK_TRAIN_PATH, paths.DICT_AREA_DEPTO_IK_PATH)
+
+    def test_ingestion_paths(self):
+        """Produtos da ingestao manual (ingestion/base_users/base_bp) exigidos por features/analyze_ia."""
+        self.assertEqual(paths.RAW_PAYMENTS_PATH, paths.INPUT_DIR / "base_pagamentos_raw.parquet")
+        self.assertEqual(paths.BASE_USERS, paths.PROCESSED_DIR / "base_users.parquet")
+        self.assertEqual(paths.BASE_BP_PATH, paths.PROCESSED_DIR / "base_bp.parquet")
+        self.assertEqual(paths.ETL_PATH, paths.INPUT_DIR)
+        self.assertEqual(paths.DICT_DESTINO_IK_PATH, paths.MODEL_ARTIFACTS_DIR / "dict_destino_ik.json")
+        self.assertEqual(paths.DICT_AREA_DEPTO_IK_PATH, paths.MODEL_ARTIFACTS_DIR / "dict_area_depto_ik.json")
+        for name in ("RAW_LEDGER_PATH", "GENERAL_LEDGER_PATH", "DICT_ACCOUNT_IK_PATH", "DICT_UNIT_IK_PATH"):
+            self.assertFalse(hasattr(paths, name), name)
 
     def test_dead_aliases_removed(self):
         """HOME, AWS_KEY_PATH e os aliases DICT_ACCOUNT_PATH/DICT_UNIT_PATH nao tinham consumidores."""

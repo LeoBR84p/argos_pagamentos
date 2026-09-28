@@ -271,12 +271,13 @@ class TestRodada4(_Base):
         ):
             rc = rp.main(["full"])
         self.assertEqual(rc, 2)
-        self.assertEqual(len(calls), 3)
+        # features e analyze_embedding rodam; set_embedding levanta (ingestao fica fora do full)
+        self.assertEqual(len(calls), 2)
         summaries = list((self.tmp / "log").rglob("summary.json"))
         self.assertEqual(len(summaries), 1)
         payload = json.loads(summaries[0].read_text(encoding="utf-8"))
         self.assertIn("exige decisao humana", payload["error"])
-        self.assertEqual(len(payload["results"]), 3)
+        self.assertEqual(len(payload["results"]), 2)
         self.assertIn("erro: RuntimeError", log_mock.call_args.kwargs["result"])
 
     def test_full_score_only_skips_training_analysis_set_and_recalibrate(self) -> None:
@@ -293,7 +294,7 @@ class TestRodada4(_Base):
         stages = {n: rp.Stage(n, rec(n)) for n in rp.STAGE_ORDER}
         self.cfg.score_only = True
         results = rp.run_full(rp.STAGE_ORDER, stages, self.cfg)
-        self.assertEqual(calls, ["ingestion", "features", "general_ledger", "score", "probability", "outcome_reader", "export_xlsx"])
+        self.assertEqual(calls, ["features", "score", "probability", "outcome_reader", "export_xlsx"])
         skipped = [r.name for r in results if r.skipped]
         self.assertEqual(skipped, list(rp.SCORE_ONLY_SKIPPED_STAGES))
         self.assertTrue(all(r.ok for r in results))
@@ -412,8 +413,8 @@ class TestTrainOnly(_Base):
             patch.object(rp, "PANEL_SCORE_PATH", score),
             patch.object(rp, "DICT_IQR_PATH", present),
             patch.object(rp, "PANEL_TRAIN_PATH", present),
-            patch.object(rp, "DICT_ACCOUNT_IK_PATH", present),
-            patch.object(rp, "DICT_UNIT_IK_PATH", present),
+            patch.object(rp, "DICT_DESTINO_IK_PATH", present),
+            patch.object(rp, "DICT_AREA_DEPTO_IK_PATH", present),
         ):
             self.assertEqual(rp.check_model_inputs(["mcd", "lof", "iqr"], "train"), [])
             self.assertEqual(rp.check_model_inputs(["iqr"], "train"), [])
@@ -436,7 +437,7 @@ class TestTrainOnly(_Base):
                 if name != "score":
                     self.assertNotIn(rp.PANEL_SCORE_PATH, stage.requires, name)
             self.assertIn(rp.PANEL_SCORE_PATH, stages["score"].requires)
-            self.assertIn(rp.RAW_LEDGER_PATH, stages["score"].requires)  # benford --score-only le o razao bruto
+            self.assertIn(rp.RAW_PAYMENTS_PATH, stages["score"].requires)  # benford --score-only le a base bruta
             self.assertEqual(stages["models"].requires, [rp.PANEL_TRAIN_PATH, rp.PANEL_TEST_PATH, rp.DICT_IQR_PATH, rp.RULER_PATH])
             # analyze_contamination e recalibrate leem so os artefatos dos modelos (nenhum painel)
             self.assertEqual(stages["analyze_contamination"].requires, [])
@@ -447,8 +448,37 @@ class TestTrainOnly(_Base):
         self.assertNotIn("models_rescore", order)
         expected = ["benford", "models", "analyze_contamination", "set_contamination", "recalibrate", "score", "probability", "outcome_reader", "export_xlsx"]
         self.assertEqual(order[order.index("benford"):], expected)
-        self.assertLess(order.index("general_ledger"), order.index("benford"))
+        self.assertEqual(order[0], "features")
+        for manual in ("ingestion", "base_users", "base_bp", "general_ledger"):
+            self.assertNotIn(manual, order)
         self.assertLess(order.index("train_embedding_ik"), order.index("models"))
+
+    def test_features_requires_ingestion_products(self) -> None:
+        """full comeca em features e exige a base de pagamentos e a base de usuarios da ingestao manual."""
+        stages = rp.build_stages(self.cfg, models_spec=None, decisions_embedding=None, decisions_contamination=None)
+        self.assertEqual(stages["features"].requires, [rp.RAW_PAYMENTS_PATH, rp.BASE_USERS])
+        self.assertIn(rp.RAW_PAYMENTS_PATH, stages["benford"].requires)
+        self.assertEqual(stages["export_xlsx"].requires, [])
+
+    def test_full_fails_before_features_when_base_users_missing(self) -> None:
+        """Sem base_users.parquet o full falha na partida (FileNotFoundError), sem rodar features."""
+        raw = self.tmp / "base_pagamentos_raw.parquet"
+        raw.write_bytes(b"x")
+        missing_users = self.tmp / "base_users.parquet"
+        calls: list[str] = []
+
+        def _run(cfg):
+            calls.append("features")
+            return []
+
+        with patch.object(rp, "RAW_PAYMENTS_PATH", raw), patch.object(rp, "BASE_USERS", missing_users):
+            stages = rp.build_stages(self.cfg, models_spec=None, decisions_embedding=None, decisions_contamination=None)
+            stages["features"] = rp.Stage("features", _run, requires=stages["features"].requires)
+            with self.assertRaises(FileNotFoundError) as ctx:
+                rp.run_full(["features"], stages, self.cfg)
+        self.assertIn(str(missing_users), str(ctx.exception))
+        self.assertNotIn(str(raw), str(ctx.exception))
+        self.assertEqual(calls, [])
 
     def test_full_stages_pass_mode_flags_to_children(self) -> None:
         """full: benford/models treinam (--train-only), recalibrate so os 12 com --recalibrate, score --score-only + benford."""

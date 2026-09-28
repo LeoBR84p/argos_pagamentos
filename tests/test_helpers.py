@@ -1,4 +1,4 @@
-﻿import json
+import json
 import logging
 import sys
 import tempfile
@@ -76,6 +76,48 @@ class TestHelpers(unittest.TestCase):
         self.assertEqual(payload["tests_run"], 10)
         self.assertEqual(payload["skipped"], 2)
         self.assertFalse(payload["success"])
+
+
+class TestIngestionHelpers(unittest.TestCase):
+    def test_ensure_project_dirs_creates_nested_and_accepts_existing(self):
+        """ensure_project_dirs cria diretorios aninhados e nao falha quando ja existem."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            d1 = Path(tmpdir) / "a" / "b"
+            d2 = Path(tmpdir) / "c"
+            d2.mkdir()
+            helpers.ensure_project_dirs(d1, d2)
+            helpers.ensure_project_dirs(d1)
+            self.assertTrue(d1.is_dir())
+            self.assertTrue(d2.is_dir())
+
+    def test_ensure_project_dirs_without_args_is_noop(self):
+        """Sem argumentos nao ha nada a criar (chamada usada em ingestion._run_import_parquet_mode)."""
+        helpers.ensure_project_dirs()
+
+    def test_log_pipeline_step_formats_step_and_uses_now_as_end(self):
+        """log_pipeline_step grava etapa "i/n - nome" e fim = datetime.now() sem imprimir marcador."""
+        logger = MagicMock(spec=logging.Logger)
+        start = datetime(2024, 1, 1, 10, 0, 0)
+        with (
+            patch("helpers.getpass.getuser", return_value="u"),
+            patch("builtins.print") as mock_print,
+        ):
+            helpers.log_pipeline_step(
+                logger,
+                executed_file="/x/ingestion.py",
+                step_idx=2,
+                total_steps=8,
+                step_name="abrir fbl1n",
+                step_start=start,
+                result="transacao aberta",
+            )
+        mock_print.assert_not_called()
+        payload = json.loads(logger.info.call_args[0][0])
+        self.assertEqual(payload["arquivo"], "ingestion.py")
+        self.assertEqual(payload["etapa"], "2/8 - abrir fbl1n")
+        self.assertEqual(payload["inicio"], "2024-01-01T10:00:00")
+        self.assertGreater(payload["fim"], payload["inicio"])
+        self.assertEqual(payload["resultado"], "transacao aberta")
 
 
 class TestGetLoggers(unittest.TestCase):

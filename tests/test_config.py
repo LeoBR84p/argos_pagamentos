@@ -1,4 +1,4 @@
-﻿import sys
+import sys
 import unittest
 from pathlib import Path
 
@@ -151,6 +151,16 @@ class TestConfig(unittest.TestCase):
         self.assertGreaterEqual(config.TEST_HOLDOUT_MONTHS, 1)
         self.assertIsInstance(config.HOLDOUT_DIAGNOSTICS, bool)
 
+
+    def test_ingestion_sap_config(self):
+        """Parametros da extracao FBL1N (ingestion.py): variante e datas ISO com DATA_DE <= DATA_ATE."""
+        from datetime import datetime
+
+        self.assertIsInstance(config.VARIANTE, str)
+        self.assertTrue(config.VARIANTE.strip())
+        data_de = datetime.strptime(config.DATA_DE, "%Y-%m-%d")
+        data_ate = datetime.strptime(config.DATA_ATE, "%Y-%m-%d")
+        self.assertLessEqual(data_de, data_ate)
 
 if __name__ == "__main__":
     __import__("helpers").run_logged_unittest_main(module_name=__name__, module_file=__file__)

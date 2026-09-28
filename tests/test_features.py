@@ -1101,6 +1101,129 @@ class TestFeatures(unittest.TestCase):
         self.assertEqual(row["avg"], float(np.mean(df["mont_mi"])))
 
 
+
+class TestFeaturesPaymentsAdaptation(unittest.TestCase):
+    """Funcoes proprias da base de pagamentos: sinal por natureza, base_users -> area_depto e chave tipo_doc."""
+
+    def test_apply_natureza_sign_negates_only_natureza_one(self):
+        """natureza=1 vira -|mont_mi|, natureza=0 vira |mont_mi| (inclusive quando a entrada vem negativa)."""
+        df = pd.DataFrame({"id": [1, 2, 3, 4], "mont_mi": [10.0, 5.5, -3.0, 0.0], "natureza": [1, 0, 0, 1]})
+        out = features._apply_natureza_sign(df)
+        self.assertEqual(out["mont_mi"].tolist(), [-10.0, 5.5, 3.0, -0.0])
+        self.assertNotIn("natureza", out.columns)
+
+    def test_apply_natureza_sign_accepts_text_codes(self):
+        """natureza em texto ('0'/'1') e convertida numericamente antes de aplicar o sinal."""
+        df = pd.DataFrame({"id": [1, 2], "mont_mi": [7.0, 7.0], "natureza": ["1", "0"]})
+        out = features._apply_natureza_sign(df)
+        self.assertEqual(out["mont_mi"].tolist(), [-7.0, 7.0])
+
+    def test_apply_natureza_sign_raises_on_invalid_or_null(self):
+        """natureza fora de {0, 1} ou nula gera ValueError citando os ids problematicos."""
+        df = pd.DataFrame({"id": [11, 12, 13], "mont_mi": [1.0, 2.0, 3.0], "natureza": [1, 2, None]})
+        with patch("features._log_event"), self.assertRaises(ValueError) as ctx:
+            features._apply_natureza_sign(df)
+        message = str(ctx.exception)
+        self.assertIn("2 linha(s)", message)
+        self.assertIn("id=12", message)
+        self.assertIn("id=13", message)
+        self.assertNotIn("id=11", message)
+
+    def test_load_base_users_raises_key_error_on_missing_columns(self):
+        """base_users sem valid_until/area_depto gera KeyError listando as colunas ausentes."""
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = Path(tmpdir) / "base_users.parquet"
+            pd.DataFrame({"userid": ["U1"]}).to_parquet(path, index=False)
+            with self.assertRaises(KeyError) as ctx:
+                features._load_base_users(path)
+        self.assertIn("area_depto", str(ctx.exception))
+        self.assertIn("valid_until", str(ctx.exception))
+
+    def test_load_base_users_drops_invalid_rows_and_sorts(self):
+        """Linhas sem userid ou com valid_until invalido saem; resultado ordenado por (userid, valid_until)."""
+        import tempfile
+
+        users = pd.DataFrame(
+            {
+                "userid": ["U2", "U1", None, "U1", "U3"],
+                "area_depto": ["B", "A2", "X", "A1", "C"],
+                "valid_until": ["2025-06-30", "2025-12-31", "2025-01-01", "2025-03-31", "nao_e_data"],
+            }
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = Path(tmpdir) / "base_users.parquet"
+            users.to_parquet(path, index=False)
+            out = features._load_base_users(path)
+        self.assertEqual(out["userid"].tolist(), ["U1", "U1", "U2"])
+        self.assertEqual(out["area_depto"].tolist(), ["A1", "A2", "B"])
+        self.assertEqual(out["valid_until"].tolist(), pd.to_datetime(["2025-03-31", "2025-12-31", "2025-06-30"]).tolist())
+
+    def test_resolve_area_depto_forward_then_backward(self):
+        """Usa a primeira vigencia com valid_until >= data_lancto; sem vigencia posterior, a ultima anterior."""
+        users = pd.DataFrame(
+            {
+                "userid": ["U1", "U1", "U2"],
+                "area_depto": ["A_ATE_MAR", "A_ATE_JUN", "B_ATE_JAN"],
+                "valid_until": pd.to_datetime(["2025-03-31", "2025-06-30", "2025-01-31"]),
+            }
+        )
+        base = pd.DataFrame(
+            {
+                "user2": ["U1", "U1", "U1", "U2", "U9", None, "U1"],
+                "data_lancto": pd.to_datetime(
+                    ["2025-02-10", "2025-03-31", "2025-05-01", "2025-08-01", "2025-02-01", "2025-02-01", None]
+                ),
+            },
+            index=[10, 11, 12, 13, 14, 15, 16],
+        )
+        area = features._resolve_area_depto_for_user_dates(base, users)
+        self.assertEqual(area.index.tolist(), base.index.tolist())
+        self.assertEqual(area.loc[10], "A_ATE_MAR")  # forward
+        self.assertEqual(area.loc[11], "A_ATE_MAR")  # igualdade exata permitida
+        self.assertEqual(area.loc[12], "A_ATE_JUN")  # forward para a vigencia seguinte
+        self.assertEqual(area.loc[13], "B_ATE_JAN")  # sem vigencia posterior -> backward
+        self.assertTrue(pd.isna(area.loc[14]))  # usuario fora da base_users
+        self.assertTrue(pd.isna(area.loc[15]))  # user2 nulo
+        self.assertTrue(pd.isna(area.loc[16]))  # data_lancto nula
+
+    def test_resolve_area_depto_all_null_returns_na_series(self):
+        """Sem nenhum par (user2, data_lancto) valido o resultado e todo NA, com o indice da base."""
+        users = pd.DataFrame({"userid": ["U1"], "area_depto": ["A"], "valid_until": pd.to_datetime(["2025-01-31"])})
+        base = pd.DataFrame({"user2": [None, "U1"], "data_lancto": pd.to_datetime(["2025-01-01", None])}, index=[5, 6])
+        area = features._resolve_area_depto_for_user_dates(base, users)
+        self.assertEqual(area.index.tolist(), [5, 6])
+        self.assertTrue(area.isna().all())
+
+    def test_attach_area_depto_from_users_fills_auto_and_drops_user2(self):
+        """user2 vazio/desconhecido recebe area AUTO; user2 com espacos e aparado; user2 e removida."""
+        users = pd.DataFrame(
+            {
+                "userid": pd.Series(["U1", "U2"], dtype="string"),
+                "area_depto": pd.Series([" FIN ", ""], dtype="string"),
+                "valid_until": pd.to_datetime(["2025-12-31", "2025-12-31"]),
+            }
+        )
+        df = pd.DataFrame(
+            {
+                "id": [1, 2, 3, 4, 5],
+                "user2": [" U1 ", "", None, "U404", "U2"],
+                "data_lancto": pd.to_datetime(["2025-01-10"] * 5),
+            }
+        )
+        out = features._attach_area_depto_from_users(df, users)
+        self.assertNotIn("user2", out.columns)
+        self.assertEqual(out["area_depto"].tolist(), ["FIN", "AUTO", "AUTO", "AUTO", "AUTO"])
+
+    def test_tipo_doc_key_normalizes_and_maps_empty_to_auto(self):
+        """strip/upper nos valores; nulo, NaN e vazio viram 'AUTO' e o resultado e object (str)."""
+        tipo_doc = pd.Series([" rp ", "AB", None, "", "   ", np.nan, "d0"])
+        out = features._tipo_doc_key(tipo_doc)
+        self.assertEqual(out.tolist(), ["RP", "AB", "AUTO", "AUTO", "AUTO", "AUTO", "D0"])
+        self.assertEqual(out.dtype, object)
+
+
 if __name__ == "__main__":
     __import__("helpers").run_logged_unittest_main(module_name=__name__, module_file=__file__)
 
