@@ -72,8 +72,8 @@ BENFORD_UNIVERSAL_2D = np.array(
 	dtype=np.float64,
 )
 
-# Features numericas base; area_depto e tipo_doc entram como one-hot (categorias fixadas no treino,
-# ver _build_feature_names).
+# Features numericas base; area_depto e tipo_doc entram como one-hot (vocabularios aprendidos no treino e
+# persistidos no artefato, ver _build_label_encoders/_build_feature_names).
 BASE_FEATURE_NAMES = [
 	"log_n_lancamentos",
 	"pct_tipo_doc_auto",
@@ -99,7 +99,10 @@ OOF_N_SPLITS = 5
 # 1d/2d de residuos K-fold, score por (conta, area, ano_mes) e digitos sempre de mont_mi bruto.
 # 3: thresholds 1d/2d sobre a razao MAD / E0[MAD | n, p_Benford] (nao mais o MAD bruto); artefatos da versao 2
 # (thresholds e recalibration.reference em MAD bruto) exigem retreino, tambem no --recalibrate.
-SCORE_ONLY_SCHEMA_VERSION = 3
+# 4: grupo (destino, area_depto, tipo_doc, ano_mes) com tipo_doc real do painel; one-hot de tipo_doc com
+# vocabulario do treino (tipo_doc_encoder) no lugar do tipo_doc_map fixo 1..9 (primeiro digito da conta);
+# artefatos da versao 3 exigem retreino.
+SCORE_ONLY_SCHEMA_VERSION = 4
 _BRL_TRANSLATION = str.maketrans({",": ".", ".": ","})
 HOLDOUT_METHOD = "modelo auxiliar ajustado so no painel_train; painel_test = ultimos TEST_HOLDOUT_MONTHS meses"
 RETRAIN_HINT = "Reexecute o treino: python src/models/_benfordregression.py"
@@ -137,17 +140,19 @@ OUTPUT_COLUMNS = [
 	"avg",
 	"median",
 ]
-# sign e tipo_doc sao recalculados em _prepare_reference_keys; nao sao lidos do parquet.
+# sign e recalculado em _prepare_reference_keys (nao e lido do parquet); tipo_doc vem do painel (features.py)
+# ja normalizado ('AUTO' para nulo/vazio).
 LOAD_COLUMNS = sorted(set(OUTPUT_COLUMNS + ["tipo_doc_hot"]))
 # Digitos significativos (1o e 2o) de mont_mi, extraidos UMA vez por linha em _prepare_reference_keys (int8; -1 =
 # invalido) e reaproveitados pelos datasets de treino, selecao e score (train_full herda os de train/test no concat).
 DIGIT_COLUMNS = ("_benford_d1", "_benford_d2")
 # Colunas lidas por _build_regression_dataset (o df.loc do filtro copia so estas).
-DATASET_SOURCE_COLUMNS = ("destino", "area_depto", "data_lancto", "mont_mi", "mont_mi_z", "tipo_doc_hot") + DIGIT_COLUMNS
-# Colunas de cada grupo (conta, area, ano_mes) pontuado.
+DATASET_SOURCE_COLUMNS = ("destino", "area_depto", "tipo_doc", "data_lancto", "mont_mi", "mont_mi_z", "tipo_doc_hot") + DIGIT_COLUMNS
+# Colunas de cada grupo (destino, area_depto, tipo_doc, ano_mes) pontuado.
 SCORE_GROUP_COLUMNS = [
 	"destino",
 	"area_depto",
+	"tipo_doc",
 	"ano_mes",
 	"total_validos",
 	"atipico",
@@ -218,14 +223,14 @@ def train_pipeline() -> None:
 
 		step_start = datetime.now()
 		train_full = pd.concat([train_df, test_df], axis=0, ignore_index=True)
-		area_encoder, tipo_doc_map = _build_label_encoders(train_full)
+		area_encoder, tipo_doc_encoder = _build_label_encoders(train_full)
 		periods_map = _build_periods_history_map(train_full)
 
 		# Dataset do modelo final (train+test), com encoders e historico de periodos do treino completo.
 		train_dataset = _build_regression_dataset(
 			train_full,
 			area_encoder=area_encoder,
-			tipo_doc_map=tipo_doc_map,
+			tipo_doc_encoder=tipo_doc_encoder,
 			periods_map=periods_map,
 			min_lancamentos=int(BENFORDREGRESSION_MIN_LANCAMENTOS),
 			aggregate_monthly=True,
@@ -346,7 +351,7 @@ def train_pipeline() -> None:
 			train_rows_total=train_rows_total,
 			feature_names=feature_names,
 			area_encoder=area_encoder,
-			tipo_doc_map=tipo_doc_map,
+			tipo_doc_encoder=tipo_doc_encoder,
 			periods_map=periods_map,
 			fallback_dict=fallback_dict,
 			training_meta=training_meta,
@@ -405,7 +410,7 @@ def score_pipeline() -> None:
 		stats_groups = _compute_degree_stats(score_groups_df["atipico_degree"].to_numpy(dtype=np.float64, copy=False))
 		_log_step(
 			3,
-			"construir dataset de score por (conta, area, mes) e calcular MAD",
+			"construir dataset de score por (destino, area_depto, tipo_doc, mes) e calcular MAD",
 			step_start,
 			_format_counts(score_counts) + f"; atipico_degree_p95={stats_groups['p95']:.6f}; atipico_degree_p99={stats_groups['p99']:.6f}",
 		)
@@ -645,7 +650,7 @@ def _load_score_artifacts() -> tuple[dict[str, Any], dict[str, Any]]:
 		"threshold_final",
 		"feature_names",
 		"area_encoder",
-		"tipo_doc_map",
+		"tipo_doc_encoder",
 		"periods_map",
 		"fallback_dict",
 	]
@@ -657,10 +662,10 @@ def _load_score_artifacts() -> tuple[dict[str, Any], dict[str, Any]]:
 		)
 	payload["periods_map"] = _normalize_periods_map(payload.get("periods_map") or {})
 	payload["area_encoder"] = {str(k): int(v) for k, v in (payload.get("area_encoder") or {}).items()}
-	payload["tipo_doc_map"] = {str(k): int(v) for k, v in (payload.get("tipo_doc_map") or {}).items()}
+	payload["tipo_doc_encoder"] = {str(k): int(v) for k, v in (payload.get("tipo_doc_encoder") or {}).items()}
 
 	feature_names = [str(name) for name in (payload.get("feature_names") or [])]
-	expected_names = _build_feature_names(payload["area_encoder"], payload["tipo_doc_map"])
+	expected_names = _build_feature_names(payload["area_encoder"], payload["tipo_doc_encoder"])
 	if feature_names != expected_names:
 		raise ValueError(
 			f"feature_names do artefato {feature_names} divergem das features geradas pelos encoders persistidos {expected_names}. "
@@ -751,10 +756,20 @@ def _ano_mes(data_lancto: pd.Series) -> pd.Series:
 
 
 def _build_label_encoders(train_df: pd.DataFrame) -> tuple[dict[str, int], dict[str, int]]:
+	"""Vocabularios do one-hot aprendidos no treino: area_depto e tipo_doc em ordem alfabetica -> indice.
+
+	Args:
+		train_df: Painel de treino ja preparado por `_prepare_reference_keys` (area_depto e tipo_doc como str).
+
+	Returns:
+		(area_encoder, tipo_doc_encoder), cada um {categoria: indice da coluna one-hot}. Categorias ausentes
+		do treino viram vetor nulo no score (`_build_regression_dataset`).
+	"""
 	areas = sorted(train_df["area_depto"].dropna().astype(str).unique().tolist())
 	area_encoder = {area: idx for idx, area in enumerate(areas)}
-	tipo_doc_map = {str(d): (d - 1) for d in range(1, 10)}
-	return area_encoder, tipo_doc_map
+	tipos_doc = sorted(train_df["tipo_doc"].dropna().astype(str).unique().tolist())
+	tipo_doc_encoder = {tipo_doc: idx for idx, tipo_doc in enumerate(tipos_doc)}
+	return area_encoder, tipo_doc_encoder
 
 
 def _build_periods_history_map(df: pd.DataFrame) -> dict[tuple[str, str], int]:
@@ -764,11 +779,11 @@ def _build_periods_history_map(df: pd.DataFrame) -> dict[tuple[str, str], int]:
 	return {(str(key[0]), str(key[1])): int(value) for key, value in grouped.items()}
 
 
-def _build_feature_names(area_encoder: dict[str, int], tipo_doc_map: dict[str, int]) -> list[str]:
+def _build_feature_names(area_encoder: dict[str, int], tipo_doc_encoder: dict[str, int]) -> list[str]:
 	"""Nomes das features: base numerica + one-hot de area_depto e tipo_doc na ordem dos encoders."""
 	area_cols = [f"area_depto={area}" for area, _ in sorted(area_encoder.items(), key=lambda kv: (int(kv[1]), str(kv[0])))]
-	digit_cols = [f"tipo_doc={digit}" for digit, _ in sorted(tipo_doc_map.items(), key=lambda kv: (int(kv[1]), str(kv[0])))]
-	return list(BASE_FEATURE_NAMES) + area_cols + digit_cols
+	tipo_doc_cols = [f"tipo_doc={tipo_doc}" for tipo_doc, _ in sorted(tipo_doc_encoder.items(), key=lambda kv: (int(kv[1]), str(kv[0])))]
+	return list(BASE_FEATURE_NAMES) + area_cols + tipo_doc_cols
 
 
 def _validate_dataset_columns(dataset: dict[str, Any], feature_names: list[str], label: str) -> None:
@@ -851,41 +866,42 @@ def _build_regression_dataset(
 	df: pd.DataFrame,
 	*,
 	area_encoder: dict[str, int],
-	tipo_doc_map: dict[str, int],
+	tipo_doc_encoder: dict[str, int],
 	periods_map: dict[tuple[str, str], int],
 	min_lancamentos: int,
 	aggregate_monthly: bool,
 ) -> dict[str, Any]:
-	"""Dataset de regressao por grupo (conta, area[, ano_mes]) totalmente vetorizado.
+	"""Dataset de regressao por grupo (destino, area_depto, tipo_doc[, ano_mes]) totalmente vetorizado.
 
 	- digitos de mont_mi BRUTO: as colunas DIGIT_COLUMNS de _prepare_reference_keys (extraidos uma vez por linha);
 	  sem elas, `_extract_leading_digits` aqui; frequencias por grupo via bincount;
 	- mes como codigo inteiro (datetime64[M]); o rotulo AAAA-MM e formatado so para os grupos;
 	- `log_n_lancamentos` usa total_validos (lancamentos com digito valido);
-	- area_depto e tipo_doc entram como one-hot com categorias fixadas pelos encoders do treino
-	  (categoria desconhecida -> vetor nulo);
-	- aggregate_monthly=True (treino e score do modulo): grupos (conta, area, ano_mes), linhas sem data
+	- area_depto e tipo_doc (coluna real do painel, 'AUTO' para nulo) entram como one-hot com os vocabularios
+	  do treino (categoria desconhecida -> vetor nulo); n_periodos_historico continua por (destino, area_depto);
+	- aggregate_monthly=True (treino e score do modulo): grupos (destino, area_depto, tipo_doc, ano_mes), linhas sem data
 	  descartadas; min_lancamentos > 0 mantem so grupos com total_validos >= min_lancamentos, e
 	  min_lancamentos = 0 mantem todos (inclusive sem digito valido, para contagem dos nao pontuados);
-	- aggregate_monthly=False: um grupo (conta, area) sobre o painel inteiro, com ano_mes = "score_full"
+	- aggregate_monthly=False: um grupo (destino, area_depto, tipo_doc) sobre o painel inteiro, com ano_mes = "score_full"
 	  (modo do score antigo; o pipeline do modulo nao usa mais, mantido para consumidores externos).
 	"""
-	feature_names = _build_feature_names(area_encoder, tipo_doc_map)
-	keep = df["destino"].notna() & df["area_depto"].notna()
+	feature_names = _build_feature_names(area_encoder, tipo_doc_encoder)
+	keep = df["destino"].notna() & df["area_depto"].notna() & df["tipo_doc"].notna()
 	if aggregate_monthly:
 		keep &= df["data_lancto"].notna()
 	work = df.loc[keep, [col for col in DATASET_SOURCE_COLUMNS if col in df.columns]]
 
 	conta_arr = work["destino"].astype(str).to_numpy()
 	area_arr = work["area_depto"].astype(str).to_numpy()
+	tipo_doc_arr = work["tipo_doc"].astype(str).to_numpy()
 	if aggregate_monthly:
 		month_code_arr = _month_codes(work["data_lancto"])[0]
-		group_frame = pd.DataFrame({"destino": conta_arr, "area_depto": area_arr, "ano_mes": month_code_arr})
-		group_cols = ["destino", "area_depto", "ano_mes"]
+		group_frame = pd.DataFrame({"destino": conta_arr, "area_depto": area_arr, "tipo_doc": tipo_doc_arr, "ano_mes": month_code_arr})
+		group_cols = ["destino", "area_depto", "tipo_doc", "ano_mes"]
 	else:
 		month_code_arr = None
-		group_frame = pd.DataFrame({"destino": conta_arr, "area_depto": area_arr})
-		group_cols = ["destino", "area_depto"]
+		group_frame = pd.DataFrame({"destino": conta_arr, "area_depto": area_arr, "tipo_doc": tipo_doc_arr})
+		group_cols = ["destino", "area_depto", "tipo_doc"]
 
 	empty = {
 		"X_df": pd.DataFrame(columns=feature_names),
@@ -940,7 +956,7 @@ def _build_regression_dataset(
 	key_conta = conta_arr[first_pos]
 	key_area = area_arr[first_pos]
 	key_ano_mes = _month_code_labels(month_code_arr[first_pos]) if aggregate_monthly else np.full((n_groups,), "score_full", dtype=object)
-	key_conta_1d = np.array([c[0] if len(c) > 0 else "0" for c in key_conta], dtype=object)
+	key_tipo_doc = tipo_doc_arr[first_pos].astype(object)
 
 	n_area = len(area_encoder)
 	area_onehot = np.zeros((n_groups, n_area), dtype=np.float64)
@@ -948,11 +964,11 @@ def _build_regression_dataset(
 	known_area = np.isfinite(area_codes)
 	area_onehot[np.flatnonzero(known_area), area_codes[known_area].astype(np.int64)] = 1.0
 
-	n_digit = len(tipo_doc_map)
-	digit_onehot = np.zeros((n_groups, n_digit), dtype=np.float64)
-	digit_codes = pd.Series(key_conta_1d).map(tipo_doc_map).to_numpy(dtype=np.float64, na_value=np.nan)
-	known_digit = np.isfinite(digit_codes)
-	digit_onehot[np.flatnonzero(known_digit), digit_codes[known_digit].astype(np.int64)] = 1.0
+	n_tipo_doc = len(tipo_doc_encoder)
+	tipo_doc_onehot = np.zeros((n_groups, n_tipo_doc), dtype=np.float64)
+	tipo_doc_codes = pd.Series(key_tipo_doc).map(tipo_doc_encoder).to_numpy(dtype=np.float64, na_value=np.nan)
+	known_tipo_doc = np.isfinite(tipo_doc_codes)
+	tipo_doc_onehot[np.flatnonzero(known_tipo_doc), tipo_doc_codes[known_tipo_doc].astype(np.int64)] = 1.0
 
 	n_periodos = np.array([float(periods_map.get((c, a), 0)) for c, a in zip(key_conta, key_area)], dtype=np.float64)
 	angle = (2.0 * np.pi * month_num.astype(np.float64)) / 12.0
@@ -965,7 +981,7 @@ def _build_regression_dataset(
 			np.cos(angle),
 			n_periodos,
 			area_onehot,
-			digit_onehot,
+			tipo_doc_onehot,
 		]
 	).astype(np.float64, copy=False)
 
@@ -978,7 +994,7 @@ def _build_regression_dataset(
 			"destino": key_conta[sel].astype(object),
 			"area_depto": key_area[sel].astype(object),
 			"ano_mes": np.asarray(key_ano_mes, dtype=object)[sel],
-			"tipo_doc": key_conta_1d[sel],
+			"tipo_doc": key_tipo_doc[sel],
 			"total_validos": total_validos[sel].astype(np.int64),
 		},
 		columns=KEY_COLUMNS,
@@ -1052,14 +1068,14 @@ def _train_and_select(
 
 def _build_selection_datasets(train_df: pd.DataFrame, test_df: pd.DataFrame) -> tuple[dict[str, Any], dict[str, Any]]:
 	"""Datasets (painel_train, painel_test) da selecao fora da amostra, com encoders/historico SO do painel_train."""
-	area_encoder, tipo_doc_map = _build_label_encoders(train_df)
+	area_encoder, tipo_doc_encoder = _build_label_encoders(train_df)
 	periods_map = _build_periods_history_map(train_df)
 	datasets = []
 	for df, label in ((train_df, "painel_train"), (test_df, "painel_test")):
 		dataset = _build_regression_dataset(
 			df,
 			area_encoder=area_encoder,
-			tipo_doc_map=tipo_doc_map,
+			tipo_doc_encoder=tipo_doc_encoder,
 			periods_map=periods_map,
 			min_lancamentos=int(BENFORDREGRESSION_MIN_LANCAMENTOS),
 			aggregate_monthly=True,
@@ -1401,13 +1417,13 @@ def _predict_fallback_freq(
 
 
 def _fallback_predictions(keys_df: pd.DataFrame, fallback_dict: dict[str, Any], test_name: str) -> np.ndarray:
-	"""Frequencias de fallback (conta+area -> conta_1d -> global) para cada linha de keys_df, sem iterrows."""
+	"""Frequencias de fallback (destino+area_depto -> tipo_doc -> global) para cada linha de keys_df, sem iterrows."""
 	dim = 9 if test_name == "1d" else 10
 	if len(keys_df) == 0:
 		return np.empty((0, dim), dtype=np.float64)
 	conta = keys_df["destino"].astype(str).to_numpy()
 	area = keys_df["area_depto"].astype(str).to_numpy()
-	conta_1d = keys_df["tipo_doc"].astype(str).to_numpy()
+	tipo_doc = keys_df["tipo_doc"].astype(str).to_numpy()
 	rows = [
 		_predict_fallback_freq(
 			destino=c,
@@ -1416,7 +1432,7 @@ def _fallback_predictions(keys_df: pd.DataFrame, fallback_dict: dict[str, Any], 
 			fallback_dict=fallback_dict,
 			test_name=test_name,
 		)
-		for c, a, d in zip(conta, area, conta_1d)
+		for c, a, d in zip(conta, area, tipo_doc)
 	]
 	return np.vstack(rows).astype(np.float64, copy=False)
 
@@ -1518,7 +1534,8 @@ def _score_groups(
 	Grupos com total_validos == 0 ou total_validos < min_lancamentos nao sao pontuados
 	(atipico=0, atipico_degree=0, is_fallback=True): os thresholds sao calibrados em grupos
 	com pelo menos BENFORDREGRESSION_MIN_LANCAMENTOS lancamentos validos.
-	is_new_account: par (conta, area) sem grupo mensal no treino (fora do fallback_dict por conta+area).
+	is_new_account: par (destino, area_depto) sem grupo mensal no treino (fora do fallback_dict por destino+area);
+	o tipo_doc do grupo nao entra nessa regra.
 	"""
 	if len(score_groups_dataset["X_df"]) == 0:
 		return pd.DataFrame(columns=SCORE_GROUP_COLUMNS)
@@ -1555,6 +1572,7 @@ def _score_groups(
 		{
 			"destino": conta.astype(object),
 			"area_depto": area.astype(object),
+			"tipo_doc": keys_df["tipo_doc"].astype(str).to_numpy().astype(object),
 			"ano_mes": keys_df["ano_mes"].astype(object).to_numpy(),
 			"total_validos": total_validos,
 			"atipico": atipico,
@@ -1582,15 +1600,15 @@ def _score_panel(
 	threshold_final: float,
 	fallback_dict: dict[str, Any],
 	area_encoder: dict[str, int],
-	tipo_doc_map: dict[str, int],
+	tipo_doc_encoder: dict[str, int],
 	periods_map: dict[tuple[str, str], int],
 	feature_names: list[str],
 ) -> tuple[pd.DataFrame, dict[str, int]]:
-	"""Pontua o painel (ja preparado) por (conta, area, ano_mes), como no treino, e devolve (grupos, contagens)."""
+	"""Pontua o painel (ja preparado) por (destino, area_depto, tipo_doc, ano_mes), como no treino, e devolve (grupos, contagens)."""
 	dataset = _build_regression_dataset(
 		score_df,
 		area_encoder=area_encoder,
-		tipo_doc_map=tipo_doc_map,
+		tipo_doc_encoder=tipo_doc_encoder,
 		periods_map=periods_map,
 		min_lancamentos=0,
 		aggregate_monthly=True,
@@ -1638,17 +1656,18 @@ def _score_panel_from_payload(score_df: pd.DataFrame, payload: dict[str, Any]) -
 		threshold_final=float(payload["threshold_final"]),
 		fallback_dict=payload["fallback_dict"],
 		area_encoder=payload["area_encoder"],
-		tipo_doc_map=payload["tipo_doc_map"],
+		tipo_doc_encoder=payload["tipo_doc_encoder"],
 		periods_map=payload["periods_map"],
 		feature_names=[str(col) for col in payload["feature_names"]],
 	)
 
 
 def _merge_group_scores(score_df: pd.DataFrame, score_groups_df: pd.DataFrame) -> tuple[pd.DataFrame, int]:
-	"""Cada lancamento herda o score do grupo (conta, area, ano_mes) do SEU mes; sem data ou grupo nao pontuado -> 0."""
+	"""Cada lancamento herda o score do grupo (destino, area_depto, tipo_doc, ano_mes) do SEU mes; sem data ou grupo nao pontuado -> 0."""
 	merge_cols = [
 		"destino",
 		"area_depto",
+		"tipo_doc",
 		"ano_mes",
 		"atipico",
 		"atipico_degree",
@@ -1663,7 +1682,7 @@ def _merge_group_scores(score_df: pd.DataFrame, score_groups_df: pd.DataFrame) -
 	work["ano_mes"] = _ano_mes(work["data_lancto"])
 	result_df = work.merge(
 		score_groups_df[merge_cols],
-		on=["destino", "area_depto", "ano_mes"],
+		on=["destino", "area_depto", "tipo_doc", "ano_mes"],
 		how="left",
 		validate="many_to_one",
 	)
@@ -1682,7 +1701,7 @@ def _merge_group_scores(score_df: pd.DataFrame, score_groups_df: pd.DataFrame) -
 
 
 def score_rows_atipico_degree(score_df: pd.DataFrame, payload: dict[str, Any]) -> np.ndarray:
-	"""atipico_degree de cada linha de score_df (mesma ordem), como no pipeline: grupo (conta, area, ano_mes).
+	"""atipico_degree de cada linha de score_df (mesma ordem), como no pipeline: grupo (destino, area_depto, tipo_doc, ano_mes).
 
 	Para consumidores externos (ex.: analyze_contamination) com o payload do joblib: aceita periods_map em
 	"conta|area" ou tupla. Linhas sem data ou de grupos nao pontuados recebem 0.0.
@@ -1690,7 +1709,7 @@ def score_rows_atipico_degree(score_df: pd.DataFrame, payload: dict[str, Any]) -
 	normalized = dict(payload)
 	normalized["periods_map"] = _normalize_periods_map(payload.get("periods_map") or {})
 	normalized["area_encoder"] = {str(k): int(v) for k, v in (payload.get("area_encoder") or {}).items()}
-	normalized["tipo_doc_map"] = {str(k): int(v) for k, v in (payload.get("tipo_doc_map") or {}).items()}
+	normalized["tipo_doc_encoder"] = {str(k): int(v) for k, v in (payload.get("tipo_doc_encoder") or {}).items()}
 	prepared = _prepare_reference_keys(score_df.reset_index(drop=True))
 	groups_df, _ = _score_panel_from_payload(prepared, normalized)
 	if len(groups_df) == 0:
@@ -1840,7 +1859,7 @@ def _persist_model(
 	train_rows_total: int,
 	feature_names: list[str],
 	area_encoder: dict[str, int],
-	tipo_doc_map: dict[str, int],
+	tipo_doc_encoder: dict[str, int],
 	periods_map: dict[tuple[str, str], int],
 	fallback_dict: dict[str, Any],
 	training_meta: dict[str, Any],
@@ -1874,7 +1893,7 @@ def _persist_model(
 		"threshold_final": threshold_final,
 		"feature_names": list(feature_names),
 		"area_encoder": area_encoder,
-		"tipo_doc_map": tipo_doc_map,
+		"tipo_doc_encoder": tipo_doc_encoder,
 		"periods_map": {f"{k[0]}|{k[1]}": int(v) for k, v in periods_map.items()},
 		"fallback_dict": fallback_dict,
 		"benford_universal_1d": BENFORD_UNIVERSAL_1D.astype(np.float64).tolist(),
@@ -1945,7 +1964,7 @@ def _persist_model(
 			"end": training_meta.get("training_period_end"),
 		},
 		"scoring_granularity": (
-			"treino e score por (conta, area, ano_mes); cada lancamento do painel_score herda o grupo do seu mes "
+			"treino e score por (destino, area_depto, tipo_doc, ano_mes); cada lancamento do painel_score herda o grupo do seu mes "
 			"(lancamento sem data nao e pontuado: score_rows_no_date)"
 		),
 		"score_combination": (
@@ -1973,7 +1992,11 @@ def _persist_model(
 		),
 		"freq_postprocessing": "clip[0,1]_renormalize_row_uniform_on_non_positive_or_non_finite_sum",
 		"feature_names": list(feature_names),
-		"feature_encoding": "one-hot de area_depto e tipo_doc com categorias fixadas no treino (desconhecida -> vetor nulo); vetores Benford universais no payload/fallback_dict",
+		"feature_encoding": (
+			"one-hot de area_depto e tipo_doc com vocabularios aprendidos no treino (area_encoder e tipo_doc_encoder no "
+			"payload; categoria desconhecida -> vetor nulo); vetores Benford universais no payload/fallback_dict"
+		),
+		"tipo_doc_vocabulary": sorted(tipo_doc_encoder, key=lambda k: int(tipo_doc_encoder[k])),
 		"exceedance_note": (
 			"exceedance_rate_1d/2d (log de drift do score) = fracao dos grupos pontuados do score com mad_1d_norm > 1 / "
 			"mad_2d_norm > 1 (mad_*_norm = (MAD / E0[MAD | n]) / threshold_*); se exceedance_rate_1d >> exceedance_rate_2d, pode indicar splitting de valores mais do "

@@ -78,9 +78,9 @@ def _persist_minimal_model(tmp: Path) -> tuple[Path, Path]:
             train_groups=10,
             test_groups=4,
             train_rows_total=12000,
-            feature_names=br._build_feature_names({"ADM": 0, "FIN": 1}, {str(d): d - 1 for d in range(1, 10)}),
+            feature_names=br._build_feature_names({"ADM": 0, "FIN": 1}, {"AB": 0, "RP": 1}),
             area_encoder={"ADM": 0, "FIN": 1},
-            tipo_doc_map={str(d): d - 1 for d in range(1, 10)},
+            tipo_doc_encoder={"AB": 0, "RP": 1},
             periods_map={("12345", "ADM"): 10, ("54321", "FIN"): 3},
             fallback_dict={
                 "account_dept": {},
@@ -268,19 +268,24 @@ class TestBenfordRegression(unittest.TestCase):
         self.assertTrue(bool(out.iloc[0]["is_fallback"]))
 
     def test_group_score_propagation_merge_integrity(self):
-        """Cada lancamento herda o grupo (conta, depto, MES) do seu mes; sem data -> nao pontuado."""
+        """Cada lancamento herda o grupo (destino, area_depto, tipo_doc, MES) do seu mes; sem data -> nao pontuado.
+
+        O lancamento 5 tem o mesmo (destino, area_depto, mes) do grupo atipico, mas outro tipo_doc: nao herda o score.
+        """
         score_df = pd.DataFrame(
             {
-                "id": ["1", "2", "3", "4"],
-                "destino": ["12345", "12345", "12345", "99999"],
-                "area_depto": ["ADM", "ADM", "ADM", "FIN"],
-                "data_lancto": pd.to_datetime(["2026-01-05", "2026-02-10", None, "2026-01-20"]),
+                "id": ["1", "2", "3", "4", "5"],
+                "destino": ["12345", "12345", "12345", "99999", "12345"],
+                "area_depto": ["ADM", "ADM", "ADM", "FIN", "ADM"],
+                "tipo_doc": ["RP", "RP", "RP", "AUTO", "AB"],
+                "data_lancto": pd.to_datetime(["2026-01-05", "2026-02-10", None, "2026-01-20", "2026-01-07"]),
             }
         )
         groups = pd.DataFrame(
             {
                 "destino": ["12345", "12345", "99999"],
                 "area_depto": ["ADM", "ADM", "FIN"],
+                "tipo_doc": ["RP", "RP", "AUTO"],
                 "ano_mes": ["2026-01", "2026-02", "2026-01"],
                 "total_validos": [40, 40, 40],
                 "atipico": [1, 0, 0],
@@ -295,10 +300,10 @@ class TestBenfordRegression(unittest.TestCase):
         )
         merged, rows = br._merge_group_scores(score_df, groups)
         self.assertEqual(rows, len(score_df))
-        self.assertEqual(merged["id"].tolist(), ["1", "2", "3", "4"])
-        self.assertEqual(merged["atipico_degree"].tolist(), [2.2, 0.3, 0.0, 0.1])
-        self.assertEqual(merged["atipico"].tolist(), [1, 0, 0, 0])
-        self.assertEqual(merged["is_fallback"].tolist(), [False, False, True, False])
+        self.assertEqual(merged["id"].tolist(), ["1", "2", "3", "4", "5"])
+        self.assertEqual(merged["atipico_degree"].tolist(), [2.2, 0.3, 0.0, 0.1, 0.0])
+        self.assertEqual(merged["atipico"].tolist(), [1, 0, 0, 0, 0])
+        self.assertEqual(merged["is_fallback"].tolist(), [False, False, True, False, True])
 
     def test_score_groups_applies_atipico_threshold_rule(self):
         """Criterio 5: atipico=1 se atipico_degree>1.0 e 0 caso contrario."""
@@ -472,9 +477,9 @@ class TestBenfordRegression(unittest.TestCase):
                     train_groups=100,
                     test_groups=40,
                     train_rows_total=12000,
-                    feature_names=br._build_feature_names({"ADM": 0}, {"1": 0}),
+                    feature_names=br._build_feature_names({"ADM": 0}, {"RP": 0}),
                     area_encoder={"ADM": 0},
-                    tipo_doc_map={"1": 0},
+                    tipo_doc_encoder={"RP": 0},
                     periods_map={("12345", "ADM"): 10},
                     fallback_dict={
                         "account_dept": {},
@@ -512,7 +517,9 @@ class TestBenfordRegression(unittest.TestCase):
                 )
                 self.assertNotIn("threshold_combined", meta)
                 self.assertNotIn("benford_universal_1d", meta)
-                self.assertEqual(meta["feature_names"], br._build_feature_names({"ADM": 0}, {"1": 0}))
+                self.assertEqual(meta["feature_names"], br._build_feature_names({"ADM": 0}, {"RP": 0}))
+                self.assertEqual(meta["feature_names"][-1], "tipo_doc=RP")
+                self.assertEqual(meta["tipo_doc_vocabulary"], ["RP"])
                 self.assertEqual(int(meta["parameters"]["oof_n_splits"]), 5)
                 self.assertAlmostEqual(float(meta["threshold_final"]), 1.1)
                 self.assertEqual(meta["threshold_calibration"]["source"], "residuos_kfold_fora_da_amostra")
@@ -522,6 +529,10 @@ class TestBenfordRegression(unittest.TestCase):
                 payload = joblib.load(model_path)
                 self.assertAlmostEqual(float(payload["threshold_final"]), 1.1)
                 self.assertNotIn("threshold_combined", payload)
+                # vocabulario de tipo_doc aprendido no treino substitui o mapa fixo de digitos 1..9
+                self.assertEqual(payload["tipo_doc_encoder"], {"RP": 0})
+                self.assertNotIn("tipo_doc_map", payload)
+                self.assertEqual(int(payload["score_only_schema_version"]), 4)
                 self.assertAlmostEqual(sum(payload["benford_universal_1d"]), 1.0, places=8)
                 self.assertAlmostEqual(sum(payload["benford_universal_2d"]), 1.0, places=8)
                 self.assertAlmostEqual(sum(payload["fallback_dict"]["global"]["1d"]), 1.0, places=8)
@@ -533,13 +544,13 @@ class TestBenfordRegression(unittest.TestCase):
     def test_predict_fallback_freq_precedence(self):
         fallback = {
             "account_dept": {"12345|ADM": {"1d": br.BENFORD_UNIVERSAL_1D.tolist(), "2d": br.BENFORD_UNIVERSAL_2D.tolist()}},
-            "account_1d": {"1": {"1d": (np.ones(9) / 9.0).tolist(), "2d": (np.ones(10) / 10.0).tolist()}},
+            "account_1d": {"RP": {"1d": (np.ones(9) / 9.0).tolist(), "2d": (np.ones(10) / 10.0).tolist()}},
             "global": {"1d": (np.ones(9) / 9.0).tolist(), "2d": (np.ones(10) / 10.0).tolist()},
         }
         out = br._predict_fallback_freq(
             destino="12345",
             area_depto="ADM",
-            tipo_doc="1",
+            tipo_doc="RP",
             fallback_dict=fallback,
             test_name="1d",
         )
@@ -607,7 +618,7 @@ class TestBenfordRegression(unittest.TestCase):
             patch.object(br, "_load_panels", return_value=(train_df.copy(), train_df.copy())),
             patch.object(br, "_validate_required_columns"),
             patch.object(br, "_prepare_reference_keys", side_effect=lambda x: x.copy()),
-            patch.object(br, "_build_label_encoders", return_value=({"ADM": 0}, {str(i): i - 1 for i in range(1, 10)})),
+            patch.object(br, "_build_label_encoders", return_value=({"ADM": 0}, {"AA": 0})),
             patch.object(br, "_build_periods_history_map", return_value={("12345", "ADM"): 2}),
             patch.object(br, "_build_regression_dataset", side_effect=[dataset, dataset, dataset, dataset]),
             patch.object(br, "_build_fallback_dict", return_value={"account_dept": {}, "account_1d": {}, "global": {"1d": br.BENFORD_UNIVERSAL_1D.tolist(), "2d": br.BENFORD_UNIVERSAL_2D.tolist()}}),
@@ -665,7 +676,8 @@ class TestBenfordRegressionScoreOnly(unittest.TestCase):
             ):
                 payload, meta = br._load_score_artifacts()
         self.assertEqual(payload["periods_map"], {("12345", "ADM"): 10, ("54321", "FIN"): 3})
-        self.assertEqual(payload["feature_names"], br._build_feature_names({"ADM": 0, "FIN": 1}, {str(d): d - 1 for d in range(1, 10)}))
+        self.assertEqual(payload["feature_names"], br._build_feature_names({"ADM": 0, "FIN": 1}, {"AB": 0, "RP": 1}))
+        self.assertEqual(payload["tipo_doc_encoder"], {"AB": 0, "RP": 1})
         self.assertEqual(int(meta["score_only_schema_version"]), br.SCORE_ONLY_SCHEMA_VERSION)
 
     def test_load_score_artifacts_rejects_previous_schema_version(self):
@@ -748,7 +760,11 @@ class TestBenfordRegressionScoreOnly(unittest.TestCase):
 
 
 def _benford_panel(n: int, start: str, end: str, seed: int, deviant: bool = False) -> pd.DataFrame:
-    """Painel cujo digito inicial depende da conta (Benford, uniforme, concentrado em 5): regressao aprende."""
+    """Painel cujo digito inicial depende da conta (Benford, uniforme, concentrado em 5): regressao aprende.
+
+    Cada destino tem um tipo_doc proprio, entao o one-hot de tipo_doc carrega o sinal do grupo (o one-hot de
+    tipo_doc substituiu o do primeiro digito da conta).
+    """
     rng = np.random.default_rng(seed)
     dates = pd.to_datetime(rng.integers(pd.Timestamp(start).value // 10**9, pd.Timestamp(end).value // 10**9, size=n), unit="s").normalize()
     conta = rng.choice(["10000", "20000", "30000"], size=n)
@@ -765,7 +781,7 @@ def _benford_panel(n: int, start: str, end: str, seed: int, deviant: bool = Fals
             "id": [f"{seed}-{i}" for i in range(n)],
             "emp": ["E1"] * n,
             "no_doc": [f"D{i}" for i in range(n)],
-            "tipo_doc": ["AA"] * n,
+            "tipo_doc": pd.Series(conta).map({"10000": "RP", "20000": "AB", "30000": "KR"}).to_numpy(),
             "destino": conta,
             "area_depto": area,
             "data_lancto": dates,
@@ -949,12 +965,12 @@ def _global_fallback() -> dict:
 
 class TestBenfordRegressionRound4(unittest.TestCase):
     def test_build_regression_dataset_monthly_groups_from_raw_amount(self):
-        """Digitos de mont_mi BRUTO (mont_mi_w ignorado), grupos (conta, area, mes) e features por grupo."""
+        """Digitos de mont_mi BRUTO (mont_mi_w ignorado), grupos (destino, area, tipo_doc, mes) e features por grupo."""
         df = br._prepare_reference_keys(
             pd.DataFrame(
                 {
                     "destino": ["12345", "12345", "12345", "12345", "54321", "54321"],
-                    "tipo_doc": ["RP", "AB", "RP", "RP", "AUTO", "AUTO"],
+                    "tipo_doc": ["RP", "RP", "RP", "RP", "AUTO", "AUTO"],
                     "area_depto": ["ADM", "ADM", "ADM", "ADM", "NOVA", "NOVA"],
                     "data_lancto": pd.to_datetime(["2025-01-03", "2025-01-20", "2025-02-01", None, "2025-01-10", "2025-01-11"]),
                     "mont_mi": [123.0, -0.045, 9.0, 7.0, 0.0, np.nan],
@@ -964,7 +980,7 @@ class TestBenfordRegressionRound4(unittest.TestCase):
                 }
             )
         )
-        common = dict(area_encoder={"ADM": 0, "FIN": 1}, tipo_doc_map={str(d): d - 1 for d in range(1, 10)}, periods_map={("12345", "ADM"): 7}, aggregate_monthly=True)
+        common = dict(area_encoder={"ADM": 0, "FIN": 1}, tipo_doc_encoder={"AB": 0, "RP": 1}, periods_map={("12345", "ADM"): 7}, aggregate_monthly=True)
         ds = br._build_regression_dataset(df, min_lancamentos=0, **common)
         keys = ds["keys_df"]
         self.assertEqual(keys[["destino", "area_depto", "ano_mes"]].values.tolist(), [["12345", "ADM", "2025-01"], ["12345", "ADM", "2025-02"], ["54321", "NOVA", "2025-01"]])
@@ -974,7 +990,7 @@ class TestBenfordRegressionRound4(unittest.TestCase):
         np.testing.assert_allclose(ds["y_1d"][1], np.eye(9)[8])
         np.testing.assert_allclose(ds["y_1d"][2], np.zeros(9))
         X = ds["X_df"]
-        self.assertEqual(list(X.columns), br._build_feature_names(common["area_encoder"], common["tipo_doc_map"]))
+        self.assertEqual(list(X.columns), br._build_feature_names(common["area_encoder"], common["tipo_doc_encoder"]))
         self.assertAlmostEqual(float(X.loc[0, "log_n_lancamentos"]), float(np.log1p(2)))
         self.assertAlmostEqual(float(X.loc[0, "pct_tipo_doc_auto"]), 0.5)
         self.assertAlmostEqual(float(X.loc[0, "media_mont_mi_z"]), 2.0)
@@ -982,10 +998,60 @@ class TestBenfordRegressionRound4(unittest.TestCase):
         self.assertEqual(X["n_periodos_historico"].tolist(), [7.0, 7.0, 0.0])
         self.assertEqual(float(X.loc[0, "area_depto=ADM"]), 1.0)
         self.assertEqual(float(X.loc[2, ["area_depto=ADM", "area_depto=FIN"]].sum()), 0.0)  # area desconhecida -> vetor nulo
-        self.assertEqual(float(X.loc[2, "tipo_doc=5"]), 1.0)
+        # tipo_doc real do grupo na chave e no one-hot; AUTO fora do vocabulario do treino -> vetor nulo
+        self.assertEqual(keys["tipo_doc"].tolist(), ["RP", "RP", "AUTO"])
+        self.assertEqual(X.loc[0, ["tipo_doc=AB", "tipo_doc=RP"]].tolist(), [0.0, 1.0])
+        self.assertEqual(float(X.loc[2, ["tipo_doc=AB", "tipo_doc=RP"]].sum()), 0.0)
         # min_lancamentos > 0 descarta grupos abaixo do minimo (inclusive os sem digito valido)
         ds_min = br._build_regression_dataset(df, min_lancamentos=2, **common)
         self.assertEqual(ds_min["keys_df"]["ano_mes"].tolist(), ["2025-01"])
+
+    def test_label_encoders_learn_sorted_tipo_doc_vocabulary_from_train(self):
+        """Vocabulario de tipo_doc = categorias do treino em ordem alfabetica (inclusive AUTO), nao os digitos 1..9."""
+        train = pd.DataFrame({"area_depto": ["FIN", "ADM", "FIN"], "tipo_doc": ["RP", "AUTO", "AB"]})
+        area_encoder, tipo_doc_encoder = br._build_label_encoders(train)
+        self.assertEqual(area_encoder, {"ADM": 0, "FIN": 1})
+        self.assertEqual(tipo_doc_encoder, {"AB": 0, "AUTO": 1, "RP": 2})
+        self.assertEqual(
+            br._build_feature_names(area_encoder, tipo_doc_encoder)[-3:],
+            ["tipo_doc=AB", "tipo_doc=AUTO", "tipo_doc=RP"],
+        )
+
+    def test_tipo_doc_splits_groups_and_fallback_1d_matches_keys(self):
+        """Mesmo (destino, area, mes) com tipo_doc diferentes forma grupos distintos; account_1d casa pelo tipo_doc real."""
+        df = br._prepare_reference_keys(
+            pd.DataFrame(
+                {
+                    "destino": ["12345"] * 4,
+                    "tipo_doc": ["RP", "RP", "AB", "AB"],
+                    "area_depto": ["ADM"] * 4,
+                    "data_lancto": pd.to_datetime(["2025-01-03", "2025-01-04", "2025-01-05", "2025-01-06"]),
+                    "mont_mi": [123.0, 150.0, 900.0, 950.0],
+                    "mont_mi_z": [0.0, 0.0, 0.0, 0.0],
+                    "tipo_doc_hot": [0, 0, 0, 0],
+                }
+            )
+        )
+        area_encoder, tipo_doc_encoder = br._build_label_encoders(df)
+        ds = br._build_regression_dataset(
+            df,
+            area_encoder=area_encoder,
+            tipo_doc_encoder=tipo_doc_encoder,
+            periods_map={("12345", "ADM"): 1},
+            min_lancamentos=0,
+            aggregate_monthly=True,
+        )
+        keys = ds["keys_df"]
+        self.assertEqual(keys[["destino", "area_depto", "tipo_doc", "ano_mes"]].values.tolist(), [["12345", "ADM", "RP", "2025-01"], ["12345", "ADM", "AB", "2025-01"]])
+        np.testing.assert_allclose(ds["y_1d"][0], np.eye(9)[0])  # 123, 150 -> digito 1
+        np.testing.assert_allclose(ds["y_1d"][1], np.eye(9)[8])  # 900, 950 -> digito 9
+        self.assertEqual(ds["X_df"]["n_periodos_historico"].tolist(), [1.0, 1.0])  # historico continua por (destino, area)
+        fallback = br._build_fallback_dict(keys, ds["y_1d"], ds["y_2d"])
+        self.assertEqual(set(fallback["account_1d"]), {"RP", "AB"})
+        self.assertEqual(set(fallback["account_dept"]), {"12345|ADM"})
+        # sem par destino|area no fallback, cada grupo usa o account_1d do seu tipo_doc
+        only_1d = {"account_dept": {}, "account_1d": fallback["account_1d"], "global": fallback["global"]}
+        np.testing.assert_allclose(br._fallback_predictions(keys, only_1d, "1d"), ds["y_1d"])
 
     def test_prepare_reference_keys_nan_amount_has_no_sign(self):
         df = pd.DataFrame({"destino": ["10000", "10000"], "tipo_doc": ["RP", "RP"], "area_depto": [" ADM ", ""], "data_lancto": ["2025-01-01", "2025-01-02"], "mont_mi": [np.nan, 3.0], "mont_mi_z": [0.0, 0.1]})
@@ -1038,7 +1104,7 @@ class TestBenfordRegressionRound4(unittest.TestCase):
         contamination = 0.05
         train = _benford_like_panel(1, months, n_accounts=60)
         area_encoder, digit_map = br._build_label_encoders(train)
-        common = dict(area_encoder=area_encoder, tipo_doc_map=digit_map, periods_map=br._build_periods_history_map(train), aggregate_monthly=True)
+        common = dict(area_encoder=area_encoder, tipo_doc_encoder=digit_map, periods_map=br._build_periods_history_map(train), aggregate_monthly=True)
         dataset = br._build_regression_dataset(train, min_lancamentos=30, **common)
         fallback = br._build_fallback_dict(dataset["keys_df"], dataset["y_1d"], dataset["y_2d"])
         X = dataset["X_df"].to_numpy(dtype=np.float64)
@@ -1067,7 +1133,7 @@ class TestBenfordRegressionRound4(unittest.TestCase):
         train = _benford_like_panel(5, months, n_accounts=12)
         area_encoder, digit_map = br._build_label_encoders(train)
         periods_map = br._build_periods_history_map(train)
-        dataset = br._build_regression_dataset(train, area_encoder=area_encoder, tipo_doc_map=digit_map, periods_map=periods_map, min_lancamentos=30, aggregate_monthly=True)
+        dataset = br._build_regression_dataset(train, area_encoder=area_encoder, tipo_doc_encoder=digit_map, periods_map=periods_map, min_lancamentos=30, aggregate_monthly=True)
         fallback = br._build_fallback_dict(dataset["keys_df"], dataset["y_1d"], dataset["y_2d"])
         payload = {
             "model_1d": None,
@@ -1079,7 +1145,7 @@ class TestBenfordRegressionRound4(unittest.TestCase):
             "threshold_final": 1.5,
             "fallback_dict": fallback,
             "area_encoder": area_encoder,
-            "tipo_doc_map": digit_map,
+            "tipo_doc_encoder": digit_map,
             "periods_map": {f"{k[0]}|{k[1]}": v for k, v in periods_map.items()},
             "feature_names": list(dataset["X_df"].columns),
         }
@@ -1396,7 +1462,7 @@ class TestBenfordRegressionRound6(unittest.TestCase):
         np.testing.assert_array_equal(prepared[br.DIGIT_COLUMNS[1]].to_numpy(), d2)
         area_encoder, digit_map = br._build_label_encoders(prepared)
         periods_map = br._build_periods_history_map(prepared)
-        common = dict(area_encoder=area_encoder, tipo_doc_map=digit_map, periods_map=periods_map, min_lancamentos=0, aggregate_monthly=True)
+        common = dict(area_encoder=area_encoder, tipo_doc_encoder=digit_map, periods_map=periods_map, min_lancamentos=0, aggregate_monthly=True)
         with patch.object(br, "_extract_leading_digits", side_effect=AssertionError("digitos reextraidos")):
             with_cols = br._build_regression_dataset(prepared, **common)
         without_cols = br._build_regression_dataset(prepared.drop(columns=list(br.DIGIT_COLUMNS)), **common)

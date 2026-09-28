@@ -33,6 +33,9 @@ IQR_MULTIPLIER = 3.0
 ACCOUNTS = ["11001", "21002", "31003", "41004", "51005", "61006"]
 AREAS = ["ADM", "FIN"]
 EMPS = ["E1", "E2"]
+# Um tipo_doc por destino: com tipo_doc na chave do BenfordRegression (destino, area_depto, tipo_doc, ano_mes),
+# tipos sorteados por linha fragmentariam os grupos mensais abaixo de BENFORDREGRESSION_MIN_LANCAMENTOS (30).
+TIPO_DOC_BY_ACCOUNT = {"11001": "AA", "21002": "SA", "31003": "KR", "41004": "00", "51005": "AA", "61006": "SA"}
 
 TRAIN_COLS = [
     "id", "emp", "data_lancto", "no_doc", "destino",
@@ -64,7 +67,7 @@ def _base_frame(n: int, start: str, end: str, id_offset: int, rng: np.random.Gen
             "no_doc": [f"D{id_offset + i:08d}" for i in range(n)],
             "destino": conta,
             "mont_mi": np.round(mont, 2),
-            "tipo_doc": rng.choice(["AA", "SA", "KR", "00"], size=n),
+            "tipo_doc": [TIPO_DOC_BY_ACCOUNT[c] for c in conta],
             "area_depto": area,
         }
     )
