@@ -151,12 +151,12 @@ def _legacy_downsample_training_frame(train_full: pd.DataFrame, cap: int, seed: 
     """Copia da implementacao anterior (com train_full.copy()) usada como referencia de igualdade."""
     if cap <= 0 or len(train_full) <= cap:
         return train_full
-    if "data_lancto" not in train_full.columns or "destino" not in train_full.columns:
+    if "data_lancto" not in train_full.columns or "tipo_doc" not in train_full.columns:
         return train_full.sample(n=cap, random_state=seed).sort_index(kind="stable").reset_index(drop=True)
     work = train_full.copy()
     work["data_lancto"] = pd.to_datetime(work["data_lancto"], errors="coerce")
     work["period_ym"] = work["data_lancto"].dt.to_period("M").astype(str)
-    work["tipo_doc"] = work["destino"].astype(str).str[0]
+    work["tipo_doc"] = work["tipo_doc"].astype(str)
     work["stratum"] = work["period_ym"].fillna("unknown") + "|" + work["tipo_doc"].fillna("?")
     total_rows = len(work)
     if total_rows == 0:
@@ -217,7 +217,8 @@ def _synthetic_training_frame(n: int = 400, seed: int = 11) -> pd.DataFrame:
     )
     df.loc[df.index[:5], "data_lancto"] = pd.NaT
     df["destino"] = df["destino"].astype(str)
-    df["tipo_doc"] = df["destino"].str[0]
+    # tipo_doc independente de destino (na base de pagamentos nao e derivado da conta).
+    df["tipo_doc"] = rng.choice(["RP", "AB", "KR", "00"], size=n)
     return df
 
 

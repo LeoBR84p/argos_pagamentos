@@ -251,11 +251,12 @@ class TestEIF(unittest.TestCase):
             eif._fit_feature_scaler(df.iloc[0:0])
 
     def test_prepare_reference_keys_nan_amount_and_null_account(self):
-        df = pd.DataFrame({"destino": pd.Series(["11001", None, " 21002 "], dtype=object), "area_depto": ["ADM", None, ""], "mont_mi": [5.0, np.nan, -2.0]})
+        df = pd.DataFrame({"destino": pd.Series(["11001", None, " 21002 "], dtype=object), "tipo_doc": ["RP", "AUTO", "AB"], "area_depto": ["ADM", None, ""], "mont_mi": [5.0, np.nan, -2.0]})
         out = eif._prepare_reference_keys(df)
         self.assertEqual(out["sign"].tolist(), ["positive", None, "negative"])
         self.assertEqual(out["destino"].tolist(), ["11001", None, "21002"])
-        self.assertEqual(out["tipo_doc"].tolist(), ["1", None, "2"])
+        # tipo_doc vem da propria coluna (nao de destino): destino nulo nao afeta a chave.
+        self.assertEqual(out["tipo_doc"].tolist(), ["RP", "AUTO", "AB"])
 
     def test_load_embedding_dictionary_validates_required_tokens(self):
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -475,7 +476,7 @@ class TestEifScoreOnly(unittest.TestCase):
             meta_path = tmp / "eif_meta.json"
             meta_path.write_text(json.dumps({"model_type": "EIF", "threshold_degree": 0.4}), encoding="utf-8")
             touched = {}
-            for name in ("eif.joblib", "painel_score.parquet", "dict_iqr.json", "dict_account_ik.json", "dict_unit_ik.json"):
+            for name in ("eif.joblib", "painel_score.parquet", "dict_iqr.json", "dict_destino_ik.json", "dict_area_depto_ik.json"):
                 touched[name] = tmp / name
                 touched[name].touch()
             with (
@@ -483,8 +484,8 @@ class TestEifScoreOnly(unittest.TestCase):
                 patch("models._eif.MODEL_META_PATH", meta_path),
                 patch("models._eif.SCORE_PATH", touched["painel_score.parquet"]),
                 patch("models._eif.DICT_IQR_PATH", touched["dict_iqr.json"]),
-                patch("models._eif.DICT_DESTINO_IK_PATH", touched["dict_account_ik.json"]),
-                patch("models._eif.DICT_AREA_DEPTO_IK_PATH", touched["dict_unit_ik.json"]),
+                patch("models._eif.DICT_DESTINO_IK_PATH", touched["dict_destino_ik.json"]),
+                patch("models._eif.DICT_AREA_DEPTO_IK_PATH", touched["dict_area_depto_ik.json"]),
                 patch.object(eif, "log_execution_event"),
             ):
                 with self.assertRaises(RuntimeError) as ctx:
@@ -671,7 +672,7 @@ def _legacy_downsample_stratified(train_full: pd.DataFrame, cap: int, seed: int)
     work = train_full.copy()
     work["data_lancto"] = pd.to_datetime(work["data_lancto"], errors="coerce")
     work["period_ym"] = work["data_lancto"].dt.to_period("M").astype(str)
-    work["tipo_doc"] = work["destino"].astype(str).str[0]
+    work["tipo_doc"] = work["tipo_doc"].astype(str)
     work["stratum"] = work["period_ym"].fillna("unknown") + "|" + work["tipo_doc"].fillna("?")
     total_rows = len(work)
     by_stratum = work.groupby("stratum", sort=False).size().reset_index(name="n")
@@ -716,7 +717,8 @@ def _synthetic_panel(n: int, seed: int) -> pd.DataFrame:
             "id": [str(i) for i in range(n)],
             "emp": ["E1"] * n,
             "no_doc": [f"D{i}" for i in range(n)],
-            "tipo_doc": ["AA"] * n,
+            # tipo_doc independente de destino e ja normalizado por features (nulo/vazio -> AUTO).
+            "tipo_doc": [["AA", "RP", "AUTO"][i % 3] for i in range(n)],
             "destino": rng.choice(["11001", "21002", "31003", " 11001", None], size=n),
             "area_depto": rng.choice(["ADM", "FIN", "", "  ", None], size=n),
             "data_lancto": dates,
@@ -849,7 +851,8 @@ class TestEifEquivalence(unittest.TestCase):
         self.assertIn("mont_mi_z", str(ctx.exception))
         self.assertNotIn("mont_mi_wz", eif.LOAD_COLUMNS)
         self.assertNotIn("sign", eif.LOAD_COLUMNS)
-        self.assertNotIn("tipo_doc", eif.LOAD_COLUMNS)
+        # tipo_doc e coluna do painel (estrato da amostragem e fallback do dict_iqr): lida do parquet, nao recalculada.
+        self.assertIn("tipo_doc", eif.LOAD_COLUMNS)
 
     def test_global_reference_stats_use_raw_amount(self):
         df = pd.DataFrame({"mont_mi": [1.0, 3.0], "mont_mi_w": [10.0, 30.0]})
@@ -1013,10 +1016,10 @@ def _runtime_patches(root: Path, drift_mock: MagicMock) -> list[Any]:
         "TEST_PATH": proc / "painel_test.parquet",
         "SCORE_PATH": proc / "painel_score.parquet",
         "DICT_IQR_PATH": art / "dict_iqr.json",
-        "DICT_DESTINO_IK_PATH": art / "dict_account_ik.json",
-        "DICT_AREA_DEPTO_IK_PATH": art / "dict_unit_ik.json",
-        "DICT_DESTINO_IK_TRAIN_PATH": art / "dict_account_ik_train.json",
-        "DICT_AREA_DEPTO_IK_TRAIN_PATH": art / "dict_unit_ik_train.json",
+        "DICT_DESTINO_IK_PATH": art / "dict_destino_ik.json",
+        "DICT_AREA_DEPTO_IK_PATH": art / "dict_area_depto_ik.json",
+        "DICT_DESTINO_IK_TRAIN_PATH": art / "dict_destino_ik_train.json",
+        "DICT_AREA_DEPTO_IK_TRAIN_PATH": art / "dict_area_depto_ik_train.json",
         "MODEL_ARTIFACTS_DIR": art,
         "MODEL_PATH": art / "eif.joblib",
         "MODEL_META_PATH": art / "eif_meta.json",
@@ -1082,7 +1085,7 @@ class TestEifRuntimeScoreOnly(unittest.TestCase):
 
     def test_score_only_fails_when_ik_dict_changes(self):
         root = self._copy_root("swap")
-        dict_path = root / "model_artifacts" / "dict_unit_ik.json"
+        dict_path = root / "model_artifacts" / "dict_area_depto_ik.json"
         payload = json.loads(dict_path.read_text(encoding="utf-8"))
         payload["category_to_vector"]["FIN"] = [v + 1.0 for v in payload["category_to_vector"]["FIN"]]
         dict_path.write_text(json.dumps(payload), encoding="utf-8")
@@ -1280,6 +1283,7 @@ def _heavy_tail_panel(n: int, seed: int, n_plant: int = 0) -> tuple[pd.DataFrame
     df = pd.DataFrame(
         {
             "destino": ["10000"] * n,
+            "tipo_doc": ["RP"] * n,
             "area_depto": ["ADM"] * n,
             "mont_mi": 100.0 + 10.0 * z,
             "mont_mi_z": z,
@@ -1324,8 +1328,8 @@ def _write_ik_dict_r6(path: Path, dim: int, scale: float) -> None:
 
 
 def _ik_dict_pair_r6(tmp: Path, suffix: str, scale: float) -> tuple[Path, Path]:
-    acc = tmp / f"dict_account_ik{suffix}.json"
-    unit = tmp / f"dict_unit_ik{suffix}.json"
+    acc = tmp / f"dict_destino_ik{suffix}.json"
+    unit = tmp / f"dict_area_depto_ik{suffix}.json"
     _write_ik_dict_r6(acc, 3, scale)
     _write_ik_dict_r6(unit, 2, scale)
     return acc, unit
@@ -1359,14 +1363,14 @@ class TestEifRound6(unittest.TestCase):
             account = eif._load_embedding_dictionary(full_acc, "destino")
             unit = eif._load_embedding_dictionary(full_unit, "area_depto")
             # so um dos dois presente tambem cai no fallback
-            with patch("models._eif.DICT_DESTINO_IK_TRAIN_PATH", tmp / "dict_account_ik_train.json"), patch("models._eif.DICT_AREA_DEPTO_IK_TRAIN_PATH", tmp / "ausente.json"):
+            with patch("models._eif.DICT_DESTINO_IK_TRAIN_PATH", tmp / "dict_destino_ik_train.json"), patch("models._eif.DICT_AREA_DEPTO_IK_TRAIN_PATH", tmp / "ausente.json"):
                 h_acc, h_unit, info = eif._load_holdout_embedding_dictionaries(account, unit)
                 message = eif._holdout_ik_fallback_message()
         self.assertIs(h_acc, account)
         self.assertIs(h_unit, unit)
         self.assertEqual(info["holdout_ik_dicts"], "train+test (otimista)")
         self.assertIn("ausente.json", message)
-        self.assertNotIn("dict_account_ik_train.json", message)
+        self.assertNotIn("dict_destino_ik_train.json", message)
 
     def test_persist_model_is_atomic(self):
         """Falha ao gravar o meta nao altera o artefato anterior nem deixa temporarios (tmp + os.replace, meta por ultimo)."""

@@ -55,7 +55,7 @@ def _legacy_downsample_training_frame(train_full, cap, random_state):
     work = train_full.copy()
     work["data_lancto"] = pd.to_datetime(work["data_lancto"], errors="coerce")
     work["period_ym"] = work["data_lancto"].dt.to_period("M").astype(str)
-    work["tipo_doc"] = work["destino"].astype(str).str[0]
+    work["tipo_doc"] = work["tipo_doc"].astype(str)
     work["stratum"] = work["period_ym"].fillna("unknown") + "|" + work["tipo_doc"].fillna("?")
     total_rows = len(work)
     by_stratum = work.groupby("stratum", sort=False).size().reset_index(name="n")
@@ -109,6 +109,8 @@ def _synthetic_training_frame(n: int = 400, seed: int = 11) -> pd.DataFrame:
         }
     )
     df.loc[df.index[:7], "data_lancto"] = pd.NaT  # estrato de data invalida
+    # tipo_doc independente de destino e ja normalizado por features (nulo/vazio -> AUTO).
+    df["tipo_doc"] = [["RP", "AB", "KR", "AUTO"][i % 4] for i in range(n)]
     return df
 
 
@@ -227,6 +229,7 @@ class TestLof(unittest.TestCase):
             {
                 "data_lancto": ["2024-01-01"] * 8 + ["2024-02-01"] * 2,
                 "destino": ["10000"] * 8 + ["20000"] * 2,
+                "tipo_doc": ["RP"] * 8 + ["AB"] * 2,
             }
         )
         with patch("models._lof.LOF_TRAINING_ROWS_CAP", 10):
@@ -235,20 +238,22 @@ class TestLof(unittest.TestCase):
         with patch("models._lof.LOF_TRAINING_ROWS_CAP", 5):
             sampled = lof._downsample_training_frame(df)
             self.assertEqual(len(sampled), 5)
-            sampled["stratum"] = pd.to_datetime(sampled["data_lancto"]).dt.to_period("M").astype(str) + "|" + sampled["destino"].str[0]
+            sampled["stratum"] = pd.to_datetime(sampled["data_lancto"]).dt.to_period("M").astype(str) + "|" + sampled["tipo_doc"]
             counts = sampled["stratum"].value_counts(normalize=True)
             self.assertGreater(counts.max(), 0.5)
 
-    def test_stratum_labels_treat_invalid_date_and_null_account(self):
-        df = pd.DataFrame({"data_lancto": [pd.NaT, "2024-03-05", "2024-03-06"], "destino": ["11001", None, "21002"]})
-        self.assertEqual(lof._stratum_labels(df).tolist(), ["unknown|1", "2024-03|?", "2024-03|2"])
+    def test_stratum_labels_treat_invalid_date_and_auto_tipo_doc(self):
+        """NaT -> 'unknown'; tipo_doc vem da coluna (AUTO e categoria propria), nunca de destino."""
+        df = pd.DataFrame({"data_lancto": [pd.NaT, "2024-03-05", "2024-03-06"], "destino": ["11001", None, "21002"], "tipo_doc": ["RP", "AUTO", "AB"]})
+        self.assertEqual(lof._stratum_labels(df).tolist(), ["unknown|RP", "2024-03|AUTO", "2024-03|AB"])
 
     def test_prepare_reference_keys_nan_amount_and_null_account(self):
-        df = pd.DataFrame({"destino": pd.Series(["11001", None, " 21002 "], dtype=object), "area_depto": ["ADM", None, ""], "mont_mi": [5.0, np.nan, -2.0]})
+        df = pd.DataFrame({"destino": pd.Series(["11001", None, " 21002 "], dtype=object), "tipo_doc": ["RP", "AUTO", "AB"], "area_depto": ["ADM", None, ""], "mont_mi": [5.0, np.nan, -2.0]})
         out = lof._prepare_reference_keys(df)
         self.assertEqual(out["sign"].tolist(), ["positive", None, "negative"])
         self.assertEqual(out["destino"].tolist(), ["11001", None, "21002"])
-        self.assertEqual(out["tipo_doc"].tolist(), ["1", None, "2"])
+        # tipo_doc vem da propria coluna (nao de destino): destino nulo nao afeta a chave.
+        self.assertEqual(out["tipo_doc"].tolist(), ["RP", "AUTO", "AB"])
         self.assertEqual(out["area_depto"].tolist(), ["ADM", "AUTO", "AUTO"])
 
     def test_collect_training_metadata(self):
@@ -509,7 +514,7 @@ class TestLofVectorizedEquivalence(unittest.TestCase):
         for cap in (50, 123, 399):
             with patch("models._lof.LOF_TRAINING_ROWS_CAP", cap):
                 new = lof._downsample_training_frame(df)
-            legacy = _legacy_downsample_training_frame(df, cap, lof.LOF_RANDOM_STATE).drop(columns=["tipo_doc"], errors="ignore")
+            legacy = _legacy_downsample_training_frame(df, cap, lof.LOF_RANDOM_STATE)
             self.assertEqual(len(new), cap)
             pd.testing.assert_frame_equal(new.reset_index(drop=True), legacy.reset_index(drop=True))
         with patch("models._lof.LOF_TRAINING_ROWS_CAP", 1000):
@@ -838,10 +843,10 @@ def _runtime_patches(root: Path, drift_mock: MagicMock) -> list[Any]:
         "TEST_PATH": proc / "painel_test.parquet",
         "SCORE_PATH": proc / "painel_score.parquet",
         "DICT_IQR_PATH": art / "dict_iqr.json",
-        "DICT_DESTINO_IK_PATH": art / "dict_account_ik.json",
-        "DICT_AREA_DEPTO_IK_PATH": art / "dict_unit_ik.json",
-        "DICT_DESTINO_IK_TRAIN_PATH": art / "dict_account_ik_train.json",
-        "DICT_AREA_DEPTO_IK_TRAIN_PATH": art / "dict_unit_ik_train.json",
+        "DICT_DESTINO_IK_PATH": art / "dict_destino_ik.json",
+        "DICT_AREA_DEPTO_IK_PATH": art / "dict_area_depto_ik.json",
+        "DICT_DESTINO_IK_TRAIN_PATH": art / "dict_destino_ik_train.json",
+        "DICT_AREA_DEPTO_IK_TRAIN_PATH": art / "dict_area_depto_ik_train.json",
         "MODEL_ARTIFACTS_DIR": art,
         "MODEL_PATH": art / "lof.joblib",
         "MODEL_META_PATH": art / "lof_meta.json",
@@ -909,7 +914,7 @@ class TestLofRuntimeScoreOnly(unittest.TestCase):
 
     def test_score_only_fails_when_ik_dict_changes(self):
         root = self._copy_root("swap")
-        dict_path = root / "model_artifacts" / "dict_account_ik.json"
+        dict_path = root / "model_artifacts" / "dict_destino_ik.json"
         payload = json.loads(dict_path.read_text(encoding="utf-8"))
         payload["category_to_vector"]["11001"] = [v + 1.0 for v in payload["category_to_vector"]["11001"]]
         dict_path.write_text(json.dumps(payload), encoding="utf-8")
@@ -977,6 +982,7 @@ def _heavy_tail_panel(n: int, seed: int, n_plant: int = 0) -> tuple[pd.DataFrame
     df = pd.DataFrame(
         {
             "destino": ["10000"] * n,
+            "tipo_doc": ["RP"] * n,
             "area_depto": ["ADM"] * n,
             "mont_mi": 100.0 + 10.0 * z,
             "mont_mi_z": z,
@@ -1046,8 +1052,8 @@ class TestLofHoldoutSamplingKeepsFinalModel(unittest.TestCase):
         proc = self.root / "input" / "processed"
         # Contrato C1: o auxiliar usa os dicionarios IK ajustados so no painel_train.
         self.assertEqual(block["holdout_ik_dicts"], lof.HOLDOUT_IK_DICTS_TRAIN)
-        acc = lof._load_embedding_dictionary(self.root / "model_artifacts" / "dict_account_ik_train.json", "destino")
-        unit = lof._load_embedding_dictionary(self.root / "model_artifacts" / "dict_unit_ik_train.json", "area_depto")
+        acc = lof._load_embedding_dictionary(self.root / "model_artifacts" / "dict_destino_ik_train.json", "destino")
+        unit = lof._load_embedding_dictionary(self.root / "model_artifacts" / "dict_area_depto_ik_train.json", "area_depto")
         train_df = lof._prepare_reference_keys(lof._read_panel(proc / "painel_train.parquet"))
         test_df = lof._prepare_reference_keys(lof._read_panel(proc / "painel_test.parquet"))
         scaler = lof._fit_feature_scaler(train_df)
@@ -1253,8 +1259,8 @@ def _write_ik_dict_r6(path: Path, dim: int, scale: float) -> None:
 
 
 def _ik_dict_pair_r6(tmp: Path, suffix: str, scale: float) -> tuple[Path, Path]:
-    acc = tmp / f"dict_account_ik{suffix}.json"
-    unit = tmp / f"dict_unit_ik{suffix}.json"
+    acc = tmp / f"dict_destino_ik{suffix}.json"
+    unit = tmp / f"dict_area_depto_ik{suffix}.json"
     _write_ik_dict_r6(acc, 3, scale)
     _write_ik_dict_r6(unit, 2, scale)
     return acc, unit
@@ -1292,14 +1298,14 @@ class TestLofRound6(unittest.TestCase):
             account = lof._load_embedding_dictionary(full_acc, "destino")
             unit = lof._load_embedding_dictionary(full_unit, "area_depto")
             # so um dos dois presente tambem cai no fallback
-            with patch("models._lof.DICT_DESTINO_IK_TRAIN_PATH", tmp / "dict_account_ik_train.json"), patch("models._lof.DICT_AREA_DEPTO_IK_TRAIN_PATH", tmp / "ausente.json"):
+            with patch("models._lof.DICT_DESTINO_IK_TRAIN_PATH", tmp / "dict_destino_ik_train.json"), patch("models._lof.DICT_AREA_DEPTO_IK_TRAIN_PATH", tmp / "ausente.json"):
                 h_acc, h_unit, info = lof._load_holdout_embedding_dictionaries(account, unit)
                 message = lof._holdout_ik_fallback_message()
         self.assertIs(h_acc, account)
         self.assertIs(h_unit, unit)
         self.assertEqual(info["holdout_ik_dicts"], "train+test (otimista)")
         self.assertIn("ausente.json", message)
-        self.assertNotIn("dict_account_ik_train.json", message)
+        self.assertNotIn("dict_destino_ik_train.json", message)
 
     def test_persist_model_is_atomic(self):
         """Falha ao gravar o meta nao altera o artefato anterior nem deixa temporarios (tmp + os.replace, meta por ultimo)."""

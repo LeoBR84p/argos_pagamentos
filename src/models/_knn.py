@@ -1480,7 +1480,7 @@ def _persist_model(
 			"end": training_meta.get("training_period_end"),
 		},
 		"score_definition": "atipico_degree = decision_function(x) (distancia ao k-esimo vizinho); maior = mais anomalo",
-		"embedding_dicts_required": ["dict_account_ik.json", "dict_unit_ik.json"],
+		"embedding_dicts_required": [DICT_DESTINO_IK_PATH.name, DICT_AREA_DEPTO_IK_PATH.name],
 	}
 	if recalibration is not None:
 		meta["recalibration_schema_version"] = RECALIBRATION_SCHEMA_VERSION

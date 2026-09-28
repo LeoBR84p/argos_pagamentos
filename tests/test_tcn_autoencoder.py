@@ -1122,7 +1122,7 @@ class TestTcnAutoencoder(unittest.TestCase):
 
     def test_prepare_reference_keys_uses_raw_amount_and_null_sign(self):
         """sign vem do mont_mi bruto; montante nulo -> sign nulo (nao 'negative'); conta nula -> OOV (nao 'None')."""
-        df = pd.DataFrame({"destino": ["12345", None, "54321"], "area_depto": ["A", None, "B"], "mont_mi": [-3.0, np.nan, 5.0]})
+        df = pd.DataFrame({"destino": ["12345", None, "54321"], "tipo_doc": ["RP", "AB", "RP"], "area_depto": ["A", None, "B"], "mont_mi": [-3.0, np.nan, 5.0]})
         out = tcn._prepare_reference_keys(df)
         self.assertEqual(out["sign"].iloc[0], "negative")
         self.assertTrue(pd.isna(out["sign"].iloc[1]))
@@ -1130,7 +1130,7 @@ class TestTcnAutoencoder(unittest.TestCase):
         self.assertEqual(out["destino"].tolist(), ["12345", "OOV", "54321"])
         self.assertEqual(out["area_depto"].tolist(), ["A", "AUTO", "B"])
         with self.assertRaises(KeyError):
-            tcn._prepare_reference_keys(pd.DataFrame({"destino": ["1"], "area_depto": ["A"], "mont_mi_w": [1.0]}))
+            tcn._prepare_reference_keys(pd.DataFrame({"destino": ["1"], "tipo_doc": ["RP"], "area_depto": ["A"], "mont_mi_w": [1.0]}))
 
     def test_short_group_stats_ignores_unobserved_categories(self):
         """Verifica contagem de grupos observados (sem produto cartesiano de categorias) e de grupos curtos."""

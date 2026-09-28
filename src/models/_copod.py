@@ -723,7 +723,7 @@ def _downsample_training_frame(train_full: pd.DataFrame) -> pd.DataFrame:
 	if COPOD_TRAINING_ROWS_CAP <= 0 or len(train_full) <= COPOD_TRAINING_ROWS_CAP:
 		return train_full
 
-	if "data_lancto" not in train_full.columns or "destino" not in train_full.columns:
+	if "data_lancto" not in train_full.columns or "tipo_doc" not in train_full.columns:
 		return (
 			train_full.sample(n=COPOD_TRAINING_ROWS_CAP, random_state=COPOD_RANDOM_STATE)
 			.sort_index(kind="stable")

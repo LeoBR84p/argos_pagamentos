@@ -931,6 +931,7 @@ def _benford_like_panel(seed: int, months: list[str], n_accounts: int) -> pd.Dat
                 pd.DataFrame(
                     {
                         "destino": f"{(a % 9) + 1}{a:04d}",
+                        "tipo_doc": ["RP", "AB"][a % 2],
                         "area_depto": ["ADM", "FIN"][a % 2],
                         "data_lancto": pd.Timestamp(m) + pd.to_timedelta(r.integers(0, 28, n), unit="D"),
                         "mont_mi": np.round(np.exp(r.normal(7, 2.0, n)), 2),
@@ -953,6 +954,7 @@ class TestBenfordRegressionRound4(unittest.TestCase):
             pd.DataFrame(
                 {
                     "destino": ["12345", "12345", "12345", "12345", "54321", "54321"],
+                    "tipo_doc": ["RP", "AB", "RP", "RP", "AUTO", "AUTO"],
                     "area_depto": ["ADM", "ADM", "ADM", "ADM", "NOVA", "NOVA"],
                     "data_lancto": pd.to_datetime(["2025-01-03", "2025-01-20", "2025-02-01", None, "2025-01-10", "2025-01-11"]),
                     "mont_mi": [123.0, -0.045, 9.0, 7.0, 0.0, np.nan],
@@ -986,7 +988,7 @@ class TestBenfordRegressionRound4(unittest.TestCase):
         self.assertEqual(ds_min["keys_df"]["ano_mes"].tolist(), ["2025-01"])
 
     def test_prepare_reference_keys_nan_amount_has_no_sign(self):
-        df = pd.DataFrame({"destino": ["10000", "10000"], "area_depto": [" ADM ", ""], "data_lancto": ["2025-01-01", "2025-01-02"], "mont_mi": [np.nan, 3.0], "mont_mi_z": [0.0, 0.1]})
+        df = pd.DataFrame({"destino": ["10000", "10000"], "tipo_doc": ["RP", "RP"], "area_depto": [" ADM ", ""], "data_lancto": ["2025-01-01", "2025-01-02"], "mont_mi": [np.nan, 3.0], "mont_mi_z": [0.0, 0.1]})
         out = br._prepare_reference_keys(df)
         self.assertIsNone(out["sign"].iloc[0])
         self.assertEqual(out["sign"].iloc[1], "positive")

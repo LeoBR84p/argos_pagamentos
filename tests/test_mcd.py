@@ -176,7 +176,7 @@ def _legacy_downsample(train_full: pd.DataFrame, cap: int, random_state: int) ->
     work = train_full.copy()
     work["data_lancto"] = pd.to_datetime(work["data_lancto"], errors="coerce")
     work["period_ym"] = work["data_lancto"].dt.to_period("M").astype(str)
-    work["tipo_doc"] = work["destino"].astype(str).str[0]
+    work["tipo_doc"] = work["tipo_doc"].astype(str)
     work["stratum"] = work["period_ym"].fillna("unknown") + "|" + work["tipo_doc"].fillna("?")
     total_rows = len(work)
     by_stratum = work.groupby("stratum", sort=False).size().reset_index(name="n")
@@ -385,7 +385,8 @@ class TestMCD(unittest.TestCase):
         with self.assertRaises(KeyError):
             mcd._validate_required_columns(df.drop(columns=["mont_mi_z"]).assign(mont_mi_wz=1.0), "painel")
         self.assertNotIn("sign", mcd.LOAD_COLUMNS)
-        self.assertNotIn("tipo_doc", mcd.LOAD_COLUMNS)
+        # tipo_doc e coluna do painel (estrato da amostragem e fallback do dict_iqr): lida do parquet, nao recalculada.
+        self.assertIn("tipo_doc", mcd.LOAD_COLUMNS)
         self.assertNotIn("mont_mi_wz", mcd.LOAD_COLUMNS)
 
     def test_sign_and_global_stats_from_raw_mont_mi(self):
@@ -393,6 +394,7 @@ class TestMCD(unittest.TestCase):
         df = pd.DataFrame(
             {
                 "destino": ["11001", "21002", "31003"],
+                "tipo_doc": ["RP", "AB", "RP"],
                 "area_depto": [" ADM ", None, "FIN"],
                 "data_lancto": pd.to_datetime(["2025-01-01", "2025-02-01", "2025-03-01"]),
                 "mont_mi": [10.0, -30.0, np.nan],

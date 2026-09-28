@@ -953,7 +953,7 @@ class TestAutoencoderFixes(unittest.TestCase):
 
     def test_prepare_reference_keys_maps_missing_account_to_oov(self):
         """Conta NaN/vazia vira token OOV (nao a string 'nan') e entra no vocab como OOV (indice 0)."""
-        df = pd.DataFrame({"destino": ["12345", None, "", np.nan], "area_depto": ["ADM", None, "", "FIN"], "mont_mi": [1.0, -2.0, np.nan, 4.0]})
+        df = pd.DataFrame({"destino": ["12345", None, "", np.nan], "tipo_doc": ["RP", "AB", "AUTO", "RP"], "area_depto": ["ADM", None, "", "FIN"], "mont_mi": [1.0, -2.0, np.nan, 4.0]})
         out = autoencoder._prepare_reference_keys(df)
         self.assertEqual(out["destino"].tolist(), ["12345", "OOV", "OOV", "OOV"])
         self.assertEqual(out["area_depto"].tolist(), ["ADM", "AUTO", "AUTO", "FIN"])

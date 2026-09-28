@@ -1267,7 +1267,7 @@ class TestKdeadaptiveRound4(unittest.TestCase):
             kde._resolve_feature_series(pd.DataFrame({"mont_mi_wz": [1.0]}), "mont_mi_z")
 
     def test_prepare_reference_keys_nan_amount_has_no_sign(self):
-        df = pd.DataFrame({"destino": ["10000", "10000"], "area_depto": ["ADM", None], "data_lancto": ["2025-01-01", "2025-01-02"], "mont_mi": [np.nan, -3.0], "mont_mi_z": [0.0, 0.1]})
+        df = pd.DataFrame({"destino": ["10000", "10000"], "tipo_doc": ["RP", "RP"], "area_depto": ["ADM", None], "data_lancto": ["2025-01-01", "2025-01-02"], "mont_mi": [np.nan, -3.0], "mont_mi_z": [0.0, 0.1]})
         out = kde._prepare_reference_keys(df)
         self.assertIsNone(out["sign"].iloc[0])
         self.assertEqual(out["sign"].iloc[1], "negative")

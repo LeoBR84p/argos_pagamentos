@@ -281,8 +281,8 @@ class TestModelsMainHappyPaths(unittest.TestCase):
                     patches.append(patch.object(mod, "_load_embedding_dictionary", return_value={"embedding_dim": 2, "total_categories": 3, "category_to_vector": {"OOV": [0.0, 0.0], "AUTO": [0.0, 0.0], "12345": [0.1, 0.1], "ADM": [0.2, 0.2]}, "sha256": "0" * 64}))
                 if hasattr(mod, "_load_holdout_embedding_dictionaries"):
                     # lof/knn/eif/isoforest (contrato C1): dicts IK so do painel_train ausentes -> dicionarios completos
-                    patches.append(patch.object(mod, "DICT_DESTINO_IK_TRAIN_PATH", Path("/nonexistent/dict_account_ik_train.json")))
-                    patches.append(patch.object(mod, "DICT_AREA_DEPTO_IK_TRAIN_PATH", Path("/nonexistent/dict_unit_ik_train.json")))
+                    patches.append(patch.object(mod, "DICT_DESTINO_IK_TRAIN_PATH", Path("/nonexistent/dict_destino_ik_train.json")))
+                    patches.append(patch.object(mod, "DICT_AREA_DEPTO_IK_TRAIN_PATH", Path("/nonexistent/dict_area_depto_ik_train.json")))
                 if hasattr(mod, "_calibrate_threshold_test"):
                     if mod.__name__.endswith("_hbos"):
                         patches.append(patch.object(mod, "_calibrate_threshold_test", return_value=0.4))
@@ -420,8 +420,8 @@ class TestModelsMainHappyPaths(unittest.TestCase):
                     test_path = tmp / "test.parquet"
                     score_path = tmp / "score.parquet"
                     iqr_path = tmp / "dict_iqr.json"
-                    emb_account = tmp / "dict_account_ik.json"
-                    emb_unit = tmp / "dict_unit_ik.json"
+                    emb_account = tmp / "dict_destino_ik.json"
+                    emb_unit = tmp / "dict_area_depto_ik.json"
 
                     df.to_parquet(train_path, index=False)
                     df.to_parquet(test_path, index=False)

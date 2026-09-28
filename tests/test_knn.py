@@ -54,7 +54,7 @@ def _legacy_downsample_training_frame(train_full, cap, random_state):
     work = train_full.copy()
     work["data_lancto"] = pd.to_datetime(work["data_lancto"], errors="coerce")
     work["period_ym"] = work["data_lancto"].dt.to_period("M").astype(str)
-    work["tipo_doc"] = work["destino"].astype(str).str[0]
+    work["tipo_doc"] = work["tipo_doc"].astype(str)
     work["stratum"] = work["period_ym"].fillna("unknown") + "|" + work["tipo_doc"].fillna("?")
     total_rows = len(work)
     by_stratum = work.groupby("stratum", sort=False).size().reset_index(name="n")
@@ -108,6 +108,8 @@ def _synthetic_training_frame(n: int = 400, seed: int = 11) -> pd.DataFrame:
         }
     )
     df.loc[df.index[:7], "data_lancto"] = pd.NaT  # estrato de data invalida
+    # tipo_doc independente de destino e ja normalizado por features (nulo/vazio -> AUTO).
+    df["tipo_doc"] = [["RP", "AB", "KR", "AUTO"][i % 4] for i in range(n)]
     return df
 
 
@@ -308,7 +310,7 @@ class TestKNN(unittest.TestCase):
             self.assertAlmostEqual(float(meta["holdout_diagnostics"]["threshold_train_only"]), 0.5, places=8)
             self.assertAlmostEqual(float(meta["threshold_test_calibrated"]), 0.6, places=8)
             self.assertNotIn("in-sample", json.dumps(meta))
-            self.assertEqual(meta["embedding_dicts_required"], ["dict_account_ik.json", "dict_unit_ik.json"])
+            self.assertEqual(meta["embedding_dicts_required"], ["dict_destino_ik.json", "dict_area_depto_ik.json"])
             self.assertEqual(int(meta["n_test_calibrated"]), 400)
             self.assertEqual(int(meta["training_rows_fit"]), 800)
             self.assertTrue(bool(meta["threshold_stability_warning"]))
@@ -395,7 +397,7 @@ class TestKnnVectorizedEquivalence(unittest.TestCase):
         for cap in (50, 123, 399):
             with patch("models._knn.KNN_TRAINING_ROWS_CAP", cap):
                 new = knn._downsample_training_frame(df)
-            legacy = _legacy_downsample_training_frame(df, cap, knn.KNN_RANDOM_STATE).drop(columns=["tipo_doc"], errors="ignore")
+            legacy = _legacy_downsample_training_frame(df, cap, knn.KNN_RANDOM_STATE)
             self.assertEqual(len(new), cap)
             pd.testing.assert_frame_equal(new.reset_index(drop=True), legacy.reset_index(drop=True))
         with patch("models._knn.KNN_TRAINING_ROWS_CAP", 1000):
@@ -419,9 +421,10 @@ class TestKnnVectorizedEquivalence(unittest.TestCase):
         with patch("models._knn.KNN_TRAINING_ROWS_CAP", 123):
             pd.testing.assert_frame_equal(knn._downsample_training_frame(df), knn._stratified_sample(df, 123, knn.KNN_RANDOM_STATE))
 
-    def test_stratum_labels_treat_invalid_date_and_null_account(self):
-        df = pd.DataFrame({"data_lancto": [pd.NaT, "2024-03-05", "2024-03-06"], "destino": ["11001", None, "21002"]})
-        self.assertEqual(knn._stratum_labels(df).tolist(), ["unknown|1", "2024-03|?", "2024-03|2"])
+    def test_stratum_labels_treat_invalid_date_and_auto_tipo_doc(self):
+        """NaT -> 'unknown'; tipo_doc vem da coluna (AUTO e categoria propria), nunca de destino."""
+        df = pd.DataFrame({"data_lancto": [pd.NaT, "2024-03-05", "2024-03-06"], "destino": ["11001", None, "21002"], "tipo_doc": ["RP", "AUTO", "AB"]})
+        self.assertEqual(knn._stratum_labels(df).tolist(), ["unknown|RP", "2024-03|AUTO", "2024-03|AB"])
 
     def test_format_brl_series_matches_legacy(self):
         series = pd.Series([0.0, 1.5, -1234567.891, np.nan, 1e12, 0.005, -0.5, None], dtype=object)
@@ -457,6 +460,7 @@ class TestKnnReferenceKeys(unittest.TestCase):
         df = pd.DataFrame(
             {
                 "destino": pd.Series(["11001", None, " 21002 ", ""], dtype=object),
+                "tipo_doc": ["RP", "AUTO", "AB", "RP"],
                 "area_depto": ["ADM", None, "", "FIN"],
                 "mont_mi": [5.0, np.nan, -2.0, 0.0],
             }
@@ -464,7 +468,8 @@ class TestKnnReferenceKeys(unittest.TestCase):
         out = knn._prepare_reference_keys(df)
         self.assertEqual(out["sign"].tolist(), ["positive", None, "negative", "positive"])
         self.assertEqual(out["destino"].tolist(), ["11001", None, "21002", None])
-        self.assertEqual(out["tipo_doc"].tolist(), ["1", None, "2", None])
+        # tipo_doc vem da propria coluna (nao de destino): destino nulo/vazio nao afeta a chave.
+        self.assertEqual(out["tipo_doc"].tolist(), ["RP", "AUTO", "AB", "RP"])
         self.assertEqual(out["area_depto"].tolist(), ["ADM", "AUTO", "AUTO", "FIN"])
         # sem sinal/conta: sem match no dict_iqr -> media/mediana globais (nunca o grupo 'negative' ou 'N').
         pair = pd.DataFrame({"destino": ["11001"], "area_depto": ["ADM"], "sign": ["negative"], "avg": [1.0], "median": [1.0]})
@@ -1002,10 +1007,10 @@ def _runtime_patches(root: Path, drift_mock: MagicMock) -> list[Any]:
         "TEST_PATH": proc / "painel_test.parquet",
         "SCORE_PATH": proc / "painel_score.parquet",
         "DICT_IQR_PATH": art / "dict_iqr.json",
-        "DICT_DESTINO_IK_PATH": art / "dict_account_ik.json",
-        "DICT_AREA_DEPTO_IK_PATH": art / "dict_unit_ik.json",
-        "DICT_DESTINO_IK_TRAIN_PATH": art / "dict_account_ik_train.json",
-        "DICT_AREA_DEPTO_IK_TRAIN_PATH": art / "dict_unit_ik_train.json",
+        "DICT_DESTINO_IK_PATH": art / "dict_destino_ik.json",
+        "DICT_AREA_DEPTO_IK_PATH": art / "dict_area_depto_ik.json",
+        "DICT_DESTINO_IK_TRAIN_PATH": art / "dict_destino_ik_train.json",
+        "DICT_AREA_DEPTO_IK_TRAIN_PATH": art / "dict_area_depto_ik_train.json",
         "MODEL_ARTIFACTS_DIR": art,
         "MODEL_PATH": art / "knn.joblib",
         "MODEL_META_PATH": art / "knn_meta.json",
@@ -1074,7 +1079,7 @@ class TestKnnRuntimeScoreOnly(unittest.TestCase):
 
     def test_score_only_fails_when_ik_dict_changes(self):
         root = self._copy_root("swap")
-        dict_path = root / "model_artifacts" / "dict_unit_ik.json"
+        dict_path = root / "model_artifacts" / "dict_area_depto_ik.json"
         payload = json.loads(dict_path.read_text(encoding="utf-8"))
         payload["category_to_vector"]["ADM"] = [v + 1.0 for v in payload["category_to_vector"]["ADM"]]
         dict_path.write_text(json.dumps(payload), encoding="utf-8")
@@ -1196,8 +1201,8 @@ class TestKnnHoldoutSamplingKeepsFinalModel(unittest.TestCase):
         proc = self.root / "input" / "processed"
         # Contrato C1: o auxiliar usa os dicionarios IK ajustados so no painel_train.
         self.assertEqual(block["holdout_ik_dicts"], knn.HOLDOUT_IK_DICTS_TRAIN)
-        acc = knn._load_embedding_dictionary(self.root / "model_artifacts" / "dict_account_ik_train.json", "destino")
-        unit = knn._load_embedding_dictionary(self.root / "model_artifacts" / "dict_unit_ik_train.json", "area_depto")
+        acc = knn._load_embedding_dictionary(self.root / "model_artifacts" / "dict_destino_ik_train.json", "destino")
+        unit = knn._load_embedding_dictionary(self.root / "model_artifacts" / "dict_area_depto_ik_train.json", "area_depto")
         train_df = knn._prepare_reference_keys(knn._read_panel(proc / "painel_train.parquet"))
         test_df = knn._prepare_reference_keys(knn._read_panel(proc / "painel_test.parquet"))
         scaler = knn._fit_feature_scaler(train_df)
@@ -1365,6 +1370,7 @@ def _heavy_tail_panel(n: int, seed: int, n_plant: int = 0) -> tuple[pd.DataFrame
     df = pd.DataFrame(
         {
             "destino": ["10000"] * n,
+            "tipo_doc": ["RP"] * n,
             "area_depto": ["ADM"] * n,
             "mont_mi": 100.0 + 10.0 * z,
             "mont_mi_z": z,
@@ -1432,8 +1438,8 @@ def _write_ik_dict_r6(path: Path, dim: int, scale: float) -> None:
 
 
 def _ik_dict_pair_r6(tmp: Path, suffix: str, scale: float) -> tuple[Path, Path]:
-    acc = tmp / f"dict_account_ik{suffix}.json"
-    unit = tmp / f"dict_unit_ik{suffix}.json"
+    acc = tmp / f"dict_destino_ik{suffix}.json"
+    unit = tmp / f"dict_area_depto_ik{suffix}.json"
     _write_ik_dict_r6(acc, 3, scale)
     _write_ik_dict_r6(unit, 2, scale)
     return acc, unit
@@ -1467,14 +1473,14 @@ class TestKnnRound6(unittest.TestCase):
             account = knn._load_embedding_dictionary(full_acc, "destino")
             unit = knn._load_embedding_dictionary(full_unit, "area_depto")
             # so um dos dois presente tambem cai no fallback
-            with patch("models._knn.DICT_DESTINO_IK_TRAIN_PATH", tmp / "dict_account_ik_train.json"), patch("models._knn.DICT_AREA_DEPTO_IK_TRAIN_PATH", tmp / "ausente.json"):
+            with patch("models._knn.DICT_DESTINO_IK_TRAIN_PATH", tmp / "dict_destino_ik_train.json"), patch("models._knn.DICT_AREA_DEPTO_IK_TRAIN_PATH", tmp / "ausente.json"):
                 h_acc, h_unit, info = knn._load_holdout_embedding_dictionaries(account, unit)
                 message = knn._holdout_ik_fallback_message()
         self.assertIs(h_acc, account)
         self.assertIs(h_unit, unit)
         self.assertEqual(info["holdout_ik_dicts"], "train+test (otimista)")
         self.assertIn("ausente.json", message)
-        self.assertNotIn("dict_account_ik_train.json", message)
+        self.assertNotIn("dict_destino_ik_train.json", message)
 
     def test_persist_model_is_atomic(self):
         """Falha ao gravar o meta nao altera o artefato anterior nem deixa temporarios (tmp + os.replace, meta por ultimo)."""

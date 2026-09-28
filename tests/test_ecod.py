@@ -43,12 +43,12 @@ def _legacy_downsample_training_frame(train_full: pd.DataFrame, cap: int, seed: 
     """Copia da implementacao anterior (com train_full.copy()) usada como referencia de igualdade."""
     if cap <= 0 or len(train_full) <= cap:
         return train_full
-    if "data_lancto" not in train_full.columns or "destino" not in train_full.columns:
+    if "data_lancto" not in train_full.columns or "tipo_doc" not in train_full.columns:
         return train_full.sample(n=cap, random_state=seed).sort_index(kind="stable").reset_index(drop=True)
     work = train_full.copy()
     work["data_lancto"] = pd.to_datetime(work["data_lancto"], errors="coerce")
     work["period_ym"] = work["data_lancto"].dt.to_period("M").astype(str)
-    work["tipo_doc"] = work["destino"].astype(str).str[0]
+    work["tipo_doc"] = work["tipo_doc"].astype(str)
     work["stratum"] = work["period_ym"].fillna("unknown") + "|" + work["tipo_doc"].fillna("?")
     total_rows = len(work)
     if total_rows == 0:
@@ -109,7 +109,8 @@ def _synthetic_training_frame(n: int = 400, seed: int = 11) -> pd.DataFrame:
     )
     df.loc[df.index[:5], "data_lancto"] = pd.NaT
     df["destino"] = df["destino"].astype(str)
-    df["tipo_doc"] = df["destino"].str[0]
+    # tipo_doc independente de destino (na base de pagamentos nao e derivado da conta).
+    df["tipo_doc"] = rng.choice(["RP", "AB", "KR", "00"], size=n)
     return df
 
 
@@ -198,6 +199,7 @@ class TestEcod(unittest.TestCase):
             {
                 "data_lancto": ["2024-01-01"] * 8 + ["2024-02-01"] * 2,
                 "destino": ["10000"] * 8 + ["20000"] * 2,
+                "tipo_doc": ["RP"] * 8 + ["AB"] * 2,
             }
         )
         with patch("models._ecod.ECOD_TRAINING_ROWS_CAP", 5):
@@ -206,11 +208,11 @@ class TestEcod(unittest.TestCase):
         strata = (
             pd.to_datetime(sampled["data_lancto"]).dt.to_period("M").astype(str)
             + "|"
-            + sampled["destino"].astype(str).str[0]
+            + sampled["tipo_doc"].astype(str)
         )
         counts = strata.value_counts().to_dict()
-        self.assertEqual(counts.get("2024-01|1", 0), 4)
-        self.assertEqual(counts.get("2024-02|2", 0), 1)
+        self.assertEqual(counts.get("2024-01|RP", 0), 4)
+        self.assertEqual(counts.get("2024-02|AB", 0), 1)
 
     def test_compute_degree_stats(self):
         """Verifica estatisticas com filtragem de valores nao finitos e caso vazio."""
@@ -287,6 +289,7 @@ class TestEcodDownsampleTrainingFrame(unittest.TestCase):
 	def _base_df(self, n: int) -> pd.DataFrame:
 		return pd.DataFrame({
 			"destino": [f"1000{i % 5}" for i in range(n)],
+			"tipo_doc": [["RP", "AB"][i % 2] for i in range(n)],
 			"data_lancto": pd.date_range("2024-01-01", periods=n, freq="D"),
 			"mont_mi_z": [float(i) for i in range(n)],
 		})
@@ -452,12 +455,14 @@ class TestEcodFixes(unittest.TestCase):
 		self.assertNotIn("stratum", df.columns)
 
 	def test_downsample_without_tipo_doc_column(self):
-		"""A versao antiga adicionava tipo_doc ao resultado; a nova nao altera colunas."""
+		"""Sem tipo_doc (chave do estrato) cai na amostra simples, igual a versao antiga, sem adicionar colunas."""
 		df = _synthetic_training_frame().drop(columns=["tipo_doc"])
 		with patch("models._ecod.ECOD_TRAINING_ROWS_CAP", 80), patch("models._ecod.ECOD_RANDOM_STATE", 67):
 			new = ecod._downsample_training_frame(df)
-		old = _legacy_downsample_training_frame(df, 80, 67).drop(columns=["tipo_doc"])
+		old = _legacy_downsample_training_frame(df, 80, 67)
 		pd.testing.assert_frame_equal(new, old)
+		self.assertEqual(list(new.columns), list(df.columns))
+		self.assertEqual(len(new), 80)
 
 	def test_format_brl_series_matches_legacy(self):
 		"""C10: formatacao BRL vetorizada identica a antiga, incluindo NaN e negativos."""
@@ -486,13 +491,14 @@ class TestEcodFixes(unittest.TestCase):
 			with self.assertRaises(KeyError):
 				ecod._validate_required_columns(pd.DataFrame(legacy), "x")
 		self.assertNotIn("sign", ecod.LOAD_COLUMNS)
-		self.assertNotIn("tipo_doc", ecod.LOAD_COLUMNS)
+		# tipo_doc e coluna do painel (estrato da amostragem e fallback do dict_iqr): lida do parquet, nao recalculada.
+		self.assertIn("tipo_doc", ecod.LOAD_COLUMNS)
 		self.assertNotIn("mont_mi_w", ecod.LOAD_COLUMNS)
 		self.assertNotIn("mont_mi_wz", ecod.LOAD_COLUMNS)
 
 	def test_sign_from_raw_mont_mi_and_nan_without_sign(self):
 		"""sign vem do mont_mi bruto; NaN fica sem sinal (nao vira 'negative')."""
-		df = pd.DataFrame({"destino": ["11001"] * 3, "area_depto": [" ADM ", None, ""], "mont_mi": [5.0, -2.0, np.nan]})
+		df = pd.DataFrame({"destino": ["11001"] * 3, "tipo_doc": ["RP"] * 3, "area_depto": [" ADM ", None, ""], "mont_mi": [5.0, -2.0, np.nan]})
 		out = ecod._prepare_reference_keys(df)
 		self.assertEqual(out["sign"].tolist()[:2], ["positive", "negative"])
 		self.assertTrue(pd.isna(out["sign"].iloc[2]))

@@ -89,6 +89,7 @@ class TestIsoforest(unittest.TestCase):
             {
                 "data_lancto": ["2024-01-01"] * 8 + ["2024-02-01"] * 2,
                 "destino": ["10000"] * 8 + ["20000"] * 2,
+                "tipo_doc": ["RP"] * 8 + ["AB"] * 2,
             }
         )
         with patch("models._isoforest.ISOFOR_TRAINING_ROWS_CAP", 5):
@@ -97,11 +98,11 @@ class TestIsoforest(unittest.TestCase):
         strata = (
             pd.to_datetime(sampled["data_lancto"]).dt.to_period("M").astype(str)
             + "|"
-            + sampled["destino"].astype(str).str[0]
+            + sampled["tipo_doc"].astype(str)
         )
         counts = strata.value_counts().to_dict()
-        self.assertEqual(counts.get("2024-01|1", 0), 4)
-        self.assertEqual(counts.get("2024-02|2", 0), 1)
+        self.assertEqual(counts.get("2024-01|RP", 0), 4)
+        self.assertEqual(counts.get("2024-02|AB", 0), 1)
 
     def test_compute_degree_stats(self):
         """Verifica estatisticas com filtragem de valores nao finitos e caso vazio."""
@@ -127,11 +128,12 @@ class TestIsoforest(unittest.TestCase):
 
     def test_prepare_reference_keys_nan_amount_and_null_account(self):
         """mont_mi NaN -> sign nulo (nao 'negative'); destino nulo nao vira 'None'/'N'."""
-        df = pd.DataFrame({"destino": pd.Series(["11001", None, " 21002 "], dtype=object), "area_depto": ["ADM", None, ""], "mont_mi": [5.0, np.nan, -2.0]})
+        df = pd.DataFrame({"destino": pd.Series(["11001", None, " 21002 "], dtype=object), "tipo_doc": ["RP", "AUTO", "AB"], "area_depto": ["ADM", None, ""], "mont_mi": [5.0, np.nan, -2.0]})
         out = isoforest._prepare_reference_keys(df)
         self.assertEqual(out["sign"].tolist(), ["positive", None, "negative"])
         self.assertEqual(out["destino"].tolist(), ["11001", None, "21002"])
-        self.assertEqual(out["tipo_doc"].tolist(), ["1", None, "2"])
+        # tipo_doc vem da propria coluna (nao de destino): destino nulo nao afeta a chave.
+        self.assertEqual(out["tipo_doc"].tolist(), ["RP", "AUTO", "AB"])
         self.assertEqual(out["area_depto"].tolist(), ["ADM", "AUTO", "AUTO"])
 
     def test_isoforest_does_not_scale_features(self):
@@ -261,7 +263,7 @@ class TestIsoforestScoreOnly(unittest.TestCase):
             meta_path = tmp / "isoforest_meta.json"
             meta_path.write_text(json.dumps({"model_type": "IsolationForest"}), encoding="utf-8")
             touched = {}
-            for name in ("isoforest.joblib", "painel_score.parquet", "dict_iqr.json", "dict_account_ik.json", "dict_unit_ik.json"):
+            for name in ("isoforest.joblib", "painel_score.parquet", "dict_iqr.json", "dict_destino_ik.json", "dict_area_depto_ik.json"):
                 touched[name] = tmp / name
                 touched[name].touch()
             with (
@@ -269,8 +271,8 @@ class TestIsoforestScoreOnly(unittest.TestCase):
                 patch("models._isoforest.MODEL_META_PATH", meta_path),
                 patch("models._isoforest.SCORE_PATH", touched["painel_score.parquet"]),
                 patch("models._isoforest.DICT_IQR_PATH", touched["dict_iqr.json"]),
-                patch("models._isoforest.DICT_DESTINO_IK_PATH", touched["dict_account_ik.json"]),
-                patch("models._isoforest.DICT_AREA_DEPTO_IK_PATH", touched["dict_unit_ik.json"]),
+                patch("models._isoforest.DICT_DESTINO_IK_PATH", touched["dict_destino_ik.json"]),
+                patch("models._isoforest.DICT_AREA_DEPTO_IK_PATH", touched["dict_area_depto_ik.json"]),
                 patch.object(isoforest, "log_execution_event"),
             ):
                 with self.assertRaises(RuntimeError) as ctx:
@@ -335,7 +337,7 @@ def _legacy_downsample_stratified(train_full: pd.DataFrame, cap: int, seed: int)
     work = train_full.copy()
     work["data_lancto"] = pd.to_datetime(work["data_lancto"], errors="coerce")
     work["period_ym"] = work["data_lancto"].dt.to_period("M").astype(str)
-    work["tipo_doc"] = work["destino"].astype(str).str[0]
+    work["tipo_doc"] = work["tipo_doc"].astype(str)
     work["stratum"] = work["period_ym"].fillna("unknown") + "|" + work["tipo_doc"].fillna("?")
     total_rows = len(work)
     by_stratum = work.groupby("stratum", sort=False).size().reset_index(name="n")
@@ -400,7 +402,8 @@ def _synthetic_panel(n: int, seed: int) -> pd.DataFrame:
             "id": [str(i) for i in range(n)],
             "emp": ["E1"] * n,
             "no_doc": [f"D{i}" for i in range(n)],
-            "tipo_doc": ["AA"] * n,
+            # tipo_doc independente de destino e ja normalizado por features (nulo/vazio -> AUTO).
+            "tipo_doc": [["AA", "RP", "AUTO"][i % 3] for i in range(n)],
             "destino": rng.choice(["11001", "21002", "31003", " 11001", None], size=n),
             "area_depto": rng.choice(["ADM", "FIN", "", "  ", None], size=n),
             "data_lancto": dates,
@@ -502,17 +505,18 @@ class TestIsoforestEquivalence(unittest.TestCase):
         self.assertIn("mont_mi_z", str(ctx.exception))
         self.assertNotIn("mont_mi_wz", isoforest.LOAD_COLUMNS)
 
-    def test_stratum_labels_invalid_date_and_null_account_keep_legacy_groups(self):
-        """NaT -> 'unknown' e conta nula -> '?': mesmos grupos (e mesma amostra) da implementacao anterior."""
+    def test_stratum_labels_invalid_date_and_auto_tipo_doc_keep_legacy_groups(self):
+        """NaT -> 'unknown' e tipo_doc (inclusive AUTO) como estrato: mesma amostra da implementacao anterior."""
         df = _synthetic_panel(400, seed=3)
         with patch("models._isoforest.ISOFOR_TRAINING_ROWS_CAP", 100), patch("models._isoforest.ISOFOR_RANDOM_STATE", 11):
             new = isoforest._downsample_training_frame(df)
         old = _legacy_downsample_stratified(df, 100, 11)
         np.testing.assert_array_equal(new["row_id"].to_numpy(), old["row_id"].to_numpy())
 
-    def test_load_columns_exclude_recomputed_keys(self):
+    def test_load_columns_exclude_recomputed_sign_and_read_tipo_doc(self):
         self.assertNotIn("sign", isoforest.LOAD_COLUMNS)
-        self.assertNotIn("tipo_doc", isoforest.LOAD_COLUMNS)
+        # tipo_doc e coluna do painel (estrato da amostragem e fallback do dict_iqr): lida do parquet, nao recalculada.
+        self.assertIn("tipo_doc", isoforest.LOAD_COLUMNS)
 
     def test_predict_compares_in_float64_before_cast(self):
         score_df = isoforest._prepare_reference_keys(_synthetic_panel(3, seed=2))
@@ -673,10 +677,10 @@ def _runtime_patches(root: Path, drift_mock: MagicMock) -> list[Any]:
         "TEST_PATH": proc / "painel_test.parquet",
         "SCORE_PATH": proc / "painel_score.parquet",
         "DICT_IQR_PATH": art / "dict_iqr.json",
-        "DICT_DESTINO_IK_PATH": art / "dict_account_ik.json",
-        "DICT_AREA_DEPTO_IK_PATH": art / "dict_unit_ik.json",
-        "DICT_DESTINO_IK_TRAIN_PATH": art / "dict_account_ik_train.json",
-        "DICT_AREA_DEPTO_IK_TRAIN_PATH": art / "dict_unit_ik_train.json",
+        "DICT_DESTINO_IK_PATH": art / "dict_destino_ik.json",
+        "DICT_AREA_DEPTO_IK_PATH": art / "dict_area_depto_ik.json",
+        "DICT_DESTINO_IK_TRAIN_PATH": art / "dict_destino_ik_train.json",
+        "DICT_AREA_DEPTO_IK_TRAIN_PATH": art / "dict_area_depto_ik_train.json",
         "MODEL_ARTIFACTS_DIR": art,
         "MODEL_PATH": art / "isoforest.joblib",
         "MODEL_META_PATH": art / "isoforest_meta.json",
@@ -743,7 +747,7 @@ class TestIsoforestRuntimeScoreOnly(unittest.TestCase):
 
     def test_score_only_fails_when_ik_dict_changes(self):
         root = self._copy_root("swap")
-        dict_path = root / "model_artifacts" / "dict_account_ik.json"
+        dict_path = root / "model_artifacts" / "dict_destino_ik.json"
         payload = json.loads(dict_path.read_text(encoding="utf-8"))
         payload["category_to_vector"]["11001"] = [v + 1.0 for v in payload["category_to_vector"]["11001"]]
         dict_path.write_text(json.dumps(payload), encoding="utf-8")
@@ -914,8 +918,8 @@ def _write_ik_dict_r6(path: Path, dim: int, scale: float) -> None:
 
 
 def _ik_dict_pair_r6(tmp: Path, suffix: str, scale: float) -> tuple[Path, Path]:
-    acc = tmp / f"dict_account_ik{suffix}.json"
-    unit = tmp / f"dict_unit_ik{suffix}.json"
+    acc = tmp / f"dict_destino_ik{suffix}.json"
+    unit = tmp / f"dict_area_depto_ik{suffix}.json"
     _write_ik_dict_r6(acc, 3, scale)
     _write_ik_dict_r6(unit, 2, scale)
     return acc, unit
@@ -949,14 +953,14 @@ class TestIsoforestRound6(unittest.TestCase):
             account = isoforest._load_embedding_dictionary(full_acc, "destino")
             unit = isoforest._load_embedding_dictionary(full_unit, "area_depto")
             # so um dos dois presente tambem cai no fallback
-            with patch("models._isoforest.DICT_DESTINO_IK_TRAIN_PATH", tmp / "dict_account_ik_train.json"), patch("models._isoforest.DICT_AREA_DEPTO_IK_TRAIN_PATH", tmp / "ausente.json"):
+            with patch("models._isoforest.DICT_DESTINO_IK_TRAIN_PATH", tmp / "dict_destino_ik_train.json"), patch("models._isoforest.DICT_AREA_DEPTO_IK_TRAIN_PATH", tmp / "ausente.json"):
                 h_acc, h_unit, info = isoforest._load_holdout_embedding_dictionaries(account, unit)
                 message = isoforest._holdout_ik_fallback_message()
         self.assertIs(h_acc, account)
         self.assertIs(h_unit, unit)
         self.assertEqual(info["holdout_ik_dicts"], "train+test (otimista)")
         self.assertIn("ausente.json", message)
-        self.assertNotIn("dict_account_ik_train.json", message)
+        self.assertNotIn("dict_destino_ik_train.json", message)
 
     def test_persist_model_is_atomic(self):
         """Falha ao gravar o meta nao altera o artefato anterior nem deixa temporarios (tmp + os.replace, meta por ultimo)."""

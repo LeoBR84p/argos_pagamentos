@@ -160,7 +160,7 @@ def train_pipeline() -> None:
     """Treina Isolation Forest com train+test e persiste o artefato (nao le o painel_score nem grava saidas).
 
     - 7 escalares (mont_mi_z = montante bruto padronizado pela regua, mesma coluna no treino e no score)
-      + embeddings IK de dict_account_ik.json/dict_unit_ik.json;
+      + embeddings IK de dict_destino_ik.json/dict_area_depto_ik.json;
     - area_depto vazio/nulo -> AUTO; categoria sem match -> OOV;
     - diagnostico fora da amostra (HOLDOUT_DIAGNOSTICS): floresta auxiliar so no painel_train, medida no painel_test.
     """
@@ -710,7 +710,7 @@ def _downsample_training_frame(train_full: pd.DataFrame) -> pd.DataFrame:
         return train_full
 
     # Fallback to simple sampling only if required stratification columns are unavailable.
-    if "data_lancto" not in train_full.columns or "destino" not in train_full.columns:
+    if "data_lancto" not in train_full.columns or "tipo_doc" not in train_full.columns:
         print(
             "Treino muito grande para ajuste integral; "
             f"amostrando {ISOFOR_TRAINING_ROWS_CAP:,} de {len(train_full):,} linhas."
