@@ -20,7 +20,7 @@ import base_users  # noqa: E402
 
 def _users_frame(valid_until: str, rows: list[tuple[str, str, str, str]]) -> pd.DataFrame:
     """Base de usuarios ja transformada (colunas finais) com um unico valid_until."""
-    df = pd.DataFrame(rows, columns=["userid", "area_depto", "segmento", "funcao"])
+    df = pd.DataFrame(rows, columns=pd.Index(["userid", "area_depto", "segmento", "funcao"]))
     df["valid_until"] = pd.Timestamp(valid_until)
     return df
 
