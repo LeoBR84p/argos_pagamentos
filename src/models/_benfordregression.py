@@ -480,7 +480,7 @@ def recalibrate_pipeline() -> None:
 
 	Le so o artefato (payload + meta; nenhum painel), aplica _thresholds_from_ratios as razoes MAD / E0 por grupo
 	persistidas no treino e regrava payload e meta atomicamente. Contamination igual a do artefato: no-op. Artefato
-	anterior a SCORE_ONLY_SCHEMA_VERSION (reference em MAD bruto): RuntimeError pedindo retreino.
+	anterior a SCORE_ONLY_SCHEMA_VERSION (v2: reference em MAD bruto; v3: grupo sem tipo_doc): RuntimeError pedindo retreino.
 	"""
 	logger = get_general_logger(__file__)
 	step_start = datetime.now()
@@ -505,7 +505,8 @@ def recalibrate_pipeline() -> None:
 	if artifact_version < SCORE_ONLY_SCHEMA_VERSION:
 		message = (
 			f"Artefato {MODEL_PATH} com score_only_schema_version={artifact_version} (exigido >= {SCORE_ONLY_SCHEMA_VERSION}): "
-			f"thresholds sobre o MAD bruto, sem a normalizacao por E0[MAD | n]. {RETRAIN_HINT}"
+			"(v2: thresholds sobre o MAD bruto, sem a normalizacao por E0[MAD | n]; v3: grupo sem tipo_doc na chave). "
+			f"{RETRAIN_HINT}"
 		)
 		_report_problem(f"ERRO: {message}", process_step=process_step, is_error=True)
 		raise RuntimeError(message)
@@ -1124,7 +1125,7 @@ def _holdout_diagnostics_block(
 		"threshold_stability_warning": threshold_stability_warning,
 		"n_test": None if n_test is None else int(n_test),
 		"granularity": (
-			"grupos (destino, area_depto, ano_mes) do painel_test com total_validos >= min_lancamentos; "
+			"grupos (destino, area_depto, tipo_doc, ano_mes) do painel_test com total_validos >= min_lancamentos; "
 			"threshold_train_only = thresholds do auxiliar (1d/2d: quantil 1-contamination da razao MAD / E0[MAD | n] de "
 			"residuos K-fold no painel_train; final: quantil do degree K-fold); threshold_test_calibrated = mesmos quantis no "
 			"painel_test (final com os thresholds 1d/2d do auxiliar); anomaly_rate_test = fracao de grupos do painel_test com "
