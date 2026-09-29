@@ -331,7 +331,7 @@ def _merge_deduplicate_and_sort(parquet_path: Path, incoming_df: pd.DataFrame, s
 	else:
 		existing_df = pd.DataFrame(columns=["userid", "area_depto", "segmento", "funcao", "valid_until"])
 
-	combined = pd.concat([existing_df, incoming_df], ignore_index=True)
+	combined = _normalize_dedup_keys(pd.concat([existing_df, incoming_df], ignore_index=True))
 	combined = combined.drop_duplicates(subset=["userid", "area_depto", "segmento", "funcao", "valid_until"])
 	inserted_count = len(combined) - len(existing_df)
 	squashed_count = 0
@@ -356,7 +356,7 @@ def _merge_deduplicate_and_sort(parquet_path: Path, incoming_df: pd.DataFrame, s
 
 def _squash_existing_base(base_df: pd.DataFrame) -> tuple[pd.DataFrame, int, int]:
 	"""Aplica limpeza em base existente sem append, removendo duplicados integrais e históricos."""
-	work = base_df.copy()
+	work = _normalize_dedup_keys(base_df.copy())
 
 	before_full = len(work)
 	work = work.drop_duplicates(subset=["userid", "area_depto", "segmento", "funcao", "valid_until"])
@@ -377,6 +377,31 @@ def _squash_existing_base(base_df: pd.DataFrame) -> tuple[pd.DataFrame, int, int
 		work[col] = work[col].astype("string").astype("category")
 
 	return work, max(removed_full_dupes, 0), max(removed_squash, 0)
+
+
+def _normalize_dedup_keys(df: pd.DataFrame) -> pd.DataFrame:
+	"""Uniformiza os tipos das chaves de deduplicação antes de `drop_duplicates`.
+
+	A base relida do parquet traz `valid_until` como `datetime.date` (date64) e as colunas
+	textuais como `category`, enquanto a planilha recém-transformada traz `valid_until` como
+	`Timestamp`. Sem uniformizar, valores iguais não são reconhecidos como duplicados e a
+	reimportação da mesma planilha duplica linhas. Converte `valid_until` para
+	`datetime64[ns]` normalizado à meia-noite e `userid`, `area_depto`, `segmento` e `funcao`
+	para `string`.
+
+	Args:
+		df: DataFrame com colunas `userid`, `area_depto`, `segmento`, `funcao` e `valid_until`.
+
+	Returns:
+		O próprio `df` com as cinco colunas de chave convertidas.
+
+	Raises:
+		KeyError: Se qualquer coluna de chave estiver ausente em `df`.
+	"""
+	for col in ["userid", "area_depto", "segmento", "funcao"]:
+		df[col] = df[col].astype("string")
+	df["valid_until"] = pd.to_datetime(df["valid_until"], errors="coerce").dt.normalize()
+	return df
 
 
 def _apply_squash_latest_valid_until(df: pd.DataFrame) -> pd.DataFrame:

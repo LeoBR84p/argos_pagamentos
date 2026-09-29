@@ -318,6 +318,13 @@ class TestReadSapBpTxt(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "encodings"):
                 base_bp._read_sap_bp_txt(path)
 
+    def test_docstrings_without_mojibake(self):
+        """Docstrings do modulo nao contem mojibake de UTF-8 lido como cp1252/latin-1 (ex.: 'LÃª')."""
+        self.assertTrue(str(base_bp._read_sap_bp_txt.__doc__).startswith("Lê TXT"))
+        docs = [str(getattr(obj, "__doc__", "") or "") for obj in vars(base_bp).values() if callable(obj)]
+        for doc in docs:
+            self.assertNotRegex(doc, "Ã|Â|â€")
+
 
 class TestBaseBpFiles(unittest.TestCase):
     def setUp(self):

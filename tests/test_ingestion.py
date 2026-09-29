@@ -297,19 +297,55 @@ class TestMergeIntoBase(unittest.TestCase):
         self.assertEqual((added, updated), (1, 0))
         self.assertEqual(pq.read_table(self.base).num_rows, 3)
 
-    def test_overwrite_upserts_by_hash(self):
-        """Com overwrite, hashes coincidentes sao substituidos e os novos adicionados."""
+    def test_overwrite_upserts_by_hash_preserving_ids(self):
+        """Com overwrite, hashes coincidentes sao substituidos mantendo o id da base; novos seguem max(id)+1."""
         ingestion._merge_into_base(_normalized_table(2), overwrite=False)
+        before = dict(zip(*pq.read_table(self.base).select(["record_hash", "id"]).to_pydict().values()))
         added, updated = ingestion._merge_into_base(_normalized_table(3, start_id=50), overwrite=True)
         self.assertEqual((added, updated), (1, 2))
-        ids = sorted(pq.read_table(self.base).column("id").to_pylist())
-        self.assertEqual(ids, ["50", "51", "52"])
+        after = pq.read_table(self.base).to_pandas()
+        self.assertEqual(sorted(after["id"].tolist()), ["1", "2", "3"])
+        for record_hash, old_id in before.items():
+            self.assertEqual(after.loc[after["record_hash"] == record_hash, "id"].tolist(), [old_id])
+
+    def test_insert_only_continues_ids_after_max(self):
+        """Extracao nova com ids reiniciados em 1 recebe ids a partir de max(id)+1 da base (sem colisao)."""
+        ingestion._merge_into_base(_normalized_table(2), overwrite=False)
+        ingestion._merge_into_base(_normalized_table(4, start_id=1), overwrite=False)
+        ids = pq.read_table(self.base).column("id").to_pylist()
+        self.assertEqual(ids, ["1", "2", "3", "4"])
+
+    def test_creates_base_reassigns_ids_from_one(self):
+        """Base inexistente: ids provisorios da tabela sao substituidos por 1..n."""
+        ingestion._merge_into_base(_normalized_table(2, start_id=70), overwrite=False)
+        self.assertEqual(pq.read_table(self.base).column("id").to_pylist(), ["1", "2"])
 
     def test_existing_base_without_record_hash_raises(self):
         """Base antiga sem record_hash levanta KeyError."""
         pq.write_table(pa.table({"id": ["1"]}), self.base)
         with self.assertRaises(KeyError):
             ingestion._merge_into_base(_normalized_table(1), overwrite=False)
+
+
+class TestAssignStableIds(unittest.TestCase):
+    def test_repeated_hash_pairs_by_occurrence(self):
+        """Hash repetido: k-esima ocorrencia herda o k-esimo id da base; excedente recebe id novo."""
+        existing = pa.table({"id": ["7", "3", "x"], "record_hash": ["h1", "h1", "h2"]})
+        new = pa.table({"id": ["1", "2", "3", "4"], "record_hash": ["h1", "h2", "h1", "h1"]})
+        out = ingestion._assign_stable_ids(new, existing)
+        # "x" nao e numerico: h2 nao herda id; max numerico da base = 7
+        self.assertEqual(out.column("id").to_pylist(), ["7", "8", "3", "9"])
+        self.assertEqual(out.column("record_hash").to_pylist(), ["h1", "h2", "h1", "h1"])
+
+    def test_without_base_starts_at_one(self):
+        """Sem base, ids sao 1..n na ordem das linhas."""
+        new = pa.table({"id": ["9", "9"], "record_hash": ["a", "b"]})
+        self.assertEqual(ingestion._assign_stable_ids(new, None).column("id").to_pylist(), ["1", "2"])
+
+    def test_missing_id_column_raises(self):
+        """Tabela sem coluna id levanta KeyError."""
+        with self.assertRaises(KeyError):
+            ingestion._assign_stable_ids(pa.table({"record_hash": ["a"]}), None)
 
 
 class TestInteractiveModes(unittest.TestCase):
@@ -433,12 +469,8 @@ class TestInteractiveModes(unittest.TestCase):
             ingestion._run_import_parquet_mode(overwrite=True)
         merge_mock.assert_not_called()
 
-    @unittest.expectedFailure
     def test_import_parquet_mode_consolidates(self):
-        """Bug pre-existente: _run_import_parquet_mode chama _output_schema(), que nao existe (NameError).
-
-        Mantido como expectedFailure para sinalizar (unexpected success) quando o bug for corrigido.
-        """
+        """Parquet ja normalizado (com record_hash) e convertido para _OUTPUT_SCHEMA e consolidado."""
         src = self.tmp / "sap_fbl1n_2026.parquet"
         pq.write_table(_normalized_table(1), src)
         with (
@@ -449,6 +481,42 @@ class TestInteractiveModes(unittest.TestCase):
         ):
             ingestion._run_import_parquet_mode(overwrite=False)
         merge_mock.assert_called_once()
+        table, overwrite = merge_mock.call_args.args
+        self.assertEqual(table.schema, ingestion._OUTPUT_SCHEMA)
+        self.assertFalse(overwrite)
+
+    def test_import_parquet_mode_creates_project_dirs(self):
+        """Modo --import-parquet cria os mesmos diretorios do modo padrao (nao chama sem argumentos)."""
+        with patch("builtins.print"):
+            ingestion._run_import_parquet_mode(overwrite=False)
+        ensure_mock = ingestion.ensure_project_dirs
+        assert isinstance(ensure_mock, MagicMock)
+        self.assertEqual(
+            ensure_mock.call_args.args,
+            (
+                ingestion.MODEL_ARTIFACTS_DIR,
+                ingestion.LOG_DIR,
+                ingestion.INPUT_DIR,
+                ingestion.PROCESSED_DIR,
+                ingestion.OUTPUT_DIR,
+                ingestion.ANALYZE_DIR,
+                ingestion.TESTS_DIR,
+            ),
+        )
+
+    def test_import_parquet_mode_raw_sap_layout(self):
+        """Parquet no layout bruto SAP (sem record_hash) e normalizado e consolidado na base real."""
+        src = self.tmp / "sap_fbl1n_2026.parquet"
+        pq.write_table(pa.Table.from_pandas(_sap_raw_frame(2), preserve_index=False), src)
+        base = self.tmp / "base_pagamentos_raw.parquet"
+        with (
+            patch.object(ingestion, "RAW_PAYMENTS_PATH", base),
+            patch.object(ingestion, "_select_file_by_index", return_value=src),
+            patch("builtins.input", return_value="y"),
+            patch("builtins.print"),
+        ):
+            ingestion._run_import_parquet_mode(overwrite=False)
+        self.assertEqual(pq.read_table(base).column("id").to_pylist(), ["1", "2"])
 
     def test_cleanup_residual_tmp_spool_files(self):
         """Remove residuos de spool conhecidos; falha de unlink e registrada em WARNING."""

@@ -1,6 +1,6 @@
 # doc_base_users.md
 
-Última versão em: 28/09/2026
+Última versão em: 29/09/2026
 
 ## 1. Identificação
 
@@ -57,6 +57,7 @@ input/users/*.xls(x) -> base_users.py -> input/processed/base_users.parquet (BAS
 
 - Se o parquet não existir, é criado na primeira execução.
 - Append lógico dos dados selecionados.
+- Antes da deduplicação, `_normalize_dedup_keys` uniformiza os tipos das chaves (texto em `string`; `valid_until` em datetime normalizado à meia-noite), pois a base relida do parquet traz `valid_until` como data (date64) e a planilha nova como Timestamp; sem isso, reimportar a mesma planilha duplicava linhas.
 - Remoção de duplicidade integral por todos os campos da base:
   - userid, area_depto, segmento, funcao, valid_until
 - Ordenação final crescente por:
@@ -71,7 +72,7 @@ input/users/*.xls(x) -> base_users.py -> input/processed/base_users.parquet (BAS
 
 - Quando acionado, não há seleção por índice e não ocorre append de novos arquivos.
 - O processamento atua apenas sobre a base existente (input/processed/base_users.parquet).
-- Remove duplicidades integrais por todos os campos.
+- Remove duplicidades integrais por todos os campos (após a mesma uniformização de tipos das chaves).
 - Em seguida, remove versões históricas onde os campos de negócio são idênticos.
 - Chave de squash: userid, area_depto, segmento, funcao.
 - Para cada chave, mantém apenas a linha com valid_until mais recente.
@@ -93,9 +94,9 @@ Cada etapa registra print e log_execution_event em pipeline_log.jsonl (6 etapas 
 
 ## 8. Testes relacionados
 
-- tests/test_base_users.py (20 testes)
+- tests/test_base_users.py (22 testes)
   - extração de data do nome do arquivo
   - truncamento de área/departamento
   - transformação de Excel
-  - deduplicação e ordenação
+  - deduplicação e ordenação (inclusive contra a base relida do parquet)
   - schema de escrita parquet

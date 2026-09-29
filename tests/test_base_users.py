@@ -196,13 +196,11 @@ class TestFilesystemHelpers(unittest.TestCase):
         self.assertEqual(meta.row_group(0).column(0).compression, "SNAPPY")
         self.assertEqual(pq.read_table(path).schema.names, ["userid", "area_depto", "segmento", "funcao", "valid_until"])
 
-    @unittest.expectedFailure
     def test_merge_deduplicates_against_reloaded_base(self):
-        """Bug pre-existente: reimportar a mesma planilha duplica linhas.
+        """Reimportar a mesma planilha nao duplica linhas.
 
-        A base relida do parquet traz valid_until como datetime.date (date64) e o incoming como
-        Timestamp; drop_duplicates nao os considera iguais. Mantido como expectedFailure para
-        sinalizar (unexpected success) quando o bug for corrigido em base_users.py.
+        A base relida do parquet traz valid_until como datetime.date (date64) e categorias; o
+        incoming traz Timestamp. As chaves sao uniformizadas antes do drop_duplicates.
         """
         path = self.tmp / "processed" / "base_users.parquet"
         jan = _users_frame("2026-01-31", [("u1", "A", "S", "F"), ("u2", "B", "S", "F")])
@@ -210,6 +208,36 @@ class TestFilesystemHelpers(unittest.TestCase):
         base_users._write_parquet_snappy(path, combined)
         combined, inserted, _squashed = base_users._merge_deduplicate_and_sort(path, jan)
         self.assertEqual((inserted, len(combined)), (0, 2))
+
+    def test_normalize_dedup_keys_unifies_date_and_timestamp(self):
+        """datetime.date (relido do parquet) e Timestamp com hora viram o mesmo datetime64 normalizado."""
+        mixed = pd.DataFrame(
+            {
+                "userid": pd.Series(["u1", "u1"], dtype="category"),
+                "area_depto": ["A", "A"],
+                "segmento": ["S", "S"],
+                "funcao": ["F", "F"],
+                "valid_until": [datetime(2026, 1, 31).date(), pd.Timestamp("2026-01-31 10:30")],
+            }
+        )
+        out = base_users._normalize_dedup_keys(mixed)
+        self.assertEqual(str(out["valid_until"].dtype), "datetime64[ns]")
+        self.assertEqual(str(out["userid"].dtype), "string")
+        self.assertEqual(len(out.drop_duplicates()), 1)
+
+    def test_squash_existing_base_removes_mixed_type_duplicates(self):
+        """Modo --squash reconhece duplicado integral mesmo com valid_until em tipos distintos."""
+        base = pd.DataFrame(
+            {
+                "userid": ["u1", "u1"],
+                "area_depto": ["A", "A"],
+                "segmento": ["S", "S"],
+                "funcao": ["F", "F"],
+                "valid_until": [datetime(2026, 1, 31).date(), pd.Timestamp("2026-01-31")],
+            }
+        )
+        clean, removed_full, removed_squash = base_users._squash_existing_base(base)
+        self.assertEqual((removed_full, removed_squash, len(clean)), (1, 0, 1))
 
 
 class TestMain(unittest.TestCase):

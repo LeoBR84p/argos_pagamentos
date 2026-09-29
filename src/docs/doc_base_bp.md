@@ -1,6 +1,6 @@
 # doc_base_bp.md
 
-Última versão em: 28/09/2026
+Última versão em: 29/09/2026
 
 ## 1. Identificação
 
@@ -78,4 +78,4 @@ Não usa src/config.py. CLI e constantes do módulo:
 
 | Arquivo de teste | Número de testes | Cobertura principal |
 | --- | --- | --- |
-| tests/test_base_bp.py | 30 | normalização de destino, construção incremental, intervalos ótimos, batches, leitura do TXT SAP, merge de campos faltantes, modo `--updatesap` com SAP simulado |
+| tests/test_base_bp.py | 31 | normalização de destino, construção incremental, intervalos ótimos, batches, leitura do TXT SAP, merge de campos faltantes, modo `--updatesap` com SAP simulado, docstrings sem mojibake |

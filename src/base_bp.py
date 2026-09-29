@@ -440,7 +440,7 @@ def _export_result_to_txt(session: Any, output_txt: Path) -> bool:
 
 
 def _read_sap_bp_txt(path: Path) -> pd.DataFrame:
-    """LÃª TXT exportado do SAP BP e retorna DataFrame tipado com colunas relevantes."""
+    """Lê TXT exportado do SAP BP e retorna DataFrame tipado com colunas relevantes."""
     cols = ["nome", "nome2", "termo", "cpf_cnpj", "ctpn", "destino"]
     encodings_to_try = ["utf-8", "utf-8-sig", "cp1252", "latin-1", "utf-16"]
     last_exc: Exception | None = None

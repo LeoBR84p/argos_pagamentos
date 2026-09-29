@@ -601,7 +601,10 @@ def _merge_into_base(new_table: pa.Table, overwrite: bool) -> tuple[int, int]:
 
     Sem a flag `overwrite`, apenas registros com `record_hash` ausente na base são inseridos.
     Com `overwrite`, registros com hash coincidente são substituídos (upsert) e novos são
-    adicionados. A escrita final é atômica via rename de arquivo temporário.
+    adicionados. O `id` recebido em `new_table` é descartado e reatribuído por
+    `_assign_stable_ids`: registros substituídos preservam o `id` da base e registros novos
+    continuam a partir de `max(id) + 1`, mantendo junções por `id` com saídas anteriores.
+    A escrita final é atômica via rename de arquivo temporário.
 
     Args:
         new_table: Tabela PyArrow com schema completo, incluindo coluna `record_hash`.
@@ -617,6 +620,7 @@ def _merge_into_base(new_table: pa.Table, overwrite: bool) -> tuple[int, int]:
     base_path = RAW_PAYMENTS_PATH
 
     if not base_path.exists():
+        new_table = _assign_stable_ids(new_table, None)
         tmp_path = base_path.with_suffix(".tmp.parquet")
         pq.write_table(new_table, tmp_path, compression="zstd", compression_level=15)
         os.replace(tmp_path, base_path)
@@ -638,6 +642,7 @@ def _merge_into_base(new_table: pa.Table, overwrite: bool) -> tuple[int, int]:
         keep_mask = pa.array([h not in new_hash_set for h in existing.column("record_hash").to_pylist()])
         existing_filtered = existing.filter(keep_mask)
         updated_count = existing.num_rows - existing_filtered.num_rows
+        new_table = _assign_stable_ids(new_table, existing)
         combined = pa.concat_tables([existing_filtered, new_table.cast(existing.schema, safe=False)])
         added_count = len(new_hash_list) - updated_count
     else:
@@ -647,12 +652,87 @@ def _merge_into_base(new_table: pa.Table, overwrite: bool) -> tuple[int, int]:
         updated_count = 0
         if added_count == 0:
             return 0, 0
+        new_filtered = _assign_stable_ids(new_filtered, existing)
         combined = pa.concat_tables([existing, new_filtered.cast(existing.schema, safe=False)])
 
     tmp_path = base_path.with_suffix(".tmp.parquet")
     pq.write_table(combined, tmp_path, compression="zstd", compression_level=15)
     os.replace(tmp_path, base_path)
     return added_count, updated_count
+
+
+def _assign_stable_ids(new_table: pa.Table, existing: pa.Table | None) -> pa.Table:
+    """Reatribui a coluna `id` de `new_table` para que seja única e estável na base consolidada.
+
+    Cada linha nova é pareada com a base por (`record_hash`, ordem de ocorrência do hash):
+    a k-ésima linha de um hash em `new_table` recebe o `id` da k-ésima linha com o mesmo
+    hash em `existing` (preservação do `id` no upsert, inclusive quando a base já contém
+    hashes repetidos). Linhas sem par recebem ids sequenciais a partir de `max(id) + 1`
+    da base (ou de 1 quando não há base ou nenhum `id` numérico). Ids não numéricos na base
+    são ignorados no cálculo do máximo e não são reaproveitados.
+
+    Args:
+        new_table: Tabela a consolidar, com colunas `id` e `record_hash`.
+        existing: Base consolidada atual (com `id` e `record_hash`) ou None quando a base
+            ainda não existe.
+
+    Returns:
+        `new_table` com a coluna `id` substituída por strings de inteiros, na mesma ordem
+        de linhas.
+
+    Raises:
+        KeyError: Se `id` ou `record_hash` estiverem ausentes em `new_table` ou `existing`.
+    """
+    id_idx = new_table.schema.get_field_index("id")
+    if id_idx < 0:
+        raise KeyError("Tabela de entrada não possui coluna 'id'.")
+    new_keys = pd.DataFrame({"record_hash": new_table.column("record_hash").to_pandas()})
+    new_keys["occ"] = new_keys.groupby("record_hash", sort=False, dropna=False).cumcount()
+    if existing is None:
+        existing_keys = pd.DataFrame({"record_hash": pd.Series(dtype="string"), "id": pd.Series(dtype="float64")})
+    else:
+        existing_keys = pd.DataFrame(
+            {
+                "record_hash": existing.column("record_hash").to_pandas(),
+                "id": pd.to_numeric(existing.column("id").to_pandas(), errors="coerce"),
+            }
+        )
+    existing_keys["occ"] = existing_keys.groupby("record_hash", sort=False, dropna=False).cumcount()
+    next_id = int(existing_keys["id"].max()) + 1 if existing_keys["id"].notna().any() else 1
+
+    # merge left preserva a ordem de new_keys; (record_hash, occ) é único em existing_keys
+    matched = new_keys.merge(existing_keys, on=["record_hash", "occ"], how="left")
+    missing = matched["id"].isna()
+    matched.loc[missing, "id"] = range(next_id, next_id + int(missing.sum()))
+    ids = pa.array(matched["id"].astype("int64").astype(str).tolist(), type=pa.string())
+    return new_table.set_column(id_idx, pa.field("id", pa.string()), ids)
+
+
+def _cast_to_output_schema(table: pa.Table) -> pa.Table:
+    """Converte tabela lida de parquet para `_OUTPUT_SCHEMA`, recodificando dicionários perdidos.
+
+    O Parquet só preserva dictionary encoding de colunas textuais: `natureza`
+    (`dictionary<int32, int8>`) volta como `int8` puro, e `Table.cast` não converte valor
+    simples em dicionário (`ArrowNotImplementedError`). Colunas cujo tipo alvo é dicionário
+    e que chegam sem dicionário são convertidas para o tipo de valor e reencodadas antes
+    do cast final. As colunas são selecionadas e ordenadas conforme `_OUTPUT_SCHEMA`.
+
+    Args:
+        table: Tabela com todas as colunas de `_OUTPUT_SCHEMA` (colunas extras são ignoradas).
+
+    Returns:
+        Tabela com schema exatamente igual a `_OUTPUT_SCHEMA`.
+
+    Raises:
+        KeyError: Se alguma coluna de `_OUTPUT_SCHEMA` estiver ausente em `table`.
+    """
+    columns = []
+    for field in _OUTPUT_SCHEMA:
+        column = table.column(field.name)
+        if pa.types.is_dictionary(field.type) and not pa.types.is_dictionary(column.type):
+            column = column.cast(field.type.value_type, safe=False).dictionary_encode()
+        columns.append(column.cast(field.type, safe=False))
+    return pa.Table.from_arrays(columns, schema=_OUTPUT_SCHEMA)
 
 
 def _run_import_parquet_mode(overwrite: bool) -> None:
@@ -667,7 +747,7 @@ def _run_import_parquet_mode(overwrite: bool) -> None:
         overwrite: Repassado para `_merge_into_base`; quando True, realiza upsert por
             `record_hash` em vez de apenas inserir registros novos.
     """
-    ensure_project_dirs()
+    ensure_project_dirs(MODEL_ARTIFACTS_DIR, LOG_DIR, INPUT_DIR, PROCESSED_DIR, OUTPUT_DIR, ANALYZE_DIR, TESTS_DIR)
     etl_dir = Path(ETL_PATH)
     parquet_files = sorted(
         p for p in etl_dir.glob("sap_fbl1n_*.parquet")
@@ -692,28 +772,21 @@ def _run_import_parquet_mode(overwrite: bool) -> None:
 
     # se record_hash já existe, usa diretamente; caso contrário, reconstrói via normalize
     if "record_hash" in existing_tbl.schema.names:
-        table = existing_tbl.cast(_output_schema(), safe=False)
+        table = _cast_to_output_schema(existing_tbl)
     else:
         df = existing_tbl.to_pandas()
-        # determina start_id a partir da base existente para evitar colisão de id
-        if RAW_PAYMENTS_PATH.exists():
-            base_ids = pd.to_numeric(
-                pq.read_table(RAW_PAYMENTS_PATH, columns=["id"]).column("id").to_pandas(),
-                errors="coerce",
-            )
-            start_id = int(base_ids.max()) + 1 if base_ids.notna().any() else 1
-        else:
-            start_id = 1
+        # ids provisórios: os definitivos (estáveis e únicos na base) são atribuídos por _merge_into_base
+        start_id = 1
         # verifica se já está no formato normalizado (tem coluna 'id' com sequencial)
         if "id" in df.columns and all(c in df.columns for c in COL_MAP.values()):
             df["data_lancto"] = pd.to_datetime(df["data_lancto"])
             df["record_hash"] = _build_record_hash(df)
             df["id"] = pd.Series(range(start_id, start_id + len(df)), dtype="int64").astype("string")
-            table = pa.Table.from_pandas(df, schema=_output_schema(), preserve_index=False)
+            table = pa.Table.from_pandas(df, schema=_OUTPUT_SCHEMA, preserve_index=False)
         else:
             # parquet no formato bruto SAP (colunas em português)
             normalized_df = _normalize_and_type_df(df, src_parquet.name, start_id=start_id)
-            table = pa.Table.from_pandas(normalized_df, schema=_output_schema(), preserve_index=False)
+            table = pa.Table.from_pandas(normalized_df, schema=_OUTPUT_SCHEMA, preserve_index=False)
 
     added, updated = _merge_into_base(table, overwrite)
     print(f"Importação concluída: adicionados={added:,} | atualizados={updated:,}")
