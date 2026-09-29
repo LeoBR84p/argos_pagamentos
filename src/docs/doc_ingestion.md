@@ -38,14 +38,14 @@ Execução manual, fora do `full` de src/run_pipeline.py. Dependências: sessão
 | `input/sap_fbl1n_<DATA_DE>_<DATA_ATE>.xlsx` | exportação do SAP (ETL_PATH = INPUT_DIR) |
 | `input/sap_fbl1n_<DATA_DE>_<DATA_ATE>.parquet` | extração normalizada e tipada (zstd nível 15) |
 | `input/<nome>_skipped.xlsx` | linhas ignoradas na leitura de spool textual (cabeçalho, separador, segmentos diferentes de 23) |
-| input/base_pagamentos_raw.parquet | base consolidada (zstd nível 15), escrita atômica via `.tmp.parquet` + `os.replace` |
+| input/base_pagamentos_raw.parquet | base consolidada (zstd nível 15), escrita atômica via `.tmp.parquet` + `os.replace`; metadata do schema `record_hash_version` = `RECORD_HASH_VERSION` (2) |
 
 ### 5.1 Mapeamento de campos e schema
 
 | Campo SAP | Campo final | Tipo Arrow |
 | --- | --- | --- |
 | (gerado) | id | string (inteiro único e estável na base consolidada) |
-| (gerado) | record_hash | string (SHA-256) |
+| (gerado) | record_hash | string (SHA-256, chave v2; ver 6.4) |
 | Empr | emp | `dictionary<string>` |
 | Nº doc. | no_doc | string |
 | Ti | tipo_doc | `dictionary<string>` |
@@ -84,24 +84,45 @@ Oito etapas monitoradas com `tqdm` e registradas via `helpers.log_pipeline_step`
 5. **executar relatório**.
 6. **exportar arquivo** (XLSX em ETL_PATH).
 7. **converter parquet**: lê XLSX real (assinatura ZIP) ou spool textual `|` (streaming; exige 23 segmentos por linha), normaliza e grava o parquet da extração. `mont_mi` é lido no formato BR e o sinal `-` à direita vira `natureza = 1`.
-8. **consolidar base**: `_merge_into_base` usa `record_hash` = SHA-256 de `emp|no_doc|ano(data_lancto)|doc_comp`. Sem `--overwrite`, insere só hashes ausentes; com `--overwrite`, substitui os coincidentes (upsert). Base sem `record_hash` -> `KeyError`.
+8. **consolidar base**: `_merge_into_base` usa `record_hash` (chave v2, ver 6.4) como chave. Sem `--overwrite`, insere só hashes ausentes; com `--overwrite`, substitui os coincidentes (upsert). Base sem a metadata `record_hash_version` igual a `RECORD_HASH_VERSION` -> `ValueError` com instrução de migração (6.5); base sem coluna `record_hash` -> `KeyError`. Toda escrita da base passa por `_write_base_atomically`, que grava a metadata de versão.
    O `id` da extração (provisório, de 1 a n) é reatribuído por `_assign_stable_ids`: cada linha é pareada com a base por (`record_hash`, ordem de ocorrência do hash); linhas pareadas (upsert) herdam o `id` existente e as demais recebem ids a partir de `max(id) + 1` (ou 1 sem base). Assim o `id` não colide entre extrações e junções por `id` (ex.: analyze_ia.py com RAW_PAYMENTS_PATH) continuam válidas.
 
 Ao final imprime registros extraídos, adicionados, atualizados e duplicatas ignoradas. Arquivos residuais de spool de teste são removidos em qualquer modo (`finally`).
 
 ### 6.2 Modo `--import-parquet [--overwrite]`
 
-Cria os mesmos diretórios do modo padrão (`ensure_project_dirs`), seleciona interativamente um `sap_fbl1n_*.parquet` de ETL_PATH, pede confirmação e consolida na base. Com `record_hash`, a tabela é convertida para `_OUTPUT_SCHEMA` por `_cast_to_output_schema` (reencoda como dicionário colunas que o Parquet devolve sem dicionário, como `natureza` em int8). Sem `record_hash`, recalcula o hash (ou normaliza o layout bruto SAP). Os ids definitivos são atribuídos por `_merge_into_base`.
+Cria os mesmos diretórios do modo padrão (`ensure_project_dirs`), seleciona interativamente um `sap_fbl1n_*.parquet` de ETL_PATH, pede confirmação e consolida na base. O `record_hash` é sempre recalculado com a chave atual, mesmo que o parquet já traga a coluna (extrações antigas têm hash v1). Parquet já normalizado (todas as colunas finais de `COL_MAP`) passa por `_rehash_normalized_table`: descarta `id`/`record_hash`, calcula o hash convertendo para pandas só as colunas da chave, atribui ids provisórios 1..n e converte para `_OUTPUT_SCHEMA` por `_cast_to_output_schema` (reencoda como dicionário colunas que o Parquet devolve sem dicionário, como `natureza` em int8). Parquet no layout bruto SAP é normalizado por `_normalize_and_type_df`. Os ids definitivos são atribuídos por `_merge_into_base`.
 
 ### 6.3 Modo `--fix`
 
 Seleciona um XLSX corrigido e um parquet de destino em ETL_PATH, exige 23 colunas no XLSX, pede confirmação e faz append (ids continuam do maior existente); cria o parquet se não existir.
 
+### 6.4 Chave do `record_hash` (versão 2)
+
+`_build_record_hash` calcula SHA-256 de `emp|no_doc|ano(data_lancto)|doc_comp|destino|no_conta|mont_mi|natureza|txt_atribuicao`, com normalização estável:
+
+- textos e categorias com `strip`; nulo -> "";
+- ano como inteiro; `data_lancto` nula -> "";
+- `mont_mi` com duas casas fixas (`f"{v:.2f}"`; 100.0 e 100.00001 -> `100.00`); NaN -> "";
+- `natureza` como inteiro 0/1; nulo -> "".
+
+O hash é calculado em `_normalize_and_type_df`, portanto os `sap_fbl1n_*.parquet` do modo padrão e do `--fix` já saem com a chave v2. A v1 (`emp|no_doc|ano|doc_comp`) fazia partidas distintas de um mesmo documento colidirem.
+
+Partidas idênticas em todos os campos da chave continuam com o mesmo hash. Nesse caso: numa base nova ou hash novo, todas as ocorrências entram (cada uma com `id` próprio); em reimportação sem `--overwrite` são todas descartadas por já existir o hash; com `--overwrite` todas as linhas antigas do hash são substituídas pelas novas e `_assign_stable_ids` pareia os `id` pela ordem de ocorrência (ocorrências excedentes recebem ids novos).
+
+### 6.5 Migração de base gerada com a chave v1
+
+1. Renomear (backup) ou remover `input/base_pagamentos_raw.parquet`.
+2. Executar `python src/ingestion.py --import-parquet` uma vez para cada `input/sap_fbl1n_*.parquet`, selecionando um arquivo por execução (o hash é recalculado na importação).
+3. Conferir o total de linhas da nova base contra a soma das extrações.
+
+Os `id` da base recriada são renumerados a partir de 1 na ordem de importação; saídas anteriores que fazem junção por `id` com RAW_PAYMENTS_PATH devem ser regeneradas [VERIFICAR COM AUTOR].
+
 ## 7. Parâmetros relevantes
 
 - `VARIANTE`, `DATA_DE`, `DATA_ATE` (config.py; ver doc_config_periodos.md).
 - `ETL_PATH`, `RAW_PAYMENTS_PATH`, `TESTS_DIR` e demais diretórios criados por `ensure_project_dirs` (paths.py).
-- Constantes: `EXPECTED_PIPE_SEGMENTS = 23`, `MAX_TRACKED_LINE_SAMPLES = 20`, esperas SAP `_SAP_SLEEP_*` (0,3 s a 5 s).
+- Constantes: `RECORD_HASH_VERSION = 2`, `EXPECTED_PIPE_SEGMENTS = 23`, `MAX_TRACKED_LINE_SAMPLES = 20`, esperas SAP `_SAP_SLEEP_*` (0,3 s a 5 s).
 
 ## 8. Padrão de serialização e compressão
 
@@ -112,11 +133,11 @@ Seleciona um XLSX corrigido e um parquet de destino em ETL_PATH, exige 23 coluna
 
 - A base de pagamentos grava `mont_mi` em valor absoluto; o sinal é aplicado por features.py a partir de `natureza`.
 - O `id` do parquet da extração (`sap_fbl1n_*.parquet`) começa em 1 a cada extração; só o `id` da base consolidada é único e estável. O modo `--fix` numera a partir do maior `id` do parquet de destino escolhido.
-- Risco conhecido de colisão de `record_hash`: a chave `emp|no_doc|ano|doc_comp` não distingue partidas distintas de um mesmo documento (ex.: linhas com mesmo documento e compensação mas `no_conta`, `mont_mi` ou `txt_*` diferentes). Na base, linhas repetidas de um mesmo hash entram juntas quando o hash é novo, mas em reimportações sem `--overwrite` são descartadas e com `--overwrite` substituem todas as linhas antigas do hash [VERIFICAR COM AUTOR: ampliar a chave exige recriar a base consolidada].
+- Partidas idênticas em todos os campos da chave v2 compartilham o `record_hash` (comportamento em 6.4).
 - Execução restrita a Windows com SAP GUI (import de `win32com` no topo do módulo).
 
 ## 10. Testes relacionados
 
 | Arquivo de teste | Número de testes | Cobertura principal |
 | --- | --- | --- |
-| tests/test_ingestion.py | 38 | parser de spool textual, normalização e tipagem, montante e natureza, record_hash, consolidação com e sem overwrite, ids estáveis (`_assign_stable_ids`), execução principal com SAP GUI simulado, modos `--fix` e `--import-parquet` (diretórios, conversão de schema, layout bruto SAP) |
+| tests/test_ingestion.py | 44 | parser de spool textual, normalização e tipagem, montante e natureza, record_hash v2 (chave, distinção de partidas, estabilidade), metadata de versão e erro de base legada, recálculo de hash no `--import-parquet`, consolidação com e sem overwrite, ids estáveis (`_assign_stable_ids`), execução principal com SAP GUI simulado, modos `--fix` e `--import-parquet` (diretórios, conversão de schema, layout bruto SAP) |

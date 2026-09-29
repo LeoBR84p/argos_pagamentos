@@ -3,6 +3,7 @@
 win32com e substituido por modulo fake em sys.modules antes do import (o pacote so existe no Windows);
 as chamadas ao SAP sao feitas contra MagicMock e time.sleep e anulado.
 """
+import hashlib
 import sys
 import tempfile
 import types
@@ -81,21 +82,71 @@ class TestParsingHelpers(unittest.TestCase):
         self.assertEqual(nat.tolist(), [1, 0, 0, 0])
         self.assertEqual(list(nat.cat.categories), [0, 1])
 
+    @staticmethod
+    def _hash_frame(n: int = 1, **overrides: object) -> pd.DataFrame:
+        """DataFrame minimo com as colunas da chave de record_hash (partida base repetida n vezes)."""
+        base = {
+            "emp": ["BNDE"] * n,
+            "no_doc": ["100"] * n,
+            "data_lancto": pd.to_datetime(["2024-03-05"] * n),
+            "doc_comp": ["200"] * n,
+            "destino": ["5000"] * n,
+            "no_conta": ["2110"] * n,
+            "mont_mi": [100.0] * n,
+            "natureza": pd.Categorical([1] * n, categories=[0, 1]),
+            "txt_atribuicao": ["ATR"] * n,
+        }
+        base.update(overrides)
+        return pd.DataFrame(base)
+
     def test_build_record_hash_is_deterministic_and_uses_year(self):
-        """Hash depende de (emp, no_doc, ano, doc_comp): mesmo ano -> mesmo hash; doc_comp nulo = ''."""
-        df = pd.DataFrame(
-            {
-                "emp": ["A", "A", "A"],
-                "no_doc": ["1", "1", "1"],
-                "data_lancto": pd.to_datetime(["2024-01-01", "2024-12-31", "2025-01-01"]),
-                "doc_comp": [None, "", None],
-            }
-        )
+        """Mesmo ano -> mesmo hash; ano diferente -> hash diferente; 64 hex; nome record_hash."""
+        df = self._hash_frame(3, data_lancto=pd.to_datetime(["2024-01-01", "2024-12-31", "2025-01-01"]))
         h = ingestion._build_record_hash(df)
         self.assertEqual(h.iloc[0], h.iloc[1])
         self.assertNotEqual(h.iloc[0], h.iloc[2])
         self.assertEqual(len(h.iloc[0]), 64)
         self.assertEqual(h.name, "record_hash")
+
+    def test_build_record_hash_matches_documented_key(self):
+        """Hash = SHA-256 de emp|no_doc|ano|doc_comp|destino|no_conta|mont_mi(2 casas)|natureza|txt_atribuicao."""
+        h = ingestion._build_record_hash(self._hash_frame(1))
+        expected = hashlib.sha256("BNDE|100|2024|200|5000|2110|100.00|1|ATR".encode("utf-8")).hexdigest()
+        self.assertEqual(h.iloc[0], expected)
+
+    def test_build_record_hash_distinguishes_partidas_of_same_document(self):
+        """Partidas do mesmo documento que diferem em destino/no_conta/mont_mi/natureza/txt_atribuicao nao colidem."""
+        variants = {
+            "destino": ["5000", "5001"],
+            "no_conta": ["2110", "2111"],
+            "mont_mi": [100.0, 100.01],
+            "natureza": pd.Categorical([1, 0], categories=[0, 1]),
+            "txt_atribuicao": ["ATR", "OUTRA"],
+        }
+        for col, values in variants.items():
+            with self.subTest(coluna=col):
+                h = ingestion._build_record_hash(self._hash_frame(2, **{col: values}))
+                self.assertNotEqual(h.iloc[0], h.iloc[1])
+
+    def test_build_record_hash_is_stable_across_representations(self):
+        """Strip, nulo = '', mont_mi arredondado a 2 casas e natureza int/categoria geram o mesmo hash."""
+        reference = self._hash_frame(1)
+        variant = self._hash_frame(
+            1,
+            emp=[" BNDE "],
+            destino=pd.Categorical(["5000 "]),
+            mont_mi=[100.00001],
+            natureza=pd.Series([1], dtype="int8"),
+            data_lancto=pd.Series([datetime(2024, 3, 5).date()], dtype="object"),
+        )
+        self.assertEqual(
+            ingestion._build_record_hash(reference).iloc[0], ingestion._build_record_hash(variant).iloc[0]
+        )
+        nulls = self._hash_frame(1, doc_comp=[None], txt_atribuicao=[pd.NA], mont_mi=[float("nan")])
+        nulls["natureza"] = pd.Series([pd.NA], dtype="Int64")
+        nulls["data_lancto"] = pd.Series([pd.NaT])
+        expected = hashlib.sha256("BNDE|100|||5000|2110|||".encode("utf-8"))
+        self.assertEqual(ingestion._build_record_hash(nulls).iloc[0], expected.hexdigest())
 
     def test_normalize_and_type_df(self):
         """Renomeia, faz upper/strip nas categorias, converte datas e cria id sequencial a partir de start_id."""
@@ -321,10 +372,37 @@ class TestMergeIntoBase(unittest.TestCase):
         self.assertEqual(pq.read_table(self.base).column("id").to_pylist(), ["1", "2"])
 
     def test_existing_base_without_record_hash_raises(self):
-        """Base antiga sem record_hash levanta KeyError."""
-        pq.write_table(pa.table({"id": ["1"]}), self.base)
+        """Base com metadata da versao atual mas sem record_hash levanta KeyError."""
+        meta = {b"record_hash_version": str(ingestion.RECORD_HASH_VERSION).encode("ascii")}
+        pq.write_table(pa.table({"id": ["1"]}).replace_schema_metadata(meta), self.base)
         with self.assertRaises(KeyError):
             ingestion._merge_into_base(_normalized_table(1), overwrite=False)
+
+    def test_written_base_records_hash_version_metadata(self):
+        """Criacao, insercao e upsert gravam record_hash_version na metadata e preservam a metadata pandas."""
+        expected = str(ingestion.RECORD_HASH_VERSION).encode("ascii")
+        ingestion._merge_into_base(_normalized_table(2), overwrite=False)
+        self.assertEqual(pq.read_schema(self.base).metadata[b"record_hash_version"], expected)
+        ingestion._merge_into_base(_normalized_table(3), overwrite=False)
+        self.assertEqual(pq.read_schema(self.base).metadata[b"record_hash_version"], expected)
+        ingestion._merge_into_base(_normalized_table(3), overwrite=True)
+        metadata = pq.read_schema(self.base).metadata
+        self.assertEqual(metadata[b"record_hash_version"], expected)
+        self.assertIn(b"pandas", metadata)
+
+    def test_base_without_version_metadata_raises_with_migration_instructions(self):
+        """Base legada (sem metadata de versao ou com versao antiga) levanta ValueError e nao e alterada."""
+        legacy = _normalized_table(2)
+        for metadata in (None, {b"record_hash_version": b"1"}):
+            with self.subTest(metadata=metadata):
+                pq.write_table(legacy.replace_schema_metadata(metadata), self.base)
+                with self.assertRaises(ValueError) as ctx:
+                    ingestion._merge_into_base(_normalized_table(3), overwrite=True)
+                message = str(ctx.exception)
+                self.assertIn("base_pagamentos_raw.parquet", message)
+                self.assertIn("python src/ingestion.py --import-parquet", message)
+                self.assertIn("sap_fbl1n_*.parquet", message)
+                self.assertEqual(pq.read_table(self.base).num_rows, 2)
 
 
 class TestAssignStableIds(unittest.TestCase):
@@ -484,6 +562,26 @@ class TestInteractiveModes(unittest.TestCase):
         table, overwrite = merge_mock.call_args.args
         self.assertEqual(table.schema, ingestion._OUTPUT_SCHEMA)
         self.assertFalse(overwrite)
+
+    def test_import_parquet_mode_recomputes_legacy_hash(self):
+        """record_hash antigo (v1) presente no parquet e descartado e recalculado com a chave atual."""
+        normalized = _normalized_table(2)
+        expected_hashes = normalized.column("record_hash").to_pylist()
+        hash_idx = normalized.schema.get_field_index("record_hash")
+        legacy = normalized.set_column(hash_idx, "record_hash", pa.array(["v1", "v1"], type=pa.string()))
+        src = self.tmp / "sap_fbl1n_2026.parquet"
+        pq.write_table(legacy.drop_columns(["id"]), src)
+        with (
+            patch.object(ingestion, "_select_file_by_index", return_value=src),
+            patch("builtins.input", return_value=""),
+            patch("builtins.print"),
+            patch.object(ingestion, "_merge_into_base", return_value=(2, 0)) as merge_mock,
+        ):
+            ingestion._run_import_parquet_mode(overwrite=False)
+        table = merge_mock.call_args.args[0]
+        self.assertEqual(table.schema, ingestion._OUTPUT_SCHEMA)
+        self.assertEqual(table.column("record_hash").to_pylist(), expected_hashes)
+        self.assertEqual(table.column("id").to_pylist(), ["1", "2"])
 
     def test_import_parquet_mode_creates_project_dirs(self):
         """Modo --import-parquet cria os mesmos diretorios do modo padrao (nao chama sem argumentos)."""

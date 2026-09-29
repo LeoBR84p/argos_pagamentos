@@ -77,7 +77,17 @@ Ajuste `VARIANTE`, `DATA_DE` e `DATA_ATE` no `config.py`. A janela do SAP deve e
 python src/ingestion.py
 ```
 
-Extrai a FBL1N, exporta `input/sap_fbl1n_<DATA_DE>_<DATA_ATE>.xlsx`, converte para parquet e consolida em `input/base_pagamentos_raw.parquet`. A chave de controle é o `record_hash` (empresa, documento, ano e documento de compensação): sem flag, só registros novos entram.
+Extrai a FBL1N, exporta `input/sap_fbl1n_<DATA_DE>_<DATA_ATE>.xlsx`, converte para parquet e consolida em `input/base_pagamentos_raw.parquet`. A chave de controle é o `record_hash` v2 (empresa, documento, ano, documento de compensação, destino, conta, montante, natureza e atribuição), que distingue as partidas de um mesmo documento: sem flag, só registros novos entram.
+
+#### Migração de uma base com `record_hash` antigo (v1)
+
+A base consolidada grava a versão do `record_hash` nos metadados; uma base antiga faz a ingestão parar com erro. Para recriá-la:
+
+1. Renomeie (backup) ou remova `input/base_pagamentos_raw.parquet`.
+2. Rode `python src/ingestion.py --import-parquet` uma vez para cada `input/sap_fbl1n_*.parquet`, escolhendo um arquivo por execução.
+3. Confira o total de linhas da base nova contra a soma das extrações.
+
+Os `id` da base recriada mudam: gere de novo tudo o que foi produzido a partir da base antiga (rode o pipeline completo).
 
 | Comando | Para quê |
 | --- | --- |

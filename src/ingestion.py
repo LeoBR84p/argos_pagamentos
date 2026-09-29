@@ -89,6 +89,24 @@ _OUTPUT_SCHEMA: pa.Schema = pa.schema(
 
 _TOTAL_STEPS: int = 8
 
+# Versão da chave de record_hash gravada na metadata do schema da base consolidada.
+# v1: emp|no_doc|ano|doc_comp (colidia entre partidas do mesmo documento).
+# v2: chave de _RECORD_HASH_KEY_COLUMNS. Bases com versão diferente não são mescladas,
+# pois hashes de versões distintas nunca coincidem e duplicariam todos os registros.
+RECORD_HASH_VERSION: int = 2
+_RECORD_HASH_VERSION_KEY: bytes = b"record_hash_version"
+_RECORD_HASH_KEY_COLUMNS: tuple[str, ...] = (
+    "emp",
+    "no_doc",
+    "data_lancto",
+    "doc_comp",
+    "destino",
+    "no_conta",
+    "mont_mi",
+    "natureza",
+    "txt_atribuicao",
+)
+
 
 def main(overwrite: bool = False) -> None:
     """Extrai relatório FBL1N do SAP via GUI Scripting e consolida em base_pagamentos_raw.parquet.
@@ -292,25 +310,53 @@ def _sap_convert_to_parquet(caminho_xlsx: Path, caminho_parquet: Path, logger: l
 
 
 def _build_record_hash(df: pd.DataFrame) -> pd.Series:
-    """Computa SHA-256 de (emp, no_doc, ano_lancto, doc_comp) para identificação única de registros.
+    """Computa SHA-256 da chave de partida FBL1N (versão `RECORD_HASH_VERSION`).
 
-    A chave é construída concatenando os campos com separador '|' para evitar ambiguidades
-    entre valores que poderiam colidir por concatenação simples. O ano é derivado de
-    `data_lancto`, que deve estar como dtype datetime no DataFrame de entrada.
+    A chave concatena, com separador '|', os campos de `_RECORD_HASH_KEY_COLUMNS` com o
+    ano de `data_lancto` no lugar da data:
+    `emp|no_doc|ano(data_lancto)|doc_comp|destino|no_conta|mont_mi|natureza|txt_atribuicao`.
+    Incluir destino, conta, montante, natureza e atribuição distingue partidas distintas
+    de um mesmo documento, que colidiam na chave v1 (`emp|no_doc|ano|doc_comp`).
+
+    Normalização estável (mesma partida gera o mesmo hash independentemente da origem,
+    XLSX normalizado ou parquet relido, e do dtype pandas/categórico):
+        - textos e categorias: `strip`; nulo -> "";
+        - ano: inteiro sem casas decimais; `data_lancto` nula -> "";
+        - `mont_mi`: `f"{v:.2f}"` (duas casas fixas, ex.: 100.0 e 100.00001 -> "100.00");
+          NaN -> "";
+        - `natureza`: inteiro 0/1; nulo -> "".
 
     Args:
-        df: DataFrame com colunas `emp`, `no_doc`, `data_lancto` (datetime) e
-            `doc_comp` já normalizadas por `_normalize_and_type_df`.
+        df: DataFrame com as colunas de `_RECORD_HASH_KEY_COLUMNS`; `data_lancto` deve ser
+            conversível por `pd.to_datetime` e `natureza` conversível para inteiro.
 
     Returns:
         Série de strings hexadecimais SHA-256 (64 caracteres cada), indexada como `df`.
+
+    Raises:
+        KeyError: Se alguma coluna de `_RECORD_HASH_KEY_COLUMNS` estiver ausente em `df`.
     """
-    ano = pd.to_datetime(df["data_lancto"]).dt.year.astype(str)
+    def _text(col: str) -> pd.Series:
+        return df[col].astype("string").str.strip().fillna("")
+
+    ano = pd.to_datetime(df["data_lancto"]).dt.year.astype("Int64").astype("string").fillna("")
+    mont = df["mont_mi"].astype("float64")
+    mont_txt = pd.Series(
+        ["" if pd.isna(v) else f"{v:.2f}" for v in mont],
+        index=df.index,
+        dtype="string",
+    )
+    natureza = df["natureza"].astype("Int64").astype("string").fillna("")
     chaves = (
-        df["emp"].astype(str).str.strip()
-        + "|" + df["no_doc"].astype(str).str.strip()
+        _text("emp")
+        + "|" + _text("no_doc")
         + "|" + ano
-        + "|" + df["doc_comp"].fillna("").astype(str).str.strip()
+        + "|" + _text("doc_comp")
+        + "|" + _text("destino")
+        + "|" + _text("no_conta")
+        + "|" + mont_txt
+        + "|" + natureza
+        + "|" + _text("txt_atribuicao")
     )
     return pd.Series(
         [hashlib.sha256(str(s).encode("utf-8")).hexdigest() for s in chaves],
@@ -604,10 +650,13 @@ def _merge_into_base(new_table: pa.Table, overwrite: bool) -> tuple[int, int]:
     adicionados. O `id` recebido em `new_table` é descartado e reatribuído por
     `_assign_stable_ids`: registros substituídos preservam o `id` da base e registros novos
     continuam a partir de `max(id) + 1`, mantendo junções por `id` com saídas anteriores.
-    A escrita final é atômica via rename de arquivo temporário.
+    A base existente só é mesclada se a metadata do schema indicar
+    `record_hash_version == RECORD_HASH_VERSION`; toda escrita (atômica, via
+    `_write_base_atomically`) grava essa metadata.
 
     Args:
-        new_table: Tabela PyArrow com schema completo, incluindo coluna `record_hash`.
+        new_table: Tabela PyArrow com schema completo, incluindo coluna `record_hash`
+            calculada por `_build_record_hash` na versão atual.
         overwrite: Se True, realiza upsert por `record_hash`; se False, insere somente
             registros ainda ausentes.
 
@@ -615,16 +664,27 @@ def _merge_into_base(new_table: pa.Table, overwrite: bool) -> tuple[int, int]:
         Tupla (registros_adicionados, registros_atualizados).
 
     Raises:
+        ValueError: Se a base existente não tiver a metadata `record_hash_version` igual a
+            `RECORD_HASH_VERSION` (base gerada com chave de hash anterior).
         KeyError: Se a coluna `record_hash` estiver ausente em `new_table` ou na base existente.
     """
     base_path = RAW_PAYMENTS_PATH
 
     if not base_path.exists():
         new_table = _assign_stable_ids(new_table, None)
-        tmp_path = base_path.with_suffix(".tmp.parquet")
-        pq.write_table(new_table, tmp_path, compression="zstd", compression_level=15)
-        os.replace(tmp_path, base_path)
+        _write_base_atomically(new_table, base_path)
         return new_table.num_rows, 0
+
+    base_metadata = pq.read_schema(base_path).metadata or {}
+    base_version = base_metadata.get(_RECORD_HASH_VERSION_KEY)
+    if base_version != str(RECORD_HASH_VERSION).encode("ascii"):
+        raise ValueError(
+            f"Base '{base_path}' foi gerada com outra chave de record_hash "
+            f"(record_hash_version={base_version!r}; esperado {RECORD_HASH_VERSION}). "
+            f"Renomeie ou remova '{base_path.name}' e reimporte as extrações executando "
+            "`python src/ingestion.py --import-parquet` uma vez para cada arquivo "
+            "sap_fbl1n_*.parquet."
+        )
 
     existing = pq.read_table(base_path)
 
@@ -655,10 +715,27 @@ def _merge_into_base(new_table: pa.Table, overwrite: bool) -> tuple[int, int]:
         new_filtered = _assign_stable_ids(new_filtered, existing)
         combined = pa.concat_tables([existing, new_filtered.cast(existing.schema, safe=False)])
 
-    tmp_path = base_path.with_suffix(".tmp.parquet")
-    pq.write_table(combined, tmp_path, compression="zstd", compression_level=15)
-    os.replace(tmp_path, base_path)
+    _write_base_atomically(combined, base_path)
     return added_count, updated_count
+
+
+def _write_base_atomically(table: pa.Table, base_path: Path) -> None:
+    """Grava a base consolidada com a versão de record_hash na metadata, de forma atômica.
+
+    Acrescenta `record_hash_version = RECORD_HASH_VERSION` à metadata do schema (preservando
+    as demais chaves, como a metadata `pandas`), escreve em `<base>.tmp.parquet` com zstd
+    nível 15 e substitui o arquivo final via `os.replace`, de modo que leitores nunca vejam
+    arquivo parcial.
+
+    Args:
+        table: Tabela completa da base consolidada a gravar.
+        base_path: Caminho final da base (RAW_PAYMENTS_PATH).
+    """
+    metadata = dict(table.schema.metadata or {})
+    metadata[_RECORD_HASH_VERSION_KEY] = str(RECORD_HASH_VERSION).encode("ascii")
+    tmp_path = base_path.with_suffix(".tmp.parquet")
+    pq.write_table(table.replace_schema_metadata(metadata), tmp_path, compression="zstd", compression_level=15)
+    os.replace(tmp_path, base_path)
 
 
 def _assign_stable_ids(new_table: pa.Table, existing: pa.Table | None) -> pa.Table:
@@ -738,10 +815,13 @@ def _cast_to_output_schema(table: pa.Table) -> pa.Table:
 def _run_import_parquet_mode(overwrite: bool) -> None:
     """Importa um parquet de extração SAP já existente para a base consolidada.
 
-    Lê um arquivo `sap_fbl1n_*.parquet` do diretório ETL_PATH (selecionado interativamente),
-    adiciona a coluna `record_hash` caso ausente e consolida em `base_pagamentos_raw.parquet`
-    usando `_merge_into_base`. É o modo de uso quando a extração do SAP já foi realizada
-    anteriormente e apenas a consolidação precisa ser executada.
+    Lê um arquivo `sap_fbl1n_*.parquet` do diretório ETL_PATH (selecionado interativamente)
+    e consolida em `base_pagamentos_raw.parquet` via `_merge_into_base`. O `record_hash` é
+    SEMPRE recalculado com a chave atual (`RECORD_HASH_VERSION`), mesmo que o parquet já
+    traga a coluna (extrações antigas têm hash v1): parquet já normalizado passa por
+    `_rehash_normalized_table`; parquet no layout bruto SAP (colunas em português) passa
+    por `_normalize_and_type_df`. É o modo de uso quando a extração do SAP já foi
+    realizada e também o caminho para recriar a base após mudança de versão do hash.
 
     Args:
         overwrite: Repassado para `_merge_into_base`; quando True, realiza upsert por
@@ -760,9 +840,9 @@ def _run_import_parquet_mode(overwrite: bool) -> None:
 
     src_parquet = _select_file_by_index(parquet_files, "arquivo parquet de extração SAP")
 
-    existing_tbl = pq.read_table(src_parquet)
+    source_table = pq.read_table(src_parquet)
     print(f"\nArquivo selecionado: {src_parquet.name}")
-    print(f"Linhas: {existing_tbl.num_rows:,}")
+    print(f"Linhas: {source_table.num_rows:,}")
 
     overwrite_flag = "--overwrite" if overwrite else "(somente novos)"
     confirm = input(f"Confirmar importação para a base consolidada? {overwrite_flag} [Y/n]: ").strip()
@@ -770,27 +850,42 @@ def _run_import_parquet_mode(overwrite: bool) -> None:
         print("Operação cancelada pelo usuário.")
         return
 
-    # se record_hash já existe, usa diretamente; caso contrário, reconstrói via normalize
-    if "record_hash" in existing_tbl.schema.names:
-        table = _cast_to_output_schema(existing_tbl)
+    if set(COL_MAP.values()).issubset(source_table.schema.names):
+        table = _rehash_normalized_table(source_table)
     else:
-        df = existing_tbl.to_pandas()
-        # ids provisórios: os definitivos (estáveis e únicos na base) são atribuídos por _merge_into_base
-        start_id = 1
-        # verifica se já está no formato normalizado (tem coluna 'id' com sequencial)
-        if "id" in df.columns and all(c in df.columns for c in COL_MAP.values()):
-            df["data_lancto"] = pd.to_datetime(df["data_lancto"])
-            df["record_hash"] = _build_record_hash(df)
-            df["id"] = pd.Series(range(start_id, start_id + len(df)), dtype="int64").astype("string")
-            table = pa.Table.from_pandas(df, schema=_OUTPUT_SCHEMA, preserve_index=False)
-        else:
-            # parquet no formato bruto SAP (colunas em português)
-            normalized_df = _normalize_and_type_df(df, src_parquet.name, start_id=start_id)
-            table = pa.Table.from_pandas(normalized_df, schema=_OUTPUT_SCHEMA, preserve_index=False)
+        # parquet no formato bruto SAP (colunas em português); ids provisórios, os
+        # definitivos (estáveis e únicos na base) são atribuídos por _merge_into_base
+        normalized_df = _normalize_and_type_df(source_table.to_pandas(), src_parquet.name, start_id=1)
+        table = pa.Table.from_pandas(normalized_df, schema=_OUTPUT_SCHEMA, preserve_index=False)
 
     added, updated = _merge_into_base(table, overwrite)
     print(f"Importação concluída: adicionados={added:,} | atualizados={updated:,}")
     print(f"Base consolidada: {RAW_PAYMENTS_PATH}")
+
+
+def _rehash_normalized_table(source_table: pa.Table) -> pa.Table:
+    """Recalcula `record_hash` e ids provisórios de uma extração já normalizada.
+
+    Descarta `id` e `record_hash` porventura presentes (o hash pode ser de versão
+    anterior), calcula o hash atual por `_build_record_hash` convertendo para pandas apenas
+    as colunas de `_RECORD_HASH_KEY_COLUMNS`, atribui ids provisórios 1..n (substituídos
+    por `_merge_into_base`) e converte o resultado para `_OUTPUT_SCHEMA`.
+
+    Args:
+        source_table: Tabela lida de `sap_fbl1n_*.parquet` com todas as colunas de
+            `COL_MAP.values()` já normalizadas.
+
+    Returns:
+        Tabela com schema exatamente igual a `_OUTPUT_SCHEMA` e `record_hash` na versão
+        `RECORD_HASH_VERSION`.
+    """
+    key_df = source_table.select(list(_RECORD_HASH_KEY_COLUMNS)).to_pandas()
+    record_hash = pa.array(_build_record_hash(key_df).tolist(), type=pa.string())
+    del key_df
+    ids = pa.array([str(i) for i in range(1, source_table.num_rows + 1)], type=pa.string())
+    table = source_table.select([c for c in source_table.schema.names if c not in {"id", "record_hash"}])
+    table = table.append_column("id", ids).append_column("record_hash", record_hash)
+    return _cast_to_output_schema(table)
 
 
 def _cleanup_residual_tmp_spool_files() -> None:
