@@ -318,6 +318,52 @@ python src/export_xlsx.py
 
 ---
 
+## Versões de treino (guardar, retreinar sem score e restaurar)
+
+Não há versionamento automático de artefatos: uma versão é uma cópia de `model_artifacts/` junto com o `config` usado no treino. A pasta `versoes/` não é versionada pelo git.
+
+### Guardar a versão atual
+
+```powershell
+$v = "treino_2024-01_2025-12"          # nome da versão
+New-Item -ItemType Directory -Force "versoes\$v" | Out-Null
+Copy-Item -Recurse model_artifacts "versoes\$v\model_artifacts"
+Copy-Item src\config.py, src\config.json "versoes\$v\"
+Copy-Item output\analyze\*_decisions_*.json "versoes\$v\"   # decisões de embedding e contamination
+```
+
+- `model_artifacts/` contém tudo o que o score lê: os 15 modelos, `ruler.json`, `dict_iqr.json`, os dicionários IK (destino e área) e a referência do Benford.
+- `config.py`/`config.json` guardam as contaminations e a dimensão dos embeddings daquele treino.
+- Opcional: copie também `input\processed\painel_train.parquet` e `painel_test.parquet`.
+
+### Treinar com outro período, sem score
+
+Ajuste `START_TRAIN` e `END_TRAIN` no `src/config.py` (a base de pagamentos deve cobrir 365 dias antes do novo `START_TRAIN`) e rode:
+
+```powershell
+python src/convert_config2json.py
+python src/run_pipeline.py full --train-only --to analyze_embedding
+# preencher embedding_decisions_template_<data_hora>.json
+python src/run_pipeline.py full --train-only --from set_embedding --to analyze_contamination --decisions-embedding embedding_decisions_template_<data_hora>.json
+# preencher contamination_decisions_template_<data_hora>.json
+python src/run_pipeline.py full --train-only --from set_contamination --decisions-contamination contamination_decisions_template_<data_hora>.json
+```
+
+O `--train-only` vai até a recalibração e pula score, `probability`, `outcome_reader` e `export_xlsx`. A etapa `features` também regrava o `painel_score`, mas nada é pontuado.
+
+### Restaurar uma versão guardada
+
+```powershell
+Remove-Item -Recurse -Force model_artifacts
+Copy-Item -Recurse "versoes\$v\model_artifacts" model_artifacts
+Copy-Item "versoes\$v\config.py", "versoes\$v\config.json" src\
+python src/run_pipeline.py full --score-only
+```
+
+O `config.py` restaurado traz o `START_SCORE`/`END_SCORE` daquela versão: ajuste o período de score se necessário e rode `python src/convert_config2json.py` antes do `--score-only`. Se a `base_users` mudou desde o treino, o `features` avisa (não interrompe).
+
+---
+
 ## O que refazer em cada situação
 
 | Situação | O que rodar |

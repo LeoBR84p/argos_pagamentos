@@ -4,7 +4,7 @@ Detecção de pagamentos atípicos (SAP FBL1N) com um ensemble de 15 modelos
 de anomalia, Benford, cálculo de probabilidade conjunta (Wi, k, ScoreR),
 análise com IA e planilha de resultados para a equipe.
 
-O passo a passo completo está em [readme_v2.md](readme_v2.md).
+O passo a passo completo está em [readme_v2.md](readme_v2.md). Para guardar uma versão do treino e retreinar com outro período sem score, veja a seção "Versões de treino" do readme_v2.md.
 
 ## Ambiente
 
