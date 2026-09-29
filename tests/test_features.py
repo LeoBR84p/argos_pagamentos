@@ -677,6 +677,7 @@ class TestFeatures(unittest.TestCase):
             patch("features.log_execution_event") as log_mock,
             patch("features.load_data", return_value=fake_df),
             patch("features._load_base_users", return_value=users_df),
+            patch("features._file_sha256", return_value="sha_teste"),
             patch("features._build_days_since_last_lookup", return_value=fake_dias),
             patch("features._build_log1p_var_median_3m_lookup", return_value=fake_var),
             patch("features.build_train") as build_train_mock,
@@ -692,7 +693,8 @@ class TestFeatures(unittest.TestCase):
         build_score_mock.assert_called_once()
         iqr_mock.assert_not_called()
         ruler_mock.assert_not_called()
-        steps = [c.kwargs["process_step"] for c in log_mock.call_args_list]
+        # So as etapas numeradas do pipeline (os eventos auxiliares de _log_event, como o de base_users, ficam fora).
+        steps = [c.kwargs["process_step"] for c in log_mock.call_args_list if "/4 - " in c.kwargs["process_step"]]
         self.assertEqual(len(steps), 4)
         self.assertTrue(steps[-1].startswith("4/4 - gerar score (score-only)"))
 
@@ -804,6 +806,7 @@ class TestFeatures(unittest.TestCase):
             patch("features.log_execution_event"),
             patch("features.load_data", return_value=fake_df),
             patch("features._load_base_users", return_value=users_df),
+            patch("features._file_sha256", return_value="sha_teste"),
             patch("features._build_days_since_last_lookup", return_value=fake_dias),
             patch("features._build_log1p_var_median_3m_lookup", return_value=fake_var),
             patch("features.build_train", return_value=Path("train.parquet")),
@@ -962,6 +965,7 @@ class TestFeatures(unittest.TestCase):
                     patch("features.PROCESSED_DIR"),
                     patch("features.load_data", return_value=df.copy()),
                     patch("features._load_base_users", return_value=users_df),
+                    patch("features._file_sha256", return_value="sha_teste"),
                     patch("features._save_iqr_dictionary"),
                     patch("features.log_execution_event"),
                     patch("features._count_parquet_rows", return_value=0),
@@ -1081,7 +1085,7 @@ class TestFeatures(unittest.TestCase):
 
     def test_main_fails_on_invalid_date_before_lookups(self):
         """main() para na etapa 1 com data invalida, antes dos lookups (etapas 2 e 3)."""
-        fake_df = self._make_train_df()
+        fake_df, _ = self._as_raw_payments(self._make_train_df())
         fake_df["data_lancto"] = fake_df["data_lancto"].astype(object)
         fake_df.loc[3, "data_lancto"] = pd.NaT
         with (
@@ -1242,6 +1246,198 @@ class TestFeaturesPaymentsAdaptation(unittest.TestCase):
         out = features._attach_area_depto_from_users(df, users)
         self.assertNotIn("user2", out.columns)
         self.assertEqual(out["area_depto"].tolist(), ["FIN", "AUTO", "AUTO", "AUTO", "AUTO"])
+
+    def test_load_base_users_dedup_keeps_last_row_of_file_and_warns(self):
+        """(userid, valid_until) repetido: fica a ULTIMA linha do arquivo e o descarte e registrado via _warn."""
+        import tempfile
+
+        users = pd.DataFrame(
+            {
+                "userid": ["U1", "u1 ", "U2", "U1", "U2"],
+                "area_depto": ["PRIMEIRA", "SEGUNDA", "B", "ULTIMA", "B"],
+                "valid_until": ["2025-06-30", "2025-06-30", "2025-03-31", "2025-06-30", "2025-03-31"],
+            }
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = Path(tmpdir) / "base_users.parquet"
+            users.to_parquet(path, index=False)
+            with patch("features._warn") as warn_mock, patch("features._log_event"):
+                out = features._load_base_users(path)
+        self.assertEqual(out["userid"].tolist(), ["U1", "U2"])
+        self.assertEqual(out["area_depto"].tolist(), ["ULTIMA", "B"])
+        warn_mock.assert_called_once()
+        message = warn_mock.call_args[0][1]
+        self.assertIn("3 linha(s)", message)
+        self.assertIn("2 par(es)", message)
+        self.assertIn("1 com area_depto divergente", message)
+
+    def test_load_base_users_without_duplicates_logs_zero(self):
+        """Sem duplicatas nao ha _warn; o evento de dedup registra zero linhas descartadas."""
+        import tempfile
+
+        users = pd.DataFrame({"userid": ["U1", "U1"], "area_depto": ["A", "B"], "valid_until": ["2025-01-31", "2025-02-28"]})
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = Path(tmpdir) / "base_users.parquet"
+            users.to_parquet(path, index=False)
+            with patch("features._warn") as warn_mock, patch("features._log_event") as log_mock:
+                out = features._load_base_users(path)
+        self.assertEqual(len(out), 2)
+        warn_mock.assert_not_called()
+        self.assertEqual(log_mock.call_args[0][1]["linhas_descartadas"], 0)
+
+    def test_resolve_area_depto_deterministic_after_dedup(self):
+        """Apos o dedup, forward e backward veem a mesma linha para o valid_until duplicado."""
+        import tempfile
+
+        users = pd.DataFrame(
+            {"userid": ["U1", "U1"], "area_depto": ["ANTIGA", "NOVA"], "valid_until": ["2025-06-30", "2025-06-30"]}
+        )
+        base = pd.DataFrame({"user2": ["U1", "U1"], "data_lancto": pd.to_datetime(["2025-01-01", "2025-12-01"])})
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = Path(tmpdir) / "base_users.parquet"
+            users.to_parquet(path, index=False)
+            with patch("features._warn"), patch("features._log_event"):
+                loaded = features._load_base_users(path)
+        area = features._resolve_area_depto_for_user_dates(base, loaded)
+        self.assertEqual(area.tolist(), ["NOVA", "NOVA"])  # forward (jan) e backward (dez)
+
+    def test_attach_area_depto_matches_case_insensitive_and_logs_unmatched_rate(self):
+        """user2 e userid sao comparados apos strip + upper; a taxa sem vigencia (AUTO) vai para o log."""
+        import tempfile
+
+        users = pd.DataFrame({"userid": [" jsilva "], "area_depto": ["FIN"], "valid_until": ["2025-12-31"]})
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = Path(tmpdir) / "base_users.parquet"
+            users.to_parquet(path, index=False)
+            with patch("features._log_event"):
+                loaded = features._load_base_users(path)
+        self.assertEqual(loaded["userid"].tolist(), ["JSILVA"])
+        df = pd.DataFrame(
+            {
+                "id": [1, 2, 3, 4],
+                "user2": ["JSilva", " jsilva", "OUTRO", None],
+                "data_lancto": pd.to_datetime(["2025-01-10"] * 4),
+            }
+        )
+        with patch("features._log_event") as log_mock:
+            out = features._attach_area_depto_from_users(df, loaded)
+        self.assertEqual(out["area_depto"].tolist(), ["FIN", "FIN", "AUTO", "AUTO"])
+        result = log_mock.call_args[0][1]
+        self.assertEqual(result["linhas_user2_preenchido"], 3)
+        self.assertEqual(result["linhas_sem_vigencia_auto"], 1)
+        self.assertAlmostEqual(result["taxa_sem_vigencia"], 1 / 3)
+
+    def test_main_fails_with_key_error_listing_missing_columns(self):
+        """Base sem natureza/user2: main() para com KeyError listando as ausentes e pedindo nova ingestao."""
+        fake_df = pd.DataFrame({c: [1] for c in features.LOAD_COLUMNS if c not in ("natureza", "user2")})
+        with (
+            patch("features.get_general_logger", return_value=MagicMock()),
+            patch("features.log_execution_event"),
+            patch("features.load_data", return_value=fake_df),
+            patch("features._load_base_users") as users_mock,
+            patch("sys.stderr"),
+        ):
+            with self.assertRaises(KeyError) as ctx:
+                features.main()
+        message = str(ctx.exception)
+        self.assertIn("natureza", message)
+        self.assertIn("user2", message)
+        self.assertIn("src/ingestion.py", message)
+        users_mock.assert_not_called()
+
+    def test_file_sha256_matches_hashlib(self):
+        """_file_sha256 le os bytes do arquivo e devolve o mesmo digest de hashlib.sha256."""
+        import hashlib
+        import tempfile
+
+        payload = b"base_users" * 1000
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = Path(tmpdir) / "base_users.parquet"
+            path.write_bytes(payload)
+            self.assertEqual(features._file_sha256(path), hashlib.sha256(payload).hexdigest())
+
+    def test_build_train_writes_base_users_sha256_in_ruler(self):
+        """build_train grava base_users_sha256 no ruler.json; o load da regua continua devolvendo (mean, std)."""
+        import tempfile
+
+        df = TestFeatures._make_ledger_with_history(n=1500, seed=3)
+        dias = features._build_days_since_last_lookup(df)
+        var = features._build_log1p_var_median_3m_lookup(df)
+        with tempfile.TemporaryDirectory() as tmp:
+            ruler = Path(tmp) / "ruler.json"
+            with (
+                patch("features.START_TRAIN", "2024-01-01"),
+                patch("features.END_TRAIN", "2025-12-31"),
+                patch("features.TEST_HOLDOUT_MONTHS", 3),
+                patch("features.RULER_PATH", ruler),
+                patch("features.PROCESSED_DIR"),
+                patch("features._save_iqr_dictionary"),
+                patch("features.log_execution_event"),
+                patch("features._write_panel"),
+            ):
+                features.build_train(df, dias, var, base_users_sha256="abc123")
+            payload = json.loads(ruler.read_text(encoding="utf-8"))
+            mean, std = features._load_standardization_ruler(ruler)
+            self.assertEqual(features._load_ruler_base_users_sha256(ruler), "abc123")
+        self.assertEqual(payload["base_users_sha256"], "abc123")
+        self.assertAlmostEqual(mean, payload["mean"])
+        self.assertAlmostEqual(std, payload["std"])
+
+    def _run_score_with_ruler(self, ruler_sha: str | None, score_sha: str, train_areas: list[str] | None) -> tuple[MagicMock, MagicMock]:
+        """Roda build_score com ruler.json (hash opcional) e painel_train opcional em tmp; devolve mocks de _warn/_log_event."""
+        import tempfile
+
+        df = TestFeatures._make_ledger_with_history(n=800, seed=4)
+        dias = features._build_days_since_last_lookup(df)
+        var = features._build_log1p_var_median_3m_lookup(df)
+        with tempfile.TemporaryDirectory() as tmp:
+            ruler = Path(tmp) / "ruler.json"
+            features._save_standardization_ruler(ruler, 0.0, 1.0, base_users_sha256=ruler_sha)
+            train_path = Path(tmp) / "painel_train.parquet"
+            if train_areas is not None:
+                pd.DataFrame({"area_depto": train_areas, "outra": range(len(train_areas))}).to_parquet(train_path)
+            with (
+                patch("features.START_SCORE", "2026-04-01"),
+                patch("features.END_SCORE", "2026-04-30"),
+                patch("features.RULER_PATH", ruler),
+                patch("features.PANEL_TRAIN_PATH", train_path),
+                patch("features.PROCESSED_DIR"),
+                patch("features._write_panel"),
+                patch("features._warn") as warn_mock,
+                patch("features._log_event") as log_mock,
+            ):
+                features.build_score(df, dias, var, base_users_sha256=score_sha)
+        return warn_mock, log_mock
+
+    def test_build_score_warns_when_base_users_sha256_differs(self):
+        """Hash do score diferente do ruler.json: _warn (sem excecao) citando os dois hashes."""
+        warn_mock, _ = self._run_score_with_ruler("sha_treino", "sha_score", None)
+        drift = [c for c in warn_mock.call_args_list if c[0][0] == "aviso - base_users diferente do treino"]
+        self.assertEqual(len(drift), 1)
+        self.assertIn("sha_treino", drift[0][0][1])
+        self.assertIn("sha_score", drift[0][0][1])
+
+    def test_build_score_no_warn_when_sha256_equal_or_absent(self):
+        """Hash igual ou ruler.json sem a chave: nenhum _warn de drift."""
+        for ruler_sha in ("sha_igual", None):
+            warn_mock, log_mock = self._run_score_with_ruler(ruler_sha, "sha_igual", None)
+            steps = [c[0][0] for c in warn_mock.call_args_list]
+            self.assertNotIn("aviso - base_users diferente do treino", steps)
+            drift_logs = [c[0][1] for c in log_mock.call_args_list if c[0][0] == "base_users - drift treino x score"]
+            self.assertEqual(drift_logs[0]["divergente"], False)
+
+    def test_build_score_logs_pct_area_depto_absent_from_train(self):
+        """% de linhas do painel_score com area_depto fora do painel_train e logado; sem painel_train, nao."""
+        _, log_mock = self._run_score_with_ruler(None, "sha", ["A"])
+        rates = [c[0][1] for c in log_mock.call_args_list if c[0][0] == "area_depto - score fora do painel_train"]
+        self.assertEqual(len(rates), 1)
+        self.assertGreater(rates[0]["linhas_area_nova"], 0)  # area B nao esta no painel_train
+        self.assertLess(rates[0]["linhas_area_nova"], rates[0]["linhas_score"])
+        self.assertAlmostEqual(rates[0]["pct_area_nova"], 100.0 * rates[0]["linhas_area_nova"] / rates[0]["linhas_score"])
+
+        _, log_mock = self._run_score_with_ruler(None, "sha", None)
+        steps = [c[0][0] for c in log_mock.call_args_list]
+        self.assertNotIn("area_depto - score fora do painel_train", steps)
 
     def test_tipo_doc_key_normalizes_and_maps_empty_to_auto(self):
         """strip/upper nos valores; nulo, NaN e vazio viram 'AUTO' e o resultado e object (str)."""

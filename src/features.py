@@ -1,4 +1,5 @@
 import argparse
+import hashlib
 import json
 import sys
 from datetime import datetime
@@ -82,6 +83,9 @@ WINSOR_UPPER_QUANTILE = 0.99
 # Numero maximo de exemplos citados nas mensagens de validacao.
 MAX_ERROR_EXAMPLES = 5
 
+# Bloco de leitura (bytes) do sha256 da base_users gravado no ruler.json (deteccao de drift treino x score).
+HASH_CHUNK_BYTES = 1 << 20
+
 # data_lancto em texto: "YYYY-MM-DD" ou "YYYY-MM-DD HH:MM[:SS[.fff]]" (grupo 1 = data).
 DATE_TEXT_PATTERN = r"^(\d{4}-\d{2}-\d{2})(?:[ T]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?)?$"
 
@@ -139,11 +143,14 @@ def main(score_only: bool = False) -> None:
     with tqdm(total=total_steps, desc="Pipeline features", unit="etapa") as pbar:
         step_start = datetime.now()
         df = load_data(source_path)
+        _validate_load_columns(df)
         # data_lancto validada antes dos lookups: NaT gera erro claro (etapas 2 e 3 exigem datas validas).
         df = _validate_dates(df)
         df = _apply_natureza_sign(df)
         # area_depto derivado de user2 na vigencia da base_users e normalizado (AUTO para nulo/vazio, strip).
         df = _attach_area_depto_from_users(df, _load_base_users(BASE_USERS))
+        # Hash gravado no ruler.json (treino) e comparado no score: a base_users muda mensalmente.
+        base_users_sha256 = _file_sha256(BASE_USERS)
         # tipo_doc normalizado uma unica vez (chave de fallback do dict_iqr, winsorizacao e estratificacao).
         df["tipo_doc"] = _tipo_doc_key(df["tipo_doc"])
         history_rows = _check_history_coverage(df)
@@ -193,7 +200,7 @@ def main(score_only: bool = False) -> None:
         train_path = None
         if not score_only:
             step_start = datetime.now()
-            train_path = build_train(df, dias_lookup, var_3m_lookup)
+            train_path = build_train(df, dias_lookup, var_3m_lookup, base_users_sha256=base_users_sha256)
             step_end = datetime.now()
             train_count = _count_parquet_rows(PANEL_TRAIN_PATH)
             test_count = _count_parquet_rows(PANEL_TEST_PATH)
@@ -208,7 +215,7 @@ def main(score_only: bool = False) -> None:
             pbar.update(1)
 
         step_start = datetime.now()
-        score_path = build_score(df, dias_lookup, var_3m_lookup)
+        score_path = build_score(df, dias_lookup, var_3m_lookup, base_users_sha256=base_users_sha256)
         step_end = datetime.now()
         score_count = _count_parquet_rows(PANEL_SCORE_PATH)
         context_count = _count_parquet_rows(PANEL_SCORE_CONTEXT_PATH)
@@ -242,6 +249,47 @@ def load_data(path: Path, columns: list[str] | None = None) -> pd.DataFrame:
     selected = [c for c in wanted if c in available]
     table = pq.read_table(source_path, columns=selected)
     return table.to_pandas()
+
+
+def _validate_load_columns(df: pd.DataFrame) -> None:
+    """Falha se alguma coluna de LOAD_COLUMNS nao veio da base de entrada (RAW_PAYMENTS_PATH).
+
+    load_data ignora colunas ausentes no arquivo; aqui a ausencia vira erro explicito antes de qualquer
+    etapa, em vez de um KeyError tardio (natureza, user2, tipo_doc...) no meio do pipeline.
+
+    Args:
+        df: DataFrame retornado por load_data com columns=None.
+
+    Raises:
+        KeyError: Se qualquer coluna de LOAD_COLUMNS estiver ausente em `df`; a mensagem lista as ausentes.
+    """
+    missing = [c for c in LOAD_COLUMNS if c not in df.columns]
+    if missing:
+        _fail(
+            "validacao - colunas",
+            f"Colunas obrigatorias ausentes em {RAW_PAYMENTS_PATH}: {missing}. "
+            "Rode a ingestao (src/ingestion.py) novamente.",
+            KeyError,
+        )
+
+
+def _file_sha256(path: Path) -> str:
+    """Calcula o sha256 (hex) dos bytes de um arquivo, lido em blocos de HASH_CHUNK_BYTES.
+
+    Args:
+        path: Arquivo a ser lido (usado para BASE_USERS).
+
+    Returns:
+        Digest sha256 em hexadecimal minusculo.
+
+    Raises:
+        FileNotFoundError: Se `path` nao existir.
+    """
+    digest = hashlib.sha256()
+    with open(path, "rb") as fp:
+        for chunk in iter(lambda: fp.read(HASH_CHUNK_BYTES), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def _parse_dates(values: pd.Series) -> pd.Series:
@@ -301,11 +349,31 @@ def _apply_natureza_sign(df: pd.DataFrame) -> pd.DataFrame:
     return df.drop(columns=["natureza"])
 
 
+def _user_key(values: pd.Series) -> pd.Series:
+    """Normaliza a chave de usuario (strip + upper); vazio vira NA.
+
+    Aplicada a user2 (painel) e a userid (base_users) para o merge por vigencia nao depender de caixa
+    nem de espacos.
+    """
+    key = values.astype("string").str.strip().str.upper()
+    return key.mask(key == "", pd.NA)
+
+
 def _load_base_users(path: Path) -> pd.DataFrame:
     """Carrega a base de usuarios (userid, area_depto, valid_until) para mapear area_depto por vigencia.
 
-    Linhas sem userid ou sem valid_until valido sao descartadas; o resultado fica ordenado por
-    (userid, valid_until).
+    userid e normalizado por _user_key (strip + upper). Linhas sem userid ou sem valid_until valido sao
+    descartadas. Para cada (userid, valid_until) repetido fica so a ULTIMA linha na ordem do arquivo (a
+    gravada mais recentemente), o que torna o merge_asof deterministico; a quantidade de linhas descartadas
+    e de pares com area_depto divergente e registrada (_warn se houver descarte). O resultado fica ordenado
+    por (userid, valid_until).
+
+    Args:
+        path: Parquet da base_users (BASE_USERS).
+
+    Returns:
+        DataFrame com userid (string), area_depto (string) e valid_until (datetime), sem duplicatas de
+        (userid, valid_until) e com indice 0..n-1.
 
     Raises:
         KeyError: Se alguma coluna obrigatoria estiver ausente no parquet.
@@ -316,11 +384,42 @@ def _load_base_users(path: Path) -> pd.DataFrame:
     if missing:
         raise KeyError(f"Colunas obrigatórias ausentes em base_users: {missing}")
     users_df = pq.read_table(Path(path), columns=required).to_pandas()
-    users_df["userid"] = users_df["userid"].astype("string")
+    users_df["userid"] = _user_key(users_df["userid"])
     users_df["area_depto"] = users_df["area_depto"].astype("string")
     users_df["valid_until"] = pd.to_datetime(users_df["valid_until"], errors="coerce")
-    users_df = users_df.dropna(subset=["userid", "valid_until"]).sort_values(["userid", "valid_until"])
+    users_df = users_df.dropna(subset=["userid", "valid_until"])
+    users_df = _dedup_base_users(users_df)
+    users_df = users_df.sort_values(["userid", "valid_until"], kind="mergesort")
     return users_df.reset_index(drop=True)
+
+
+def _dedup_base_users(users_df: pd.DataFrame) -> pd.DataFrame:
+    """Mantem a ultima linha (ordem do arquivo) de cada (userid, valid_until) e registra o descarte.
+
+    Sem o dedup, merge_asof forward pega a primeira duplicata e backward a ultima (resultado dependente
+    da direcao). Decisao do usuario: vale a mais recente gravada, isto e, keep="last" na ordem do arquivo.
+
+    Args:
+        users_df: base_users ja normalizada, na ordem original do parquet.
+
+    Returns:
+        users_df sem duplicatas de (userid, valid_until), preservando a ordem relativa das linhas mantidas.
+    """
+    keys = ["userid", "valid_until"]
+    duplicated = users_df.duplicated(subset=keys, keep="last")
+    n_dropped = int(duplicated.sum())
+    if n_dropped == 0:
+        _log_event("base_users - dedup (userid, valid_until)", {"linhas_descartadas": 0, "pares_ambiguos": 0})
+        return users_df
+    dup_rows = users_df[users_df.duplicated(subset=keys, keep=False)]
+    n_pairs = int(len(dup_rows.drop_duplicates(subset=keys)))
+    n_ambiguous = int((dup_rows.groupby(keys, sort=False)["area_depto"].nunique(dropna=False) > 1).sum())
+    _warn(
+        "aviso - base_users duplicada",
+        f"base_users: {n_dropped:,} linha(s) duplicada(s) de (userid, valid_until) descartada(s) em {n_pairs:,} par(es) "
+        f"({n_ambiguous:,} com area_depto divergente); mantida a ultima linha do arquivo.",
+    )
+    return users_df.loc[~duplicated.to_numpy()]
 
 
 def _resolve_area_depto_for_user_dates(base: pd.DataFrame, users_df: pd.DataFrame) -> pd.Series:
@@ -363,13 +462,25 @@ def _resolve_area_depto_for_user_dates(base: pd.DataFrame, users_df: pd.DataFram
 def _attach_area_depto_from_users(df: pd.DataFrame, users_df: pd.DataFrame) -> pd.DataFrame:
     """Cria area_depto a partir de user2 e da base_users e normaliza com _fill_area_depto.
 
-    user2 vazio vira NA; usuario sem vigencia na base_users fica sem area e recebe AUTO (categoria
-    legitima, mesma regra de area nula do argos_account). user2 e removida apos o uso.
+    user2 e normalizado por _user_key (strip + upper, vazio vira NA), a mesma chave de userid em
+    _load_base_users. Usuario sem vigencia na base_users fica sem area e recebe AUTO (categoria legitima,
+    mesma regra de area nula do argos_account); a taxa de linhas com user2 preenchido nessa situacao e
+    registrada no log. user2 e removida apos o uso.
     """
-    user_col = df["user2"].astype("string").str.strip()
-    df["user2"] = user_col.mask(user_col == "", pd.NA)
+    df["user2"] = _user_key(df["user2"])
     users_df = users_df[users_df["userid"].isin(set(df["user2"].dropna().unique().tolist()))]
     df["area_depto"] = _resolve_area_depto_for_user_dates(df, users_df)
+    with_user = df["user2"].notna().to_numpy(dtype=bool)
+    n_with_user = int(with_user.sum())
+    n_unmatched = int((with_user & df["area_depto"].isna().to_numpy(dtype=bool)).sum())
+    _log_event(
+        "area_depto - user2 sem vigencia na base_users",
+        {
+            "linhas_user2_preenchido": n_with_user,
+            "linhas_sem_vigencia_auto": n_unmatched,
+            "taxa_sem_vigencia": (n_unmatched / n_with_user) if n_with_user else 0.0,
+        },
+    )
     df = df.drop(columns=["user2"])
     return _fill_area_depto(df)
 
@@ -399,11 +510,18 @@ def _count_parquet_rows(path: Path) -> int:
     return int(pq.read_metadata(path).num_rows)
 
 
-def _save_standardization_ruler(path: Path, mean: float, std: float, winsor_cuts: dict | None = None) -> None:
+def _save_standardization_ruler(
+    path: Path,
+    mean: float,
+    std: float,
+    winsor_cuts: dict | None = None,
+    base_users_sha256: str | None = None,
+) -> None:
     """Salva a regua (media e desvio de mont_mi_w no painel_train) e os cortes de winsorizacao em JSON.
 
     A mesma regua padroniza mont_mi bruto em mont_mi_z nos tres paineis (e mont_mi_w em mont_mi_wz,
-    so como referencia). Os cortes sao informativos (o score nao winsoriza).
+    so como referencia). Os cortes sao informativos (o score nao winsoriza). base_users_sha256, quando
+    informado, e gravado na chave "base_users_sha256" para build_score detectar drift da base_users.
     """
     payload = {
         "feature": "mont_mi_w",
@@ -414,6 +532,8 @@ def _save_standardization_ruler(path: Path, mean: float, std: float, winsor_cuts
     }
     if winsor_cuts is not None:
         payload["winsorization"] = _winsor_cuts_to_json(winsor_cuts)
+    if base_users_sha256 is not None:
+        payload["base_users_sha256"] = base_users_sha256
     with open(path, "w", encoding="utf-8") as fp:
         json.dump(payload, fp, ensure_ascii=True, indent=2)
 
@@ -423,6 +543,19 @@ def _load_standardization_ruler(path: Path) -> tuple[float, float]:
     with open(path, "r", encoding="utf-8-sig") as fp:
         payload = json.load(fp)
     return float(payload["mean"]), float(payload["std"])
+
+
+def _load_ruler_base_users_sha256(path: Path) -> str | None:
+    """Le o sha256 da base_users gravado no ruler.json pelo treino.
+
+    Returns:
+        O hash, ou None quando o ruler.json foi gerado antes da chave "base_users_sha256" existir
+        (ou por build_train sem hash); nesse caso nao ha com o que comparar.
+    """
+    with open(path, "r", encoding="utf-8-sig") as fp:
+        payload = json.load(fp)
+    stored = payload.get("base_users_sha256")
+    return None if stored is None else str(stored)
 
 
 def _group_quantile_exact(values: np.ndarray, codes: np.ndarray, n_groups: int, q: float) -> np.ndarray:
@@ -824,7 +957,12 @@ def _write_panel(subset: pd.DataFrame, out_path: Path, label: str) -> None:
     _log_event(f"gravar {label}", {"registros": len(subset), "arquivo": str(out_path)})
 
 
-def build_train(df: pd.DataFrame, dias_lookup: pd.DataFrame, var_3m_lookup: pd.DataFrame) -> Path:
+def build_train(
+    df: pd.DataFrame,
+    dias_lookup: pd.DataFrame,
+    var_3m_lookup: pd.DataFrame,
+    base_users_sha256: str | None = None,
+) -> Path:
     """Filtra START_TRAIN..END_TRAIN, faz o split temporal, winsoriza e salva painel_train/painel_test.
 
     Ordem (sem vazamento do painel_test para o painel_train):
@@ -837,7 +975,8 @@ def build_train(df: pd.DataFrame, dias_lookup: pd.DataFrame, var_3m_lookup: pd.D
        painel_train e aplicados ao painel_train e ao painel_test (mont_mi_w);
     5. regua (media/desvio de mont_mi_w) SO no painel_train -> ruler.json;
        mont_mi_z = (mont_mi - mean)/std (bruto, a coluna usada pelos modelos) e
-       mont_mi_wz = (mont_mi_w - mean)/std (referencia) nos dois paineis.
+       mont_mi_wz = (mont_mi_w - mean)/std (referencia) nos dois paineis. base_users_sha256 (calculado
+       em main) e gravado no ruler.json; None nao grava a chave (chamadas diretas sem base_users).
     area_depto ja deve estar normalizado (_fill_area_depto em main).
     """
     mask = (
@@ -894,8 +1033,11 @@ def build_train(df: pd.DataFrame, dias_lookup: pd.DataFrame, var_3m_lookup: pd.D
     if not np.isfinite(std_train) or std_train == 0.0:
         std_train = 1.0
 
-    _save_standardization_ruler(RULER_PATH, mean_train, std_train, cuts)
-    _log_event("salvar ruler.json", {"arquivo": str(RULER_PATH), "mean": mean_train, "std": std_train})
+    _save_standardization_ruler(RULER_PATH, mean_train, std_train, cuts, base_users_sha256=base_users_sha256)
+    _log_event(
+        "salvar ruler.json",
+        {"arquivo": str(RULER_PATH), "mean": mean_train, "std": std_train, "base_users_sha256": base_users_sha256},
+    )
 
     for panel in (train_split_df, test_split_df):
         panel["mont_mi_z"] = (panel["mont_mi"] - mean_train) / std_train
@@ -1001,13 +1143,59 @@ def build_score_context(
     return out_path
 
 
-def build_score(df: pd.DataFrame, dias_lookup: pd.DataFrame, var_3m_lookup: pd.DataFrame) -> Path:
+def _warn_base_users_drift(base_users_sha256: str) -> None:
+    """Avisa (sem falhar) quando a base_users do score difere da usada no treino do ruler.json.
+
+    A base_users e atualizada mensalmente, entao a divergencia e esperada e so sinaliza que area_depto
+    pode ter sido mapeada de forma diferente do treino. ruler.json sem a chave nao e comparado.
+    """
+    train_sha256 = _load_ruler_base_users_sha256(RULER_PATH)
+    if train_sha256 is None or train_sha256 == base_users_sha256:
+        _log_event(
+            "base_users - drift treino x score",
+            {"base_users_sha256_treino": train_sha256, "base_users_sha256_score": base_users_sha256, "divergente": False},
+        )
+        return
+    _warn(
+        "aviso - base_users diferente do treino",
+        f"sha256 da base_users no score ({base_users_sha256}) difere do gravado no ruler.json ({train_sha256}); "
+        "area_depto pode divergir do treino. Considere retreinar.",
+    )
+
+
+def _log_new_area_depto_rate(score_panel: pd.DataFrame) -> None:
+    """Registra o % de linhas do painel_score cuja area_depto nao aparece no painel_train.
+
+    Le so a coluna area_depto de PANEL_TRAIN_PATH; sem painel_train gravado o item nao e registrado.
+
+    Args:
+        score_panel: painel_score ja montado (coluna area_depto).
+    """
+    if not PANEL_TRAIN_PATH.exists():
+        return
+    train_areas = set(pq.read_table(PANEL_TRAIN_PATH, columns=["area_depto"]).column(0).to_pylist())
+    n_rows = len(score_panel)
+    n_new = int((~score_panel["area_depto"].astype(str).isin(train_areas)).sum())
+    _log_event(
+        "area_depto - score fora do painel_train",
+        {"linhas_score": n_rows, "linhas_area_nova": n_new, "pct_area_nova": (100.0 * n_new / n_rows) if n_rows else 0.0},
+    )
+
+
+def build_score(
+    df: pd.DataFrame,
+    dias_lookup: pd.DataFrame,
+    var_3m_lookup: pd.DataFrame,
+    base_users_sha256: str | None = None,
+) -> Path:
     """Filtra START_SCORE..END_SCORE, adiciona features e salva painel_score.parquet.
 
     Usa o ruler.json existente (nao recalcula): mont_mi_z = (mont_mi - mean)/std, a mesma coluna
     dos paineis de treino/teste. mont_mi nulo e descartado (mesma politica do treino).
     Lookups anexados por alinhamento de indice. Grava tambem painel_score_context.parquet
     (build_score_context), nos modos normal e --score-only.
+    base_users_sha256 (calculado em main) e comparado ao do ruler.json (_warn_base_users_drift);
+    None pula a comparacao. Registra tambem o % de area_depto do score ausente no painel_train.
     """
     mask = (
         (df["data_lancto"] >= pd.Timestamp(START_SCORE))
@@ -1022,8 +1210,11 @@ def build_score(df: pd.DataFrame, dias_lookup: pd.DataFrame, var_3m_lookup: pd.D
     mean_train, std_train = _load_standardization_ruler(RULER_PATH)
     if not np.isfinite(std_train) or std_train == 0.0:
         raise ValueError(f"Desvio padrão inválido na régua: {std_train}")
+    if base_users_sha256 is not None:
+        _warn_base_users_drift(base_users_sha256)
 
     subset = _add_score_features(score_df, mean_train, std_train)
+    _log_new_area_depto_rate(subset)
 
     PROCESSED_DIR.mkdir(parents=True, exist_ok=True)
     out_path = PANEL_SCORE_PATH
