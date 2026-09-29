@@ -1,6 +1,6 @@
 ﻿# doc_analyze_embedding.md
 
-Última versão em: 29/03/2026
+Última versão em: 28/09/2026
 
 ## 1. Identificação
 
@@ -14,13 +14,13 @@ Sugerir valor de IK_EMBEDDING_DIM com base em dois critérios: variância explic
 
 ## 3. Metodologia
 
-1. Constrói perfis por entidade (contas e áreas) com médias, desvios e frequência.
-2. Constrói feature map binário do Isolation Kernel.
+1. Constrói perfis por entidade (destinos e áreas; blocos `accounts`/`units` no JSON e rótulos "contas"/"areas" nos logs) com médias, desvios e frequência, sobre painel_train + painel_test (mesmas funções de train_embedding_ik.py): lê do parquet só as colunas usadas (schema validado) e usa a ordem canônica das entidades (sort, colunas ordenadas dentro da entidade), logo o feature map analisado não depende da ordem das linhas do painel e é o mesmo que o treino comprime.
+2. Constrói feature map binário do Isolation Kernel com o mesmo psi efetivo do treino (`min(n, max(IK_PSI_MIN, round(IK_PSI·n)))` para fração). Mapa constante (todas as partições degeneradas) → `ValueError`.
 3. Avalia candidatos de k por:
    - critério 1: cumvar (SVD)
    - critério 2: overlap@10 no espaço comprimido
 4. Determina elbow por critério e consenso por entidade.
-5. Recomenda IK_EMBEDDING_DIM global via max(elbow_contas, elbow_areas).
+5. Recomenda IK_EMBEDDING_DIM global via max(elbow_contas, elbow_areas), em que "contas" é o rótulo do código para a entidade `destino`.
 
 ### 3.1 Racional do elbow (embedding)
 
@@ -40,7 +40,7 @@ Intuição:
 
 **Critério 2 - Preservação de vizinhança (kNN overlap):**
 
-- compara vizinhos no espaço original IK vs espaço reduzido para cada `k`;
+- compara vizinhos no espaço original IK vs espaço reduzido para cada `k`, com empates tratados como no treino (pertinência fracionária; ver doc_train_embedding_ik 6.2): distâncias iguais não geram overlap artificial e um mapa sem distâncias distintas produz overlap NaN;
 - mede `overlap@10` (e também @5/@1 para diagnóstico);
 - calcula `deltas_raw = diff(overlap@10)` entre ks consecutivos;
 - suaviza `deltas_raw` com média móvel de 3 pontos;
@@ -51,7 +51,7 @@ Intuição:
 - o melhor ponto é onde a compressão ainda melhora significativamente a fidelidade local;
 - após esse ponto, aumentar `k` traz pouco ganho de estrutura de vizinhança.
 
-**Consenso por entidade (contas e áreas):**
+**Consenso por entidade (destinos e áreas):**
 
 - `elbow_consensus_entidade = max(elbow_k_variance, elbow_k_knn)`.
 
@@ -64,13 +64,13 @@ Racional do `max`:
 
 - `IK_EMBEDDING_DIM = max(elbow_consensus_contas, elbow_consensus_areas)`.
 
-Isso protege o pior caso entre as duas granularidades de negócio (conta e área), reduzindo risco de perda estrutural em produção.
+Isso protege o pior caso entre as duas granularidades de negócio (destino e área), reduzindo risco de perda estrutural em produção.
 
 ## 4. Entradas
 
 | Fonte | Conteúdo |
 | --- | --- |
-| painel_train.parquet | features escalares e chaves de conta/área |
+| painel_train.parquet + painel_test.parquet | features escalares e chaves `destino`/`area_depto` |
 
 ## 5. Saídas
 
@@ -82,7 +82,7 @@ Isso protege o pior caso entre as duas granularidades de negócio (conta e área
 
 ## 6. Parâmetros principais
 
-- IK_N_ESTIMATORS, IK_PSI, IK_RANDOM_STATE, IK_MIN_LANCAMENTOS.
+- IK_N_ESTIMATORS, IK_PSI, IK_PSI_MIN, IK_RANDOM_STATE, IK_MIN_LANCAMENTOS.
 - K_CANDIDATES para busca do cotovelo.
 - KNN_SAMPLE_SIZE e KNN_NEIGHBORS para overlap.
 - Critérios de aceitação: cumvar >= 0.55 e overlap@10 >= 0.40.
@@ -95,9 +95,10 @@ Isso protege o pior caso entre as duas granularidades de negócio (conta e área
 ## 8. Logging
 
 - process_step: analyze_embedding - pipeline completo.
+- Métricas abaixo do limiar no k recomendado: console + evento JSON `analyze_embedding - aviso`.
 
 ## 9. Testes disponíveis
 
 | Arquivo de teste | Número de testes | O que cobre |
 | --- | --- | --- |
-| tests/test_analyze_embedding.py | 8 | perfis, feature map IK, k efetivo, critérios de elbow e template de decisão |
+| tests/test_analyze_embedding.py | 34 | perfis, feature map IK, k efetivo, critérios de elbow, overlap com empates, mapa degenerado → erro, template de decisão e feature map independente da ordem das linhas |

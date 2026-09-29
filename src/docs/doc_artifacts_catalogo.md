@@ -1,6 +1,6 @@
 ﻿# doc_artifacts_catalogo.md
 
-Última versão em: 29/03/2026
+Última versão em: 28/09/2026
 
 ## 1. Objetivo
 
@@ -8,11 +8,25 @@ Mapear os artifacts existentes no projeto, com produtor, consumidor e status ope
 
 ## 2. Escopo
 
-- Pasta de outputs: `output/`
+- Pasta de entradas e bases: `input/` e `input/processed/`
+- Pasta de outputs: `output/` e `output/analyze/`
 - Pasta de artifacts de modelo: `model_artifacts/`
 - Referência de caminhos: `src/paths.py`
 
-## 3. Outputs operacionais existentes
+## 3. Bases de entrada, painéis e outputs
+
+### 3.1 Bases de entrada e painéis
+
+| Arquivo | Tipo | Gerado por | Consumido por |
+| --- | --- | --- | --- |
+| `input/sap_fbl1n_<DATA_DE>_<DATA_ATE>.xlsx/.parquet` | extração SAP FBL1N por período | src/ingestion.py | src/ingestion.py (`--import-parquet`, `--fix`) |
+| input/base_pagamentos_raw.parquet | base consolidada de pagamentos (RAW_PAYMENTS_PATH) | src/ingestion.py | features.py, `_benford.py`, base_bp.py, analyze_ia.py, export_xlsx.py |
+| input/processed/base_users.parquet | vigência userid -> area_depto (BASE_USERS) | src/base_users.py | features.py |
+| input/processed/base_bp.parquet | cadastro nome/cpf_cnpj/termo por destino (BASE_BP_PATH) | src/base_bp.py | analyze_ia.py, export_xlsx.py |
+| input/revisoes/revisoes_piloto.csv | registro de revisões humanas (REVIEWS_PATH) | revisão humana (`phi_estimator.py --init` cria o cabeçalho) | phi_estimator.py |
+| input/processed/painel_train/test/score.parquet e painel_score_context.parquet | painéis de features | features.py | modelos, train_embedding_ik.py, analyze_embedding.py, outcome_reader.py, probability.py, analyze_ia.py |
+
+### 3.2 Outputs operacionais existentes
 
 | Arquivo | Tipo | Gerado por | Consumido por |
 | --- | --- | --- | --- |
@@ -32,6 +46,10 @@ Mapear os artifacts existentes no projeto, com produtor, consumidor e status ope
 | output/benford.parquet e output/benford.csv | output forense estrutural | src/models/_benford.py | analista |
 | output/autoencoder.parquet e output/autoencoder.csv | output de anomalia | src/models/_autoencoder.py | outcome_reader.py, probability.py, analista |
 | output/tcnautoencoder.parquet e output/tcnautoencoder.csv | output de anomalia | src/models/_tcnautoencoder.py | outcome_reader.py, probability.py, analista |
+| output/analyze_ia_[periodo].csv | documentos selecionados pelo ensemble (com `score_r_pct`) | src/outcome_reader.py | analyze_ia.py, export_xlsx.py (`--skip-if-stale`) |
+| output/analyze/analyze_ia_report_[periodo].html/.csv/.parquet | relatório com motivo da LLM | src/analyze_ia.py | analista, export_xlsx.py (parquet) |
+| output/relatorio_[periodo].xlsx | relatório xlsx com campos da base de pagamentos e base_bp | src/export_xlsx.py | analista |
+| output/probabilidades_notas.txt | notas do k cego e métricas de confiança | src/probability.py | analista |
 
 ## 4. Artifacts existentes em model_artifacts
 
@@ -59,6 +77,7 @@ Observacao operacional (kdeadaptive): o payload joblib inclui threshold, thresho
 - dict_iqr.json
 - ruler.json
 - result_benford.json
+- output/benford_score.json
 - dict_account_autoencoder.json
 - dict_unit_autoencoder.json
 - dict_destino_ik.json
@@ -85,4 +104,5 @@ Observacao operacional (kdeadaptive): o payload joblib inclui threshold, thresho
 ## 5. Status operacional (as-is)
 
 - ACTIVE: outputs por modelo, payloads, meta, dict_iqr, ruler, result_benford, dicts IK, dicts TCN.
-- TRANSITION: dicts AE ainda coexistem com IK (analyze_contamination usa AE; IF/EIF/LOF/kNN usam IK).
+- ACTIVE (por família): dicts AE e TCN usados só pelos próprios autoencoders; dicts IK usados por IF/EIF/LOF/kNN (analyze_contamination lê apenas os .joblib dos modelos).
+- Nomes herdados do projeto contábil de referência: `dict_account_*`/`dict_unit_*` e `*_account_idx.npy`/`*_unit_idx.npy` referem-se a `destino` e `area_depto`, respectivamente.

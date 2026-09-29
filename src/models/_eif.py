@@ -1,10 +1,11 @@
-﻿from __future__ import annotations
+from __future__ import annotations
 
-from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any
+import hashlib
 import json
+import os
 import sys
 
 _THIS = Path(__file__).resolve()
@@ -12,15 +13,12 @@ SRC_DIR = _THIS.parents[1]
 if str(SRC_DIR) not in sys.path:
 	sys.path.insert(0, str(SRC_DIR))
 
-if __name__ == "__main__":
-	# Garante identidade de modulo estavel para serializacao do modelo customizado.
-	sys.modules.setdefault("models._eif", sys.modules[__name__])
-
 import joblib
 import numpy as np
 import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
+from sklearn.preprocessing import StandardScaler
 from tqdm import tqdm
 
 from config import (
@@ -29,24 +27,31 @@ from config import (
 	EIF_MAX_DEPTH,
 	EIF_MAX_SAMPLES,
 	EIF_N_ESTIMATORS,
+	EIF_N_JOBS,
 	EIF_RANDOM_STATE,
 	EIF_SCORE_BATCH_SIZE,
 	EIF_THRESHOLD_STABILITY_ALERT,
 	EIF_TRAINING_ROWS_CAP,
 	FEATURE_ABS_CLIP,
-	ISOFOR_FEATURE_COLUMNS,
+	HOLDOUT_DIAGNOSTICS,
 	OOV_TOKEN,
+	TEST_HOLDOUT_MONTHS,
 )
-from helpers import get_drift_logger, get_general_logger, log_drift_event, pipeline_step, _format_brl_series
+from helpers import get_drift_logger, get_general_logger, log_drift_event, log_execution_event
+# EIFTree/ExtendedIsolationForest/_c_factor sao re-exportados (analyze_contamination, artefatos e testes usam models._eif.*).
+from models._eif_core import EIFTree, ExtendedIsolationForest, _c_factor, decision_function_batched
+from models._neighbors_core import unique_rows
 from paths import (
 	DICT_DESTINO_IK_PATH,
+	DICT_DESTINO_IK_TRAIN_PATH,
 	DICT_IQR_PATH,
 	DICT_AREA_DEPTO_IK_PATH,
+	DICT_AREA_DEPTO_IK_TRAIN_PATH,
 	EIF_META_PATH,
 	EIF_MODEL_PATH,
 	EIF_OUTPUT_CSV_PATH,
 	EIF_OUTPUT_PARQUET_PATH,
-	MODELS_DIR,
+	MODEL_ARTIFACTS_DIR,
 	OUTPUT_DIR,
 	PANEL_SCORE_PATH,
 	PANEL_TEST_PATH,
@@ -54,6 +59,10 @@ from paths import (
 )
 
 
+# C1: dicionarios IK ajustados SO no painel_train (train_embedding_ik.py), usados apenas pelo EIF auxiliar do
+# diagnostico fora da amostra (paths.DICT_DESTINO_IK_TRAIN_PATH / DICT_AREA_DEPTO_IK_TRAIN_PATH).
+HOLDOUT_IK_DICTS_TRAIN = "train (ajustados so no painel_train)"
+HOLDOUT_IK_DICTS_FULL = "train+test (otimista)"
 TRAIN_PATH = PANEL_TRAIN_PATH
 TEST_PATH = PANEL_TEST_PATH
 SCORE_PATH = PANEL_SCORE_PATH
@@ -61,6 +70,18 @@ MODEL_PATH = EIF_MODEL_PATH
 MODEL_META_PATH = EIF_META_PATH
 OUTPUT_CSV_PATH = EIF_OUTPUT_CSV_PATH
 OUTPUT_PARQUET_PATH = EIF_OUTPUT_PARQUET_PATH
+# 2: mont_mi_z em treino e score, StandardScaler das escalares, sha256 dos dicionarios IK e contamination no payload.
+SCORE_ONLY_SCHEMA_VERSION = 2
+RETRAIN_HINT = "Reexecute o treino: python src/models/_eif.py"
+RECALIBRATE_HINT = "Para aplicar o valor do config sem retreinar: python src/models/_eif.py --recalibrate"
+# Graus de referencia persistidos para --recalibrate (recalcula o threshold sem retreino).
+RECALIBRATION_SCHEMA_VERSION = 1
+RECALIBRATION_RULE = (
+	"threshold_decision = np.quantile(-reference['train_degree'], q=contamination) (decision_function do conjunto "
+	"de ajuste, float32 exato); threshold_degree = -threshold_decision; anomaly_rate_train = fracao de "
+	"decision < threshold_decision; atipico = atipico_degree > threshold_degree"
+)
+HOLDOUT_METHOD = "modelo auxiliar ajustado so no painel_train; painel_test = ultimos TEST_HOLDOUT_MONTHS meses"
 
 SCALAR_FEATURES = [
 	"mont_mi_z",
@@ -71,7 +92,24 @@ SCALAR_FEATURES = [
 	"e_primeiro",
 	"log1p_var_median_3m",
 ]
+# Preenchimento de NaN/inf antes da padronizacao (log1p_var_median_3m e NaN sem historico na janela -> 0.0).
+SCALAR_FILL_VALUES = {
+	"mont_mi_z": 0.0,
+	"tipo_doc_hot": 0.0,
+	"sin_data": 0.0,
+	"cos_data": 0.0,
+	"dias_ultimo": -1.0,
+	"e_primeiro": 0.0,
+	"log1p_var_median_3m": 0.0,
+}
+# mont_mi_z ja chega padronizado pela regua robusta (media/desvio do painel_train winsorizado, src/features.py);
+# reescala-lo pelo desvio bruto (inflado pelas caudas contabeis) comprimiria os desvios moderados do montante.
+# No StandardScaler persistido essas colunas ficam como identidade (mean_=0, scale_=1, var_=1).
+PASSTHROUGH_FEATURES = ["mont_mi_z"]
+PASSTHROUGH_NOTE = "mont_mi_z ja padronizado pela regua winsorizada do painel_train; fora da reescala (identidade no feature_scaler)"
 CATEGORY_FEATURES = ["destino", "area_depto"]
+EIF_FEATURE_COLUMNS = SCALAR_FEATURES + CATEGORY_FEATURES
+REFERENCE_BASE_COLUMN = "mont_mi"
 OUTPUT_COLUMNS = [
 	"id",
 	"emp",
@@ -87,443 +125,606 @@ OUTPUT_COLUMNS = [
 	"avg",
 	"median",
 ]
-LOAD_COLUMNS = sorted(
-	set(
-		OUTPUT_COLUMNS
-		+ [
-			"tipo_doc_hot",
-			"sin_data",
-			"cos_data",
-			"dias_ultimo",
-			"e_primeiro",
-			"log1p_var_median_3m",
-			"mont_mi_w",
-			"mont_mi_wz",
-		]
-	)
-)
+REQUIRED_COLUMNS = ["id", "emp", "no_doc", "tipo_doc", "destino", "area_depto", "data_lancto", "mont_mi", *SCALAR_FEATURES]
+LOAD_COLUMNS = sorted(set(OUTPUT_COLUMNS + SCALAR_FEATURES))
 
 
-def _c_factor(n: int) -> float:
-	"""Executa a rotina c factor da etapa."""
-	if n <= 1:
-		return 0.0
-	return float(2.0 * (np.log(n - 1.0) + 0.5772156649) - 2.0 * (n - 1.0) / n)
+def main(score_only: bool = False, train_only: bool = False, recalibrate: bool = False) -> None:
+	"""Ponto de entrada: treino e depois score (padrao), apenas treino (--train-only), apenas score (--score-only)
+	ou apenas recalibracao do threshold com a contamination do config (--recalibrate, sem retreino nem paineis).
+
+	O treino nunca le o painel_score; o padrao equivale a --train-only seguido de --score-only.
+	"""
+	if sum(bool(flag) for flag in (score_only, train_only, recalibrate)) > 1:
+		raise ValueError("score_only, train_only e recalibrate sao mutuamente exclusivos")
+	if recalibrate:
+		recalibrate_pipeline()
+		return
+	if score_only:
+		score_pipeline()
+		return
+	train_pipeline()
+	if train_only:
+		return
+	score_pipeline()
 
 
-@dataclass
-class EIFTree:
-	d: int
-	max_depth: int
-
-	def __post_init__(self) -> None:
-		"""Executa a rotina post init da etapa."""
-		max_nodes = (1 << (self.max_depth + 1)) - 1
-		self.normals = np.zeros((max_nodes, self.d), dtype=np.float32)
-		self.intercepts = np.zeros((max_nodes,), dtype=np.float32)
-		self.left_child = np.full((max_nodes,), -1, dtype=np.int32)
-		self.right_child = np.full((max_nodes,), -1, dtype=np.int32)
-		self.leaf_sizes = np.zeros((max_nodes,), dtype=np.int32)
-		self.n_nodes = 0
-
-	def fit(self, X: np.ndarray, rng: np.random.Generator) -> None:
-		"""Ajusta a rotina principal da funcao."""
-		n = int(X.shape[0])
-		indices = np.arange(n, dtype=np.int32)
-		self._build(X, indices, depth=0, rng=rng)
-
-	def _build(self, X: np.ndarray, indices: np.ndarray, depth: int, rng: np.random.Generator) -> int:
-		"""Executa a rotina build da etapa."""
-		node = int(self.n_nodes)
-		self.n_nodes += 1
-
-		n_points = int(indices.size)
-		if n_points <= 1 or depth >= self.max_depth:
-			self.leaf_sizes[node] = n_points
-			return node
-
-		normal = rng.normal(loc=0.0, scale=1.0, size=self.d).astype(np.float64)
-		norm = float(np.linalg.norm(normal))
-		if not np.isfinite(norm) or norm <= 0.0:
-			self.leaf_sizes[node] = n_points
-			return node
-		normal = normal / norm
-
-		X_sub = X[indices]
-		proj = np.dot(X_sub, normal)
-		p_min = float(np.min(proj))
-		p_max = float(np.max(proj))
-		if (not np.isfinite(p_min)) or (not np.isfinite(p_max)) or p_min == p_max:
-			self.leaf_sizes[node] = n_points
-			return node
-
-		intercept = float(rng.uniform(p_min, p_max))
-		go_left = proj <= intercept
-		if bool(go_left.all()) or bool((~go_left).all()):
-			self.leaf_sizes[node] = n_points
-			return node
-
-		left_idx = indices[go_left]
-		right_idx = indices[~go_left]
-
-		self.normals[node] = normal.astype(np.float32, copy=False)
-		self.intercepts[node] = np.float32(intercept)
-		left_child = self._build(X, left_idx, depth + 1, rng)
-		right_child = self._build(X, right_idx, depth + 1, rng)
-		self.left_child[node] = np.int32(left_child)
-		self.right_child[node] = np.int32(right_child)
-		return node
-
-	def path_lengths_vectorized(self, X_new: np.ndarray, c_cache: np.ndarray) -> np.ndarray:
-		"""Executa a rotina path lengths vectorized da etapa."""
-		n = int(X_new.shape[0])
-		if n == 0:
-			return np.empty((0,), dtype=np.float32)
-
-		nodes = np.zeros((n,), dtype=np.int32)
-		depths = np.zeros((n,), dtype=np.float32)
-		active = np.ones((n,), dtype=bool)
-		max_steps = self.max_depth + 2
-
-		for _ in range(max_steps):
-			if not bool(active.any()):
-				break
-
-			active_idx = np.where(active)[0]
-			node_idx = nodes[active_idx]
-			left_idx = self.left_child[node_idx]
-			right_idx = self.right_child[node_idx]
-			leaf_mask = (left_idx < 0) | (right_idx < 0)
-
-			if bool(leaf_mask.any()):
-				leaf_rows = active_idx[leaf_mask]
-				leaf_nodes = node_idx[leaf_mask]
-				leaf_sizes = self.leaf_sizes[leaf_nodes]
-				leaf_sizes = np.clip(leaf_sizes, 0, len(c_cache) - 1)
-				depths[leaf_rows] += c_cache[leaf_sizes].astype(np.float32, copy=False)
-				active[leaf_rows] = False
-
-			non_leaf_mask = ~leaf_mask
-			if not bool(non_leaf_mask.any()):
-				continue
-
-			rows = active_idx[non_leaf_mask]
-			current_nodes = node_idx[non_leaf_mask]
-			depths[rows] += 1.0
-			projections = np.einsum(
-				"ij,ij->i",
-				X_new[rows],
-				self.normals[current_nodes],
-				dtype=np.float64,
-			)
-			go_left = projections <= self.intercepts[current_nodes].astype(np.float64, copy=False)
-			next_nodes = np.where(go_left, self.left_child[current_nodes], self.right_child[current_nodes]).astype(np.int32, copy=False)
-			nodes[rows] = next_nodes
-
-		if bool(active.any()):
-			active_idx = np.where(active)[0]
-			node_idx = nodes[active_idx]
-			leaf_sizes = self.leaf_sizes[node_idx]
-			leaf_sizes = np.clip(leaf_sizes, 0, len(c_cache) - 1)
-			depths[active_idx] += c_cache[leaf_sizes].astype(np.float32, copy=False)
-
-		return depths
+def _warn(logger: Any, process_step: str, message: str) -> None:
+	"""Aviso visivel no console e registrado como evento JSON no pipeline_log."""
+	print(f"AVISO: {message}")
+	log_execution_event(logger, executed_file=__file__, process_step=process_step, start_time=None, end_time=datetime.now(), result=f"AVISO: {message}")
 
 
-class ExtendedIsolationForest:
-	def __init__(
-		self,
-		*,
-		n_estimators: int,
-		max_samples: int,
-		max_depth: int,
-		contamination: float,
-		random_state: int,
-	) -> None:
-		"""Executa a rotina init da etapa."""
-		self.n_estimators = int(n_estimators)
-		self.max_samples = int(max_samples)
-		self.max_depth = int(max_depth)
-		self.contamination = float(contamination)
-		self.random_state = int(random_state)
-		self.trees: list[EIFTree] = []
-		self.max_samples_resolved = 0
-		self.d = 0
-		self._c_cache = np.zeros((2,), dtype=np.float64)
-
-	def fit(self, X: np.ndarray) -> "ExtendedIsolationForest":
-		"""Ajusta a rotina principal da funcao."""
-		X = np.asarray(X, dtype=np.float32)
-		if X.ndim != 2:
-			raise ValueError("X deve ser bidimensional.")
-		n_samples, d = X.shape
-		if n_samples <= 0:
-			raise ValueError("X deve conter pelo menos uma linha.")
-
-		self.d = int(d)
-		# c_factor(n) so e definido para n >= 2 (n=0 e n=1 produzem 0.0 e geram
-		# divisao por zero no scoring). Forca-se max_samples_resolved >= 2.
-		if n_samples < 2:
-			raise ValueError(
-				"EIF requer pelo menos 2 amostras para treinar (c_factor degenerado para n<2)."
-			)
-		self.max_samples_resolved = int(min(max(self.max_samples, 2), n_samples))
-		self._c_cache = np.array([_c_factor(i) for i in range(self.max_samples_resolved + 1)], dtype=np.float64)
-		rng = np.random.default_rng(self.random_state)
-
-		self.trees = []
-		for _ in range(self.n_estimators):
-			if n_samples <= self.max_samples_resolved:
-				sample_idx = np.arange(n_samples, dtype=np.int32)
-			else:
-				sample_idx = rng.choice(n_samples, size=self.max_samples_resolved, replace=False).astype(np.int32)
-			X_sub = X[sample_idx]
-			tree = EIFTree(d=self.d, max_depth=self.max_depth)
-			tree.fit(X_sub, rng)
-			self.trees.append(tree)
-		return self
-
-	def score_samples(self, X: np.ndarray) -> np.ndarray:
-		"""Pontua samples."""
-		return self.decision_function(X)
-
-	def decision_function(self, X: np.ndarray) -> np.ndarray:
-		"""Executa a rotina decision function da etapa."""
-		if len(self.trees) == 0:
-			raise ValueError("Modelo EIF nao treinado.")
-		X = np.asarray(X, dtype=np.float32)
-		if X.ndim != 2:
-			raise ValueError("X deve ser bidimensional.")
-		if X.shape[1] != self.d:
-			raise ValueError(f"Dimensao de X divergente: esperado {self.d}, recebido {X.shape[1]}.")
-
-		lengths = np.zeros((X.shape[0],), dtype=np.float64)
-		for tree in self.trees:
-			lengths += tree.path_lengths_vectorized(X, self._c_cache).astype(np.float64, copy=False)
-
-		mean_lengths = lengths / float(max(len(self.trees), 1))
-		c_max = _c_factor(self.max_samples_resolved)
-		if c_max <= 0.0:
-			anomaly_score = np.ones_like(mean_lengths, dtype=np.float64)
-		else:
-			anomaly_score = np.power(2.0, -mean_lengths / c_max)
-		# Align with sklearn IF sign: lower decision means more anomalous.
-		return (-anomaly_score).astype(np.float32, copy=False)
+def _report_error(logger: Any, process_step: str, exc: BaseException) -> None:
+	"""Erro de validacao em stderr e como evento JSON no pipeline_log (a excecao e relancada por quem chama)."""
+	print(f"ERRO: {exc}", file=sys.stderr)
+	log_execution_event(logger, executed_file=__file__, process_step=process_step, start_time=None, end_time=datetime.now(), result=f"ERRO: {exc}")
 
 
-# Mantem caminho de serializacao estavel ao salvar via execucao direta do arquivo.
-EIFTree.__module__ = "models._eif"
-ExtendedIsolationForest.__module__ = "models._eif"
-
-
-def main() -> None:
-	"""Executa o fluxo principal deste modulo."""
+def train_pipeline() -> None:
+	"""Treina EIF com train+test (threshold no treino) e persiste o artefato; nao le o painel_score (score em score_pipeline)."""
 	logger = get_general_logger(__file__)
-	drift_logger = get_drift_logger()
-	total_steps = 8
+	total_steps = 7
+
+	def _log_step(step_idx: int, step_name: str, step_start: datetime, result: str) -> None:
+		log_execution_event(
+			logger,
+			executed_file=__file__,
+			process_step=f"{step_idx}/{total_steps} - {step_name}",
+			start_time=step_start,
+			end_time=datetime.now(),
+			result=result,
+		)
 
 	with tqdm(total=total_steps, desc="Pipeline EIF", unit="etapa") as pbar:
-		with pipeline_step(logger, __file__, pbar, 1, total_steps, "carregar paineis") as ctx:
-			train_df, test_df, score_df = _load_panels()
-			ctx.result = f"train={len(train_df)}; test={len(test_df)}; score={len(score_df)}"
+		step_start = datetime.now()
+		train_df, test_df = _load_panels()
+		_log_step(1, "carregar paineis", step_start, f"train={len(train_df)}; test={len(test_df)}")
+		pbar.update(1)
 
-		with pipeline_step(logger, __file__, pbar, 2, total_steps, "validar colunas obrigatorias") as ctx:
+		step_start = datetime.now()
+		try:
 			_validate_required_columns(train_df, "painel_train")
 			_validate_required_columns(test_df, "painel_test")
-			_validate_required_columns(score_df, "painel_score")
-			ctx.result = "validacao_ok"
+		except KeyError as exc:
+			_report_error(logger, f"2/{total_steps} - validar colunas obrigatorias", exc)
+			raise
+		_log_step(2, "validar colunas obrigatorias", step_start, "validacao_ok")
+		pbar.update(1)
 
-		with pipeline_step(logger, __file__, pbar, 3, total_steps, "carregar dicionarios de embedding ik") as ctx:
-			account_dict = _load_embedding_dictionary(DICT_DESTINO_IK_PATH, "destino")
-			unit_dict = _load_embedding_dictionary(DICT_AREA_DEPTO_IK_PATH, "area_depto")
-			embedding_meta = {
-				"account_dim": int(account_dict["embedding_dim"]),
-				"unit_dim": int(unit_dict["embedding_dim"]),
-				"account_categories": int(account_dict["total_categories"]),
-				"unit_categories": int(unit_dict["total_categories"]),
-			}
-			ctx.result = f"account_dim={embedding_meta['account_dim']}; unit_dim={embedding_meta['unit_dim']}"
+		step_start = datetime.now()
+		account_dict = _load_embedding_dictionary(DICT_DESTINO_IK_PATH, "destino")
+		unit_dict = _load_embedding_dictionary(DICT_AREA_DEPTO_IK_PATH, "area_depto")
+		embedding_meta = {
+			"account_dim": int(account_dict["embedding_dim"]),
+			"unit_dim": int(unit_dict["embedding_dim"]),
+			"account_categories": int(account_dict["total_categories"]),
+			"unit_categories": int(unit_dict["total_categories"]),
+		}
+		embedding_hashes = _embedding_hashes(account_dict, unit_dict)
+		_log_step(
+			3,
+			"carregar dicionarios de embedding ik",
+			step_start,
+			f"account_dim={embedding_meta['account_dim']}; unit_dim={embedding_meta['unit_dim']}",
+		)
+		pbar.update(1)
 
-		with pipeline_step(logger, __file__, pbar, 4, total_steps, "preparar base de treino") as ctx:
-			train_full = pd.concat([train_df, test_df], axis=0, ignore_index=True)
-			train_full = _prepare_reference_keys(train_full)
-			score_df = _prepare_reference_keys(score_df)
-			test_df = _prepare_reference_keys(test_df)
-			training_meta = _collect_training_metadata(train_full)
-			train_fit_df = _downsample_training_frame(train_full)
-			del train_df
-			ctx.result = f"treino_total={training_meta['training_rows_total']}; ajuste={len(train_fit_df)}"
+		step_start = datetime.now()
+		train_full = pd.concat([train_df, test_df], axis=0, ignore_index=True)
+		train_full = _prepare_reference_keys(train_full)
+		training_meta = _collect_training_metadata(train_full)
+		train_fit_df = _downsample_training_frame(train_full)
+		training_meta["training_rows_fit"] = int(len(train_fit_df))
+		del train_full
+		_log_step(
+			4,
+			"preparar base de treino",
+			step_start,
+			f"treino_total={training_meta['training_rows_total']}; ajuste={len(train_fit_df)}",
+		)
+		pbar.update(1)
 
-		with pipeline_step(logger, __file__, pbar, 5, total_steps, "treinar eif") as ctx:
-			X_train, feature_names, embedding_sizes = _prepare_model_matrix(train_fit_df, account_dict, unit_dict)
-			model = ExtendedIsolationForest(
-				n_estimators=EIF_N_ESTIMATORS,
-				max_samples=EIF_MAX_SAMPLES,
-				max_depth=EIF_MAX_DEPTH,
-				contamination=EIF_CONTAMINATION,
-				random_state=EIF_RANDOM_STATE,
+		# Antes do ajuste final: o auxiliar e descartado aqui, entao nunca ha duas florestas em memoria.
+		step_start = datetime.now()
+		holdout_degrees: dict[str, np.ndarray] | None = None
+		if HOLDOUT_DIAGNOSTICS:
+			holdout_account_dict, holdout_unit_dict, holdout_ik = _load_holdout_embedding_dictionaries(account_dict, unit_dict)
+			if holdout_ik["holdout_ik_dicts"] == HOLDOUT_IK_DICTS_FULL:
+				_warn(logger, f"5/{total_steps} - diagnosticos fora da amostra", _holdout_ik_fallback_message())
+			holdout, holdout_degrees = _compute_holdout_diagnostics(
+				_prepare_reference_keys(train_df),
+				_prepare_reference_keys(test_df),
+				holdout_account_dict,
+				holdout_unit_dict,
 			)
-			model.fit(X_train)
-			train_scores_decision = model.decision_function(X_train)
-			threshold_decision = float(np.quantile(train_scores_decision.astype(np.float64), q=float(EIF_CONTAMINATION)))
-			threshold_degree = float(-threshold_decision)
-			anomaly_rate_train = float((train_scores_decision < threshold_decision).mean())
-			ctx.result = (
+			holdout.update(holdout_ik)
+			del holdout_account_dict, holdout_unit_dict
+			if holdout.get("skipped_reason"):
+				_warn(logger, f"5/{total_steps} - diagnosticos fora da amostra", str(holdout["skipped_reason"]))
+			holdout_result = _format_holdout_log(holdout)
+		else:
+			holdout = _holdout_diagnostics_block(enabled=False)
+			holdout_result = "diagnosticos desativados (HOLDOUT_DIAGNOSTICS=False)"
+		del train_df
+		del test_df
+		_log_step(5, "diagnosticos fora da amostra (eif auxiliar so no painel_train)", step_start, holdout_result)
+		pbar.update(1)
+
+		step_start = datetime.now()
+		feature_scaler = _fit_feature_scaler(train_fit_df)
+		X_train, feature_names, embedding_sizes = _prepare_model_matrix(train_fit_df, account_dict, unit_dict, feature_scaler)
+		del train_fit_df
+		model = _fit_eif(X_train)
+		threshold_decision, anomaly_rate_train, train_degree = _train_threshold_decision(model, X_train)
+		del X_train
+		threshold_degree = float(-threshold_decision)
+		_log_step(
+			6,
+			"treinar eif final (train+test)",
+			step_start,
+			(
 				f"max_samples_resolvido={model.max_samples_resolved}; "
 				f"threshold_degree={threshold_degree:.6f}; "
 				f"anomaly_rate_train={anomaly_rate_train:.6f}"
-			)
+			),
+		)
+		pbar.update(1)
 
-		with pipeline_step(logger, __file__, pbar, 6, total_steps, "calibrar threshold no painel_test") as ctx:
-			threshold_test_decision, n_test_calibrated, anomaly_rate_test = _calibrate_threshold_test(model, test_df, account_dict, unit_dict)
-			threshold_test_calibrated_decision = float(threshold_test_decision)
-			threshold_test_calibrated_degree = float(-threshold_test_decision)
-			threshold_delta_abs = abs(threshold_degree - threshold_test_calibrated_degree)
-			threshold_delta_rel = threshold_delta_abs / threshold_degree if abs(threshold_degree) > 0.0 else 0.0
-			threshold_stability_warning = bool(threshold_delta_rel > float(EIF_THRESHOLD_STABILITY_ALERT))
-			ctx.result = (
-				f"threshold_test_calibrated_degree={threshold_test_calibrated_degree:.6f}; "
-				f"n_test_calibrated={n_test_calibrated}; "
-				f"anomaly_rate_test={anomaly_rate_test:.6f}; "
-				f"threshold_delta_rel={threshold_delta_rel:.6f}; "
-				f"threshold_stability_warning={threshold_stability_warning}"
-			)
+		step_start = datetime.now()
+		_persist_model(
+			model=model,
+			feature_scaler=feature_scaler,
+			feature_names=feature_names,
+			embedding_sizes=embedding_sizes,
+			embedding_meta=embedding_meta,
+			embedding_hashes=embedding_hashes,
+			training_meta=training_meta,
+			threshold_degree=threshold_degree,
+			threshold_decision=threshold_decision,
+			anomaly_rate_train=anomaly_rate_train,
+			holdout_diagnostics=holdout,
+			recalibration=_build_recalibration(train_degree, holdout_degrees),
+		)
+		_log_step(7, "persistir modelo", step_start, f"threshold_degree={threshold_degree:.6f}")
+		pbar.update(1)
 
-		with pipeline_step(logger, __file__, pbar, 7, total_steps, "pontuar score") as ctx:
-			result_df = _predict_eif(
-				model=model,
-				score_df=score_df,
-				account_dict=account_dict,
-				unit_dict=unit_dict,
-				threshold_degree=threshold_degree,
+	print(f"Modelo salvo: {MODEL_PATH}")
+	print(f"Metadados salvos: {MODEL_META_PATH}")
+
+
+def score_pipeline() -> None:
+	"""Pontua apenas painel_score com o artefato treinado em model_artifacts/, sem treinar.
+
+	Nao altera nenhum artefato: grava somente output/eif.csv|.parquet e logs.
+	Threshold, media e mediana globais vem do artefato (nunca recalculados).
+	"""
+	logger = get_general_logger(__file__)
+	drift_logger = get_drift_logger()
+	total_steps = 6
+
+	def _log_step(step_idx: int, step_name: str, step_start: datetime, result: str) -> None:
+		log_execution_event(
+			logger,
+			executed_file=__file__,
+			process_step=f"score-only {step_idx}/{total_steps} - {step_name}",
+			start_time=step_start,
+			end_time=datetime.now(),
+			result=result,
+		)
+
+	with tqdm(total=total_steps, desc="Pipeline EIF (score-only)", unit="etapa") as pbar:
+		step_start = datetime.now()
+		_check_score_only_files()
+		try:
+			meta = _load_score_meta()
+			payload = _load_model_payload(MODEL_PATH)
+		except (RuntimeError, ValueError) as exc:
+			_report_error(logger, f"score-only 1/{total_steps} - carregar artefato", exc)
+			raise
+		model = payload["model"]
+		feature_scaler = payload["feature_scaler"]
+		threshold_degree = float(payload["threshold_degree"])
+		artifact_contamination = float(payload["contamination"])
+		if artifact_contamination != float(EIF_CONTAMINATION):
+			_warn(
+				logger,
+				f"score-only 1/{total_steps} - contamination",
+				(
+					f"EIF_CONTAMINATION do config ({float(EIF_CONTAMINATION)}) difere da contamination do artefato "
+					f"({artifact_contamination}); o threshold do artefato (calibrado com {artifact_contamination}) sera usado. "
+					f"{RECALIBRATE_HINT}"
+				),
 			)
-			all_stats = _compute_degree_stats(result_df["atipico_degree"].to_numpy(dtype=np.float32, copy=False))
-			anomaly_stats = _compute_degree_stats(
-				result_df.loc[result_df["atipico"] == 1, "atipico_degree"].to_numpy(dtype=np.float32, copy=False)
-			)
-			log_drift_event(
-				drift_logger,
-				executed_file=__file__,
-				model_name="eif",
-				stage="score",
-				stats_all=all_stats,
-				stats_anomalies=anomaly_stats,
-				extra={
-					"threshold_degree": threshold_degree,
-					"threshold_decision": threshold_decision,
-					"threshold_test_calibrated_decision": threshold_test_calibrated_decision,
-					"threshold_test_calibrated_degree": threshold_test_calibrated_degree,
-					"anomaly_rate_train": anomaly_rate_train,
-					"anomaly_rate_test": anomaly_rate_test,
-					"n_test_calibrated": n_test_calibrated,
-					"contamination": float(EIF_CONTAMINATION),
-					"score_rows": int(len(result_df)),
-					"anomaly_rows": int((result_df["atipico"] == 1).sum()),
-				},
-			)
-			ctx.result = (
+		_log_step(
+			1,
+			"carregar artefato",
+			step_start,
+			f"modelo={MODEL_PATH}; treinado_em={meta.get('created_at')}; threshold_degree={threshold_degree:.6f}",
+		)
+		pbar.update(1)
+
+		step_start = datetime.now()
+		score_df = _load_score_panel()
+		try:
+			_validate_required_columns(score_df, "painel_score")
+		except KeyError as exc:
+			_report_error(logger, f"score-only 2/{total_steps} - validar painel_score", exc)
+			raise
+		score_df = _prepare_reference_keys(score_df)
+		_log_step(2, "carregar painel_score", step_start, f"score={len(score_df)}")
+		pbar.update(1)
+
+		step_start = datetime.now()
+		account_dict = _load_embedding_dictionary(DICT_DESTINO_IK_PATH, "destino")
+		unit_dict = _load_embedding_dictionary(DICT_AREA_DEPTO_IK_PATH, "area_depto")
+		try:
+			_validate_score_payload(payload, account_dict, unit_dict)
+		except (RuntimeError, ValueError) as exc:
+			_report_error(logger, f"score-only 3/{total_steps} - validar compatibilidade do artefato", exc)
+			raise
+		_log_step(3, "validar compatibilidade do artefato", step_start, f"features={len(payload['feature_names'])}")
+		pbar.update(1)
+
+		step_start = datetime.now()
+		result_df = _predict_eif(
+			model=model,
+			score_df=score_df,
+			account_dict=account_dict,
+			unit_dict=unit_dict,
+			feature_scaler=feature_scaler,
+			threshold_degree=threshold_degree,
+		)
+		all_stats = _compute_degree_stats(result_df["atipico_degree"].to_numpy(dtype=np.float32, copy=False))
+		anomaly_stats = _compute_degree_stats(
+			result_df.loc[result_df["atipico"] == 1, "atipico_degree"].to_numpy(dtype=np.float32, copy=False)
+		)
+		log_drift_event(
+			drift_logger,
+			executed_file=__file__,
+			model_name="eif",
+			stage="score_only",
+			stats_all=all_stats,
+			stats_anomalies=anomaly_stats,
+			extra={
+				"threshold_degree": threshold_degree,
+				"threshold_decision": float(-threshold_degree),
+				"contamination": artifact_contamination,
+				"config_contamination": float(EIF_CONTAMINATION),
+				"score_rows": int(len(result_df)),
+				"anomaly_rows": int((result_df["atipico"] == 1).sum()),
+				"model_created_at": meta.get("created_at"),
+				"anomaly_rate_train": meta.get("anomaly_rate_train"),
+				"holdout_diagnostics": meta.get("holdout_diagnostics"),
+			},
+		)
+		_log_step(
+			4,
+			"pontuar score",
+			step_start,
+			(
 				f"atipicos={int(result_df['atipico'].sum())}; "
 				f"threshold_degree={threshold_degree:.6f}; "
 				f"p95={all_stats['p95']:.6f}; max={all_stats['max']:.6f}"
-			)
+			),
+		)
+		pbar.update(1)
 
-		with pipeline_step(logger, __file__, pbar, 8, total_steps, "persistir modelo e saidas") as ctx:
-			dict_pair_df = _load_iqr_dictionary(DICT_IQR_PATH)
-			result_df = _enrich_with_reference_stats(
-				result_df,
-				dict_pair_df,
-			)
-			anomaly_rows = int((result_df["atipico"] == 1).sum())
-			result_df = result_df.loc[result_df["atipico"] == 1, OUTPUT_COLUMNS].copy()
-			_persist_model(
-				model=model,
-				feature_names=feature_names,
-				embedding_sizes=embedding_sizes,
-				embedding_meta=embedding_meta,
-				training_meta=training_meta,
-				threshold_degree=threshold_degree,
-				threshold_decision=threshold_decision,
-				threshold_test_calibrated_decision=threshold_test_calibrated_decision,
-				threshold_test_calibrated_degree=threshold_test_calibrated_degree,
-				threshold_delta_abs=threshold_delta_abs,
-				threshold_delta_rel=threshold_delta_rel,
-				threshold_stability_warning=threshold_stability_warning,
-				anomaly_rate_train=anomaly_rate_train,
-				anomaly_rate_test=anomaly_rate_test,
-				n_test_calibrated=n_test_calibrated,
-				score_rows=int(len(score_df)),
-				anomaly_rows=anomaly_rows,
-				drift_stats_all=all_stats,
-				drift_stats_anomalies=anomaly_stats,
-			)
-			_save_outputs(result_df)
-			ctx.result = f"parquet_registros={len(result_df)}"
+		step_start = datetime.now()
+		dict_pair_df, dict_1d_df = _load_iqr_dictionary(DICT_IQR_PATH)
+		result_df = result_df.loc[result_df["atipico"] == 1].copy()
+		result_df = _enrich_with_reference_stats(
+			result_df,
+			dict_pair_df,
+			dict_1d_df,
+			float(meta["global_avg"]),
+			float(meta["global_median"]),
+		)[OUTPUT_COLUMNS]
+		_log_step(5, "enriquecer referencias e filtrar", step_start, f"saida_parquet={len(result_df)}")
+		pbar.update(1)
+
+		step_start = datetime.now()
+		_save_outputs(result_df)
+		_log_step(6, "salvar saidas", step_start, f"parquet_registros={len(result_df)}")
+		pbar.update(1)
 
 	print(f"CSV salvo: {OUTPUT_CSV_PATH}")
 	print(f"Parquet salvo: {OUTPUT_PARQUET_PATH}")
-	print(f"Modelo salvo: {MODEL_PATH}")
-	print(f"Metadados salvos: {MODEL_META_PATH}")
 	print(f"Total de registros atipicos: {len(result_df):,}")
+	print(f"Score (artefato: {MODEL_PATH}; treinado em {meta.get('created_at')})")
 
 
-def _load_panels() -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
-	"""Carrega os paineis de treino, teste e score a partir dos caminhos configurados."""
-	for path in [TRAIN_PATH, TEST_PATH, SCORE_PATH, DICT_IQR_PATH, DICT_DESTINO_IK_PATH, DICT_AREA_DEPTO_IK_PATH]:
+def recalibrate_pipeline() -> None:
+	"""Recalcula threshold_degree/threshold_decision (e o bloco holdout) com a EIF_CONTAMINATION do config, sem retreinar.
+
+	Le so o artefato (payload + meta; nenhum painel), aplica _threshold_decision_from_degrees aos graus de referencia
+	persistidos no treino e regrava payload e meta atomicamente. Contamination igual a do artefato: no-op.
+	"""
+	logger = get_general_logger(__file__)
+	step_start = datetime.now()
+	process_step = "recalibrate - recalcular threshold com a contamination do config"
+	for path in [MODEL_PATH, MODEL_META_PATH]:
 		if not path.exists():
 			raise FileNotFoundError(f"Arquivo nao encontrado: {path}")
-	return _read_panel(TRAIN_PATH), _read_panel(TEST_PATH), _read_panel(SCORE_PATH)
+	try:
+		payload = _load_model_payload(MODEL_PATH)
+		recalibration = _require_recalibration(payload)
+	except (RuntimeError, ValueError) as exc:
+		_report_error(logger, process_step, exc)
+		raise
+	with open(MODEL_META_PATH, "r", encoding="utf-8-sig") as fp:
+		meta = json.load(fp)
+	old_contamination = float(payload["contamination"])
+	new_contamination = float(EIF_CONTAMINATION)
+	old_threshold = float(payload["threshold_degree"])
+	if new_contamination == old_contamination:
+		message = f"contamination do config ({new_contamination}) igual a do artefato; nada a recalibrar (threshold_degree={old_threshold:.6f})"
+		print(f"Recalibracao: {message}")
+		log_execution_event(logger, executed_file=__file__, process_step=process_step, start_time=step_start, end_time=datetime.now(), result={"status": "no-op", "contamination": new_contamination, "threshold_degree": old_threshold})
+		return
+
+	threshold_decision, anomaly_rate_train = _threshold_decision_from_degrees(recalibration["reference"]["train_degree"], new_contamination)
+	threshold_decision = _require_finite("threshold_decision", threshold_decision)
+	new_threshold = _require_finite("threshold_degree", -threshold_decision)
+	payload["threshold_degree"] = new_threshold
+	payload["contamination"] = new_contamination
+
+	if recalibration.get("holdout") is not None:
+		# Campos que nao dependem da contamination (ex.: holdout_ik_dicts) sao preservados do meta.
+		holdout = {**dict(meta.get("holdout_diagnostics") or {}), **_holdout_from_degrees(recalibration["holdout"], new_contamination)}
+		for key in ["threshold_train_only", "threshold_test_calibrated", "anomaly_rate_test", "threshold_delta_abs", "threshold_delta_rel"]:
+			if holdout.get(key) is not None:
+				holdout[key] = _require_finite(f"holdout_diagnostics.{key}", holdout[key])
+	else:
+		holdout = {**dict(meta.get("holdout_diagnostics") or {}), "contamination": new_contamination}
+	recalibrated_at = datetime.now().isoformat(timespec="seconds")
+	meta.update(
+		{
+			"threshold_degree": new_threshold,
+			"threshold_decision": threshold_decision,
+			"contamination": new_contamination,
+			"anomaly_rate_train": _require_finite("anomaly_rate_train", anomaly_rate_train),
+			"holdout_diagnostics": holdout,
+			**_holdout_compat_keys(holdout),
+			"recalibrated_at": recalibrated_at,
+		}
+	)
+	meta.setdefault("parameters", {})["contamination"] = new_contamination
+	meta["recalibration_history"] = list(meta.get("recalibration_history") or []) + [
+		{
+			"at": recalibrated_at,
+			"contamination_anterior": old_contamination,
+			"threshold_anterior": old_threshold,
+			"contamination_nova": new_contamination,
+			"threshold_novo": new_threshold,
+		}
+	]
+	_atomic_write_artifacts(payload, meta)
+	result = {
+		"status": "recalibrado",
+		"contamination_anterior": old_contamination,
+		"contamination_nova": new_contamination,
+		"threshold_anterior": old_threshold,
+		"threshold_novo": new_threshold,
+		"holdout_recalculado": recalibration.get("holdout") is not None,
+	}
+	log_execution_event(logger, executed_file=__file__, process_step=process_step, start_time=step_start, end_time=datetime.now(), result=result)
+	print(
+		f"Recalibrado: contamination {old_contamination} -> {new_contamination}; "
+		f"threshold_degree {old_threshold:.6f} -> {new_threshold:.6f} ({MODEL_PATH})"
+	)
+
+
+def _require_recalibration(payload: dict[str, Any]) -> dict[str, Any]:
+	recalibration = payload.get("recalibration")
+	if not isinstance(recalibration, dict) or recalibration.get("schema_version") != RECALIBRATION_SCHEMA_VERSION:
+		found = recalibration.get("schema_version") if isinstance(recalibration, dict) else None
+		raise RuntimeError(
+			f"Artefato {MODEL_PATH} sem dados de recalibracao (recalibration.schema_version={found}, exigido "
+			f"{RECALIBRATION_SCHEMA_VERSION}). {RETRAIN_HINT}"
+		)
+	return recalibration
+
+
+def _atomic_write_artifacts(payload: dict[str, Any], meta: dict[str, Any]) -> None:
+	"""Regrava payload e meta via arquivo temporario + os.replace (nunca deixa arquivo parcial)."""
+	tmp_model = MODEL_PATH.with_name(MODEL_PATH.name + ".tmp")
+	tmp_meta = MODEL_META_PATH.with_name(MODEL_META_PATH.name + ".tmp")
+	try:
+		joblib.dump(payload, tmp_model, compress="lz4")  # type: ignore[arg-type]
+		with open(tmp_meta, "w", encoding="utf-8") as fp:
+			json.dump(meta, fp, ensure_ascii=True, indent=2, allow_nan=False)
+		os.replace(tmp_model, MODEL_PATH)
+		os.replace(tmp_meta, MODEL_META_PATH)
+	finally:
+		for tmp in (tmp_model, tmp_meta):
+			if tmp.exists():
+				tmp.unlink()
+
+
+def _load_panels() -> tuple[pd.DataFrame, pd.DataFrame]:
+	"""Paineis de treino (train, test); o painel_score e lido so no score_pipeline."""
+	for path in [TRAIN_PATH, TEST_PATH, DICT_DESTINO_IK_PATH, DICT_AREA_DEPTO_IK_PATH]:
+		if not path.exists():
+			raise FileNotFoundError(f"Arquivo nao encontrado: {path}")
+	return _read_panel(TRAIN_PATH), _read_panel(TEST_PATH)
+
+
+def _load_holdout_embedding_dictionaries(
+	account_dict: dict[str, Any],
+	unit_dict: dict[str, Any],
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+	"""Dicionarios IK do EIF auxiliar do diagnostico fora da amostra (contrato C1) e os campos do meta.
+
+	Preferencia: DICT_DESTINO_IK_TRAIN_PATH/DICT_AREA_DEPTO_IK_TRAIN_PATH (ajustados so no painel_train, sem ver o
+	painel_test). Ausente qualquer um deles: os dicionarios completos (train+test) do modelo final, com
+	holdout_ik_dicts = "train+test (otimista)" (os embeddings ja viram o periodo de teste). Devolve
+	(conta, area, {"holdout_ik_dicts": ..., "holdout_ik_dicts_sha256": ...}).
+	"""
+	train_paths = [Path(DICT_DESTINO_IK_TRAIN_PATH), Path(DICT_AREA_DEPTO_IK_TRAIN_PATH)]
+	if all(path.exists() for path in train_paths):
+		holdout_account = _load_embedding_dictionary(train_paths[0], "destino")
+		holdout_unit = _load_embedding_dictionary(train_paths[1], "area_depto")
+		return holdout_account, holdout_unit, {
+			"holdout_ik_dicts": HOLDOUT_IK_DICTS_TRAIN,
+			"holdout_ik_dicts_sha256": _embedding_hashes(holdout_account, holdout_unit),
+		}
+	return account_dict, unit_dict, {"holdout_ik_dicts": HOLDOUT_IK_DICTS_FULL, "holdout_ik_dicts_sha256": _embedding_hashes(account_dict, unit_dict)}
+
+
+def _holdout_ik_fallback_message() -> str:
+	missing = [str(path) for path in (DICT_DESTINO_IK_TRAIN_PATH, DICT_AREA_DEPTO_IK_TRAIN_PATH) if not Path(path).exists()]
+	return (
+		f"dicionarios IK so do painel_train ausentes ({missing}); o EIF auxiliar do diagnostico fora da amostra usa "
+		f"os dicionarios completos (train+test): holdout_ik_dicts = '{HOLDOUT_IK_DICTS_FULL}'. Reexecute "
+		"train_embedding_ik.py para gera-los."
+	)
+
+
+def _check_score_only_files() -> None:
+	for path in [MODEL_PATH, MODEL_META_PATH, DICT_IQR_PATH, SCORE_PATH, DICT_DESTINO_IK_PATH, DICT_AREA_DEPTO_IK_PATH]:
+		if not path.exists():
+			raise FileNotFoundError(f"Arquivo nao encontrado: {path}")
+
+
+def _load_score_panel() -> pd.DataFrame:
+	if not SCORE_PATH.exists():
+		raise FileNotFoundError(f"Arquivo nao encontrado: {SCORE_PATH}")
+	return _read_panel(SCORE_PATH)
+
+
+def _load_score_meta() -> dict[str, Any]:
+	with open(MODEL_META_PATH, "r", encoding="utf-8-sig") as fp:
+		meta = json.load(fp)
+	schema_version = int(meta.get("score_only_schema_version", 0) or 0)
+	if schema_version < SCORE_ONLY_SCHEMA_VERSION:
+		raise RuntimeError(
+			f"Artefato {MODEL_META_PATH} sem suporte a score-only na versao atual "
+			f"(score_only_schema_version={schema_version}, exigido >= {SCORE_ONLY_SCHEMA_VERSION}). {RETRAIN_HINT}"
+		)
+	missing = [key for key in ("global_avg", "global_median", "threshold_degree") if meta.get(key) is None]
+	if missing:
+		raise RuntimeError(
+			f"Artefato {MODEL_META_PATH} sem suporte a score-only (chaves ausentes: {missing}). {RETRAIN_HINT}"
+		)
+	return meta
+
+
+def _register_legacy_main_symbols() -> None:
+	# Compatibilidade com payloads serializados quando as classes EIF estavam em __main__
+	# (mesmo padrao de analyze_contamination._register_legacy_main_symbols).
+	main_mod = sys.modules.get("__main__")
+	if main_mod is None:
+		return
+	for name, symbol in (("EIFTree", EIFTree), ("ExtendedIsolationForest", ExtendedIsolationForest)):
+		if not hasattr(main_mod, name):
+			setattr(main_mod, name, symbol)
+
+
+def _load_model_payload(path: Path) -> dict[str, Any]:
+	try:
+		payload = joblib.load(path)
+	except AttributeError as exc:
+		if "__main__" not in str(exc):
+			raise
+		_register_legacy_main_symbols()
+		payload = joblib.load(path)
+	if not isinstance(payload, dict) or "model" not in payload:
+		raise ValueError(f"Payload invalido em {path}: esperado dict com chave 'model'. {RETRAIN_HINT}")
+	required = ["feature_scaler", "scaled_feature_names", "embedding_dict_sha256", "threshold_degree", "contamination"]
+	missing = [key for key in required if key not in payload]
+	if missing:
+		raise RuntimeError(f"Artefato {path} sem chaves obrigatorias para score-only: {missing}. {RETRAIN_HINT}")
+	return payload
+
+
+def _embedding_hashes(account_dict: dict[str, Any], unit_dict: dict[str, Any]) -> dict[str, str]:
+	return {"dict_account_ik": str(account_dict["sha256"]), "dict_unit_ik": str(unit_dict["sha256"])}
+
+
+def _validate_embedding_hashes(payload: dict[str, Any], account_dict: dict[str, Any], unit_dict: dict[str, Any]) -> None:
+	"""Os embeddings entram na matriz do modelo: dicionario IK diferente do usado no treino invalida o artefato."""
+	expected = dict(payload.get("embedding_dict_sha256") or {})
+	current = _embedding_hashes(account_dict, unit_dict)
+	changed = [name for name, digest in current.items() if expected.get(name) != digest]
+	if changed:
+		raise RuntimeError(
+			f"Dicionario(s) IK alterado(s) desde o treino: {changed} (sha256 do arquivo atual difere do registrado no artefato "
+			f"{MODEL_PATH}). Os embeddings mudaram e o modelo/threshold nao correspondem mais a eles. {RETRAIN_HINT}"
+		)
+
+
+def _validate_score_payload(
+	payload: dict[str, Any],
+	account_dict: dict[str, Any],
+	unit_dict: dict[str, Any],
+) -> None:
+	"""Compatibilidade artefato x dicionarios atuais, sem montar matriz (painel de score pode estar vazio)."""
+	_validate_embedding_hashes(payload, account_dict, unit_dict)
+	if list(payload["scaled_feature_names"]) != list(SCALAR_FEATURES) or int(getattr(payload["feature_scaler"], "n_features_in_", -1)) != len(SCALAR_FEATURES):
+		raise ValueError(f"feature_scaler do artefato incompativel com SCALAR_FEATURES {SCALAR_FEATURES}. {RETRAIN_HINT}")
+	if not np.isfinite(float(payload["threshold_degree"])):
+		raise ValueError(f"threshold_degree nao finito no artefato {MODEL_PATH}. {RETRAIN_HINT}")
+	embedding_sizes = {"destino": int(account_dict["embedding_dim"]), "area_depto": int(unit_dict["embedding_dim"])}
+	feature_names = _build_feature_names(embedding_sizes["destino"], embedding_sizes["area_depto"])
+	if list(payload.get("feature_names", [])) != feature_names:
+		raise ValueError(
+			"feature_names do artefato divergem das features geradas para painel_score "
+			f"({len(payload.get('feature_names', []))} vs {len(feature_names)}). {RETRAIN_HINT}"
+		)
+	if dict(payload.get("embedding_sizes", {})) != embedding_sizes:
+		raise ValueError(
+			f"embedding_sizes do artefato {payload.get('embedding_sizes')} divergem dos dicionarios atuais {embedding_sizes}. {RETRAIN_HINT}"
+		)
+	if list(payload.get("scalar_features", [])) != list(SCALAR_FEATURES):
+		raise ValueError(
+			f"scalar_features do artefato {payload.get('scalar_features')} divergem de SCALAR_FEATURES {SCALAR_FEATURES}. {RETRAIN_HINT}"
+		)
 
 
 def _read_panel(path: Path) -> pd.DataFrame:
-	"""Le um painel em parquet selecionando apenas as colunas necessarias."""
 	available_columns = set(pq.ParquetFile(path).schema_arrow.names)
 	selected_columns = [column for column in LOAD_COLUMNS if column in available_columns]
-	return pd.read_parquet(path, columns=selected_columns)
+	return pd.read_parquet(path, engine="pyarrow", columns=selected_columns)
 
 
 def _validate_required_columns(df: pd.DataFrame, label: str) -> None:
-	"""Valida a presenca das colunas obrigatorias no painel informado."""
-	required = [
-		"id",
-		"emp",
-		"no_doc",
-		"tipo_doc",
-		"destino",
-		"area_depto",
-		"data_lancto",
-		"log1p_var_median_3m",
-	]
-	missing = [col for col in required if col not in df.columns]
+	missing = [col for col in REQUIRED_COLUMNS if col not in df.columns]
 	if missing:
-		raise KeyError(f"Colunas obrigatorias ausentes em {label}: {missing}")
-	if "mont_mi_z" not in df.columns and "mont_mi_wz" not in df.columns:
-		raise KeyError(f"Coluna obrigatoria ausente em {label}: esperado 'mont_mi_z' ou 'mont_mi_wz'")
+		raise KeyError(
+			f"Colunas obrigatorias ausentes em {label}: {missing}. O modelo usa mont_mi_z (montante bruto padronizado pela "
+			"regua do painel_train, mesma coluna no treino e no score) e mont_mi (bruto); reexecute features.py."
+		)
 
 
-def _normalize_category(value: Any, fill_auto: bool) -> str:
-	"""Executa a rotina normalize category da etapa."""
-	if pd.isna(value):
-		return AUTO_TOKEN if fill_auto else OOV_TOKEN
-	text = str(value).strip()
-	if not text:
-		return AUTO_TOKEN if fill_auto else OOV_TOKEN
-	return text
+def _normalize_category_series(series: pd.Series, fill_auto: bool) -> pd.Series:
+	"""strip; NaN/vazio -> AUTO (fill_auto) ou OOV."""
+	fill = AUTO_TOKEN if fill_auto else OOV_TOKEN
+	text = series.astype("string").str.strip()
+	mask = text.isna() | (text == "")
+	return text.mask(mask, fill).astype(object)
 
 
 def _prepare_reference_keys(df: pd.DataFrame) -> pd.DataFrame:
-	"""Normaliza chaves e colunas de referencia para uso consistente no pipeline."""
+	"""Chaves do dict_iqr: destino/tipo_doc (nulo continua nulo), area_depto normalizada e sign de mont_mi.
+
+	mont_mi nulo gera sign nulo (sem match no dict_iqr -> media/mediana globais); destino nulo nao vira texto.
+	"""
 	df = df.copy()
-	df["destino"] = df["destino"].astype(str)
-	df["area_depto"] = df["area_depto"].map(lambda x: _normalize_category(x, fill_auto=True))
-	base_col = "mont_mi" if "mont_mi" in df.columns else "mont_mi_w"
-	if base_col not in df.columns:
-		raise KeyError("Coluna obrigatoria ausente para inferencia de sinal: mont_mi ou mont_mi_w")
-	df["mont_mi"] = pd.to_numeric(df[base_col], errors="coerce")
+	if REFERENCE_BASE_COLUMN not in df.columns:
+		raise KeyError(f"Coluna obrigatoria ausente para inferencia de sinal: {REFERENCE_BASE_COLUMN}")
+	conta = df["destino"].astype("string").str.strip()
+	conta = conta.mask(conta == "")
+	df["destino"] = conta.astype(object).where(conta.notna(), None)
+	df["tipo_doc"] = df["tipo_doc"].astype(str)
+	df["area_depto"] = _normalize_category_series(df["area_depto"], fill_auto=True)
+	df["mont_mi"] = pd.to_numeric(df[REFERENCE_BASE_COLUMN], errors="coerce")
+	sign = pd.Series(np.where(df["mont_mi"] >= 0, "positive", "negative"), index=df.index, dtype=object)
+	df["sign"] = sign.where(df["mont_mi"].notna(), None)
 	return df
 
 
 def _collect_training_metadata(train_full: pd.DataFrame) -> dict[str, Any]:
-	"""Coleta metadados do conjunto de treino para rastreabilidade do modelo."""
 	train_start = pd.to_datetime(train_full["data_lancto"], errors="coerce").min()
 	train_end = pd.to_datetime(train_full["data_lancto"], errors="coerce").max()
 	global_avg, global_median = _build_global_reference_stats(train_full)
@@ -537,28 +738,39 @@ def _collect_training_metadata(train_full: pd.DataFrame) -> dict[str, Any]:
 
 
 def _downsample_training_frame(train_full: pd.DataFrame) -> pd.DataFrame:
-	"""Aplica amostragem estratificada no treino quando o volume excede o limite configurado."""
 	if EIF_TRAINING_ROWS_CAP <= 0 or len(train_full) <= EIF_TRAINING_ROWS_CAP:
 		return train_full
 
-	if "data_lancto" not in train_full.columns or "destino" not in train_full.columns:
+	if "data_lancto" not in train_full.columns or "tipo_doc" not in train_full.columns:
 		return (
 			train_full.sample(n=EIF_TRAINING_ROWS_CAP, random_state=EIF_RANDOM_STATE)
 			.sort_index(kind="stable")
 			.reset_index(drop=True)
 		)
 
-	work = train_full.copy()
-	work["data_lancto"] = pd.to_datetime(work["data_lancto"], errors="coerce")
-	work["period_ym"] = work["data_lancto"].dt.to_period("M").astype(str)
-	work["stratum"] = work["period_ym"].fillna("unknown") + "|" + work["destino"].astype(str).fillna("?")
+	positions = _stratified_sample_positions(train_full, int(EIF_TRAINING_ROWS_CAP), int(EIF_RANDOM_STATE))
+	return train_full.iloc[positions].sort_index(kind="stable").reset_index(drop=True)
 
-	total_rows = len(work)
+
+def _stratified_sample_positions(train_full: pd.DataFrame, target: int, random_state: int) -> np.ndarray:
+	"""Posicoes amostradas por estrato (periodo|tipo_doc; data invalida -> 'unknown'; tipo_doc nunca nulo: features grava 'AUTO').
+
+	Reproduz exatamente a amostragem anterior: estratos em ordem de primeira aparicao, quota
+	proporcional com distribuicao do resto por fracao/tamanho, e RandomState(random_state).choice
+	por estrato (o mesmo que DataFrame.sample(n, random_state) sobre o grupo).
+	"""
+	period_ym = pd.to_datetime(train_full["data_lancto"], errors="coerce").dt.strftime("%Y-%m").fillna("unknown")
+	tipo_doc = train_full["tipo_doc"].astype(str)
+	stratum = (period_ym.astype(str) + "|" + tipo_doc).to_numpy(dtype=object)
+	total_rows = int(stratum.size)
 	if total_rows == 0:
-		return work
+		return np.empty((0,), dtype=np.int64)
 
-	by_stratum = work.groupby("stratum", sort=False).size().reset_index(name="n")
-	target = int(EIF_TRAINING_ROWS_CAP)
+	codes, uniques = pd.factorize(stratum, sort=False)
+	n_strata = int(len(uniques))
+	counts = np.bincount(codes, minlength=n_strata).astype(np.int64)
+
+	by_stratum = pd.DataFrame({"code": np.arange(n_strata, dtype=np.int64), "n": counts})
 	by_stratum["quota_float"] = by_stratum["n"] * (target / total_rows)
 	by_stratum["quota"] = np.floor(by_stratum["quota_float"]).astype(int)
 	by_stratum["quota"] = by_stratum[["quota", "n"]].min(axis=1)
@@ -578,103 +790,152 @@ def _downsample_training_frame(train_full: pd.DataFrame) -> pd.DataFrame:
 				remainder -= 1
 		by_stratum["quota"] = quota_arr
 
-	quota_map = dict(zip(by_stratum["stratum"].astype(str).tolist(), by_stratum["quota"].astype(int).tolist()))
-	parts: list[pd.DataFrame] = []
-	for stratum, grp in work.groupby("stratum", sort=False):
-		n_take = int(quota_map.get(str(stratum), 0))
+	quota_by_code = np.zeros((n_strata,), dtype=np.int64)
+	quota_by_code[by_stratum["code"].to_numpy(dtype=np.int64)] = by_stratum["quota"].to_numpy(dtype=np.int64)
+
+	order = np.argsort(codes, kind="stable")
+	ends = np.cumsum(counts)
+	starts = ends - counts
+	parts: list[np.ndarray] = []
+	for code in range(n_strata):
+		pos = order[starts[code]:ends[code]]
+		n_take = int(quota_by_code[code])
 		if n_take <= 0:
 			continue
-		if n_take >= len(grp):
-			parts.append(grp)
+		if n_take >= pos.size:
+			parts.append(pos)
 		else:
-			parts.append(grp.sample(n=n_take, random_state=EIF_RANDOM_STATE))
+			chosen = np.random.RandomState(random_state).choice(pos.size, size=n_take, replace=False)
+			parts.append(pos[chosen])
 
-	sampled = pd.concat(parts, axis=0, ignore_index=False) if parts else work.iloc[0:0].copy()
-	if len(sampled) > target:
-		sampled = sampled.sample(n=target, random_state=EIF_RANDOM_STATE)
-	sampled = sampled.sort_index(kind="stable").reset_index(drop=True)
-	return sampled.drop(columns=["period_ym", "stratum"], errors="ignore")
+	sampled = np.concatenate(parts) if parts else np.empty((0,), dtype=np.int64)
+	if sampled.size > target:
+		chosen = np.random.RandomState(random_state).choice(sampled.size, size=target, replace=False)
+		sampled = sampled[chosen]
+	return sampled.astype(np.int64, copy=False)
 
 
 def _to_float32_feature(series: pd.Series, fill_value: float) -> np.ndarray:
-	"""Converte uma serie numerica para float32 com tratamento de nulos e infinitos."""
 	values = pd.to_numeric(series, errors="coerce").to_numpy(dtype=np.float64, copy=False)
 	values = np.nan_to_num(values, nan=fill_value, posinf=fill_value, neginf=fill_value)
 	return values.astype(np.float32, copy=False)
 
 
+def _build_embedding_lookup(category_to_vector: dict[str, list[float]], embedding_dim: int) -> tuple[pd.Index, np.ndarray]:
+	"""Tokens (pd.Index) e matriz (n_cat, dim) float32 para lookup vetorizado por get_indexer."""
+	if OOV_TOKEN not in category_to_vector:
+		raise KeyError(f"Token obrigatorio '{OOV_TOKEN}' ausente no dicionario de embeddings.")
+	tokens = pd.Index([str(token) for token in category_to_vector.keys()], dtype=object)
+	if not tokens.is_unique:
+		raise ValueError("Tokens duplicados no dicionario de embeddings.")
+	matrix = np.asarray([category_to_vector[token] for token in tokens], dtype=np.float32)
+	if matrix.ndim != 2 or matrix.shape[1] != int(embedding_dim):
+		found = matrix.shape[1] if matrix.ndim == 2 else "irregular"
+		raise ValueError(f"Dimensao de embedding invalida: esperado {embedding_dim}, recebido {found}")
+	return tokens, matrix
+
+
+def _embedding_lookup(embedding: dict[str, Any]) -> tuple[pd.Index, np.ndarray]:
+	if "tokens" in embedding and "matrix" in embedding:
+		return embedding["tokens"], embedding["matrix"]
+	return _build_embedding_lookup(embedding["category_to_vector"], int(embedding["embedding_dim"]))
+
+
 def _extract_embedding_matrix(
 	series: pd.Series,
-	category_to_vector: dict[str, list[float]],
-	embedding_dim: int,
+	tokens: pd.Index,
+	matrix: np.ndarray,
 	fill_auto: bool,
+	normalize: bool = True,
 ) -> np.ndarray:
-	"""Monta a matriz de embeddings por categoria com fallback para tokens fora do vocabulario."""
-	fallback_oov = np.asarray(category_to_vector[OOV_TOKEN], dtype=np.float32)
-	if fallback_oov.shape[0] != embedding_dim:
-		raise ValueError(
-			f"Dimensao de embedding invalida para token='{OOV_TOKEN}': esperado {embedding_dim}, recebido {fallback_oov.shape[0]}"
-		)
+	"""Linhas de `matrix` para cada categoria da serie; categoria desconhecida -> vetor OOV.
 
-	normalized = series.map(lambda raw: _normalize_category(raw, fill_auto=fill_auto)).astype(str)
-	mapped = normalized.map(category_to_vector)
-	values = mapped.to_numpy(dtype=object)
-	missing_mask = mapped.isna().to_numpy()
+	Com normalize=False a serie deve vir de _prepare_reference_keys (ja normalizada); nesse caso
+	apenas valores nulos recebem o token de preenchimento (AUTO se fill_auto, senao OOV).
+	"""
+	oov_idx = int(tokens.get_loc(OOV_TOKEN))
+	fallback_token = AUTO_TOKEN if fill_auto else OOV_TOKEN
+	fallback_idx = int(tokens.get_loc(fallback_token)) if fallback_token in tokens else oov_idx
+	if normalize:
+		values = _normalize_category_series(series, fill_auto).to_numpy(dtype=object)
+		idx = tokens.get_indexer(values)
+	else:
+		values = series.to_numpy(dtype=object)
+		idx = tokens.get_indexer(values)
+		idx = np.where(pd.isna(values), fallback_idx, idx)
+	idx = np.where(idx < 0, oov_idx, idx)
+	return matrix[idx]
 
-	rows = np.empty((len(series), embedding_dim), dtype=np.float32)
-	rows[missing_mask] = fallback_oov
-	if (~missing_mask).any():
-		valid_vectors = values[~missing_mask]
-		stacked = np.asarray(list(valid_vectors), dtype=np.float32)
-		if stacked.shape[1] != embedding_dim:
-			raise ValueError(
-				f"Dimensao de embedding invalida em mapeamento vetorizado: esperado {embedding_dim}, recebido {stacked.shape[1]}"
-			)
-		rows[~missing_mask] = stacked
-	return rows
+
+def _build_feature_names(account_dim: int, unit_dim: int) -> list[str]:
+	feature_names = list(SCALAR_FEATURES)
+	feature_names.extend([f"destino_emb_{idx}" for idx in range(int(account_dim))])
+	feature_names.extend([f"area_depto_emb_{idx}" for idx in range(int(unit_dim))])
+	return feature_names
+
+
+def _scalar_matrix(df: pd.DataFrame) -> np.ndarray:
+	"""7 escalares em float32 (preenchimento SCALAR_FILL_VALUES, clip FEATURE_ABS_CLIP), antes da padronizacao."""
+	matrix = np.empty((len(df), len(SCALAR_FEATURES)), dtype=np.float32)
+	for idx, name in enumerate(SCALAR_FEATURES):
+		matrix[:, idx] = _to_float32_feature(df[name], fill_value=SCALAR_FILL_VALUES[name])
+	np.clip(matrix, -FEATURE_ABS_CLIP, FEATURE_ABS_CLIP, out=matrix)
+	return matrix
+
+
+def _passthrough_identity(scaler: StandardScaler) -> StandardScaler:
+	"""Forca identidade (mean_=0, scale_=1, var_=1) nas colunas PASSTHROUGH_FEATURES do scaler ajustado.
+
+	Mantem o contrato do payload (scaler com as 7 escalares), entao analyze_contamination aplica o mesmo transform.
+	"""
+	for name in PASSTHROUGH_FEATURES:
+		idx = SCALAR_FEATURES.index(name)
+		scaler.mean_[idx] = 0.0
+		scaler.scale_[idx] = 1.0
+		scaler.var_[idx] = 1.0
+	return scaler
+
+
+def _fit_feature_scaler(df: pd.DataFrame) -> StandardScaler:
+	"""StandardScaler das 7 escalares ajustado nas linhas de ajuste; coluna constante fica com escala 1 (sklearn).
+
+	O EIF corta por hiperplanos obliquos (normal gaussiana sobre todas as dimensoes): sem padronizacao a
+	projecao e dominada pela feature de maior amplitude (dias_ultimo). Os embeddings IK nao sao padronizados.
+	"""
+	block = _scalar_matrix(df)
+	if block.shape[0] == 0:
+		raise ValueError("Nenhuma linha para ajustar a padronizacao das features escalares do EIF.")
+	return _passthrough_identity(StandardScaler().fit(block))
 
 
 def _prepare_model_matrix(
 	df: pd.DataFrame,
 	account_dict: dict[str, Any],
 	unit_dict: dict[str, Any],
+	feature_scaler: StandardScaler | None,
 ) -> tuple[np.ndarray, list[str], dict[str, int]]:
-	"""Monta a matriz final de features utilizada pelo modelo."""
-	mont_z_col = "mont_mi_z" if "mont_mi_z" in df.columns else "mont_mi_wz"
-	base = np.column_stack(
-		[
-			_to_float32_feature(df[mont_z_col], fill_value=0.0),
-			_to_float32_feature(df["tipo_doc_hot"], fill_value=0.0),
-			_to_float32_feature(df["sin_data"], fill_value=0.0),
-			_to_float32_feature(df["cos_data"], fill_value=0.0),
-			_to_float32_feature(df["dias_ultimo"], fill_value=-1.0),
-			_to_float32_feature(df["e_primeiro"], fill_value=0.0),
-			_to_float32_feature(df["log1p_var_median_3m"], fill_value=0.0),
-		]
-	)
+	"""[escalares padronizadas por feature_scaler | embedding conta | embedding area] em float32.
+
+	feature_scaler=None mantem as escalares na escala original (uso de diagnostico/teste); com 0 linhas o
+	scaler nao e chamado (o sklearn rejeita matriz vazia).
+	"""
+	base = _scalar_matrix(df)
+	if feature_scaler is not None and base.shape[0] > 0:
+		base = np.asarray(feature_scaler.transform(base), dtype=np.float32)
 
 	account_dim = int(account_dict["embedding_dim"])
 	unit_dim = int(unit_dict["embedding_dim"])
-	account_embeddings = _extract_embedding_matrix(
-		df["destino"],
-		account_dict["category_to_vector"],
-		account_dim,
-		fill_auto=False,
-	)
-	unit_embeddings = _extract_embedding_matrix(
-		df["area_depto"],
-		unit_dict["category_to_vector"],
-		unit_dim,
-		fill_auto=True,
-	)
+	account_tokens, account_matrix = _embedding_lookup(account_dict)
+	unit_tokens, unit_matrix = _embedding_lookup(unit_dict)
+	account_embeddings = _extract_embedding_matrix(df["destino"], account_tokens, account_matrix, fill_auto=False)
+	# area_depto ja vem normalizada de _prepare_reference_keys: nao normaliza duas vezes.
+	unit_embeddings = _extract_embedding_matrix(df["area_depto"], unit_tokens, unit_matrix, fill_auto=True, normalize=False)
 
 	matrix = np.concatenate([base, account_embeddings, unit_embeddings], axis=1).astype(np.float32, copy=False)
-	matrix = np.nan_to_num(matrix, nan=0.0, posinf=0.0, neginf=0.0)
+	np.nan_to_num(matrix, copy=False, nan=0.0, posinf=0.0, neginf=0.0)
 	np.clip(matrix, -FEATURE_ABS_CLIP, FEATURE_ABS_CLIP, out=matrix)
 
-	feature_names = list(SCALAR_FEATURES)
-	feature_names.extend([f"destino_emb_{idx}" for idx in range(account_dim)])
-	feature_names.extend([f"area_depto_emb_{idx}" for idx in range(unit_dim)])
+	feature_names = _build_feature_names(account_dim, unit_dim)
 	embedding_sizes = {"destino": account_dim, "area_depto": unit_dim}
 	return matrix, feature_names, embedding_sizes
 
@@ -685,23 +946,62 @@ def _predict_eif(
 	score_df: pd.DataFrame,
 	account_dict: dict[str, Any],
 	unit_dict: dict[str, Any],
+	feature_scaler: StandardScaler | None,
 	threshold_degree: float,
 ) -> pd.DataFrame:
-	"""Gera previsoes para eif."""
-	out = score_df.copy()
-	predictions = np.empty(len(out), dtype=np.int8)
-	degrees = np.empty(len(out), dtype=np.float32)
-	for start in tqdm(range(0, len(out), EIF_SCORE_BATCH_SIZE), desc="Aplicando score", unit="lote", leave=False):
-		stop = min(start + EIF_SCORE_BATCH_SIZE, len(out))
-		chunk = out.iloc[start:stop]
-		X_chunk, _, _ = _prepare_model_matrix(chunk, account_dict, unit_dict)
-		decision = model.decision_function(X_chunk)
-		chunk_degree = (-decision).astype(np.float32, copy=False)
-		degrees[start:stop] = chunk_degree
-		predictions[start:stop] = (chunk_degree > threshold_degree).astype(np.int8)
-	out["atipico"] = predictions
-	out["atipico_degree"] = degrees
-	return out
+	"""Pontua score_df in place (colunas atipico/atipico_degree) e devolve o mesmo DataFrame."""
+	X_score, _, _ = _prepare_model_matrix(score_df, account_dict, unit_dict, feature_scaler)
+	# So as linhas distintas sao pontuadas (score por linha: identico ao integral), expandidas pelo inverso.
+	X_unique, inverse = unique_rows(X_score)
+	del X_score
+	n_rows = int(X_unique.shape[0])
+	predictions = np.empty(n_rows, dtype=np.int8)
+	degrees = np.empty(n_rows, dtype=np.float32)
+	threshold = float(threshold_degree)
+	for start in tqdm(range(0, n_rows, EIF_SCORE_BATCH_SIZE), desc="Aplicando score", unit="lote", leave=False):
+		stop = min(start + EIF_SCORE_BATCH_SIZE, n_rows)
+		degree64 = -model.decision_function(X_unique[start:stop]).astype(np.float64)
+		# Comparacao em float64 antes do cast para float32 da saida.
+		predictions[start:stop] = (degree64 > threshold).astype(np.int8)
+		degrees[start:stop] = degree64.astype(np.float32)
+	del X_unique
+	score_df["atipico"] = predictions if inverse is None else predictions[inverse]
+	score_df["atipico_degree"] = degrees if inverse is None else degrees[inverse]
+	return score_df
+
+
+def _fit_eif(X_train: np.ndarray) -> ExtendedIsolationForest:
+	"""Ajusta o EIF com os parametros do config (usado no modelo final e no auxiliar do diagnostico)."""
+	model = ExtendedIsolationForest(
+		n_estimators=EIF_N_ESTIMATORS,
+		max_samples=EIF_MAX_SAMPLES,
+		max_depth=EIF_MAX_DEPTH,
+		random_state=EIF_RANDOM_STATE,
+		n_jobs=EIF_N_JOBS,
+	)
+	model.fit(X_train)
+	return model
+
+
+def _threshold_decision_from_degrees(train_degree: np.ndarray, contamination: float) -> tuple[float, float]:
+	"""(threshold_decision = quantil contamination de decision = -atipico_degree, anomaly_rate com decision < threshold).
+
+	Regra unica do limite, usada no treino (modelo final e auxiliar) e no --recalibrate.
+	"""
+	train_scores_decision = -np.asarray(train_degree, dtype=np.float64)
+	if train_scores_decision.size == 0:
+		return 0.0, 0.0
+	threshold_decision = float(np.quantile(train_scores_decision, q=float(contamination)))
+	anomaly_rate_train = float((train_scores_decision < threshold_decision).mean())
+	return threshold_decision, anomaly_rate_train
+
+
+def _train_threshold_decision(model: ExtendedIsolationForest, X_train: np.ndarray) -> tuple[float, float, np.ndarray]:
+	"""(threshold_decision = quantil contamination de decision_function no ajuste, anomaly_rate no ajuste,
+	graus do ajuste = -decision_function em float32, exatos: decision_function ja e float32)."""
+	train_degree = -np.asarray(decision_function_batched(model, X_train, EIF_SCORE_BATCH_SIZE), dtype=np.float32)
+	threshold_decision, anomaly_rate_train = _threshold_decision_from_degrees(train_degree, EIF_CONTAMINATION)
+	return threshold_decision, anomaly_rate_train, train_degree
 
 
 def _calibrate_threshold_test(
@@ -709,23 +1009,164 @@ def _calibrate_threshold_test(
 	test_df: pd.DataFrame,
 	account_dict: dict[str, Any],
 	unit_dict: dict[str, Any],
+	feature_scaler: StandardScaler | None,
+	threshold_reference_decision: float,
 ) -> tuple[float, int, float]:
-	"""Calibra o limiar de anomalia com base nos scores do painel de teste."""
+	"""Painel_test pelo modelo informado (auxiliar so no painel_train, no diagnostico fora da amostra).
+
+	Retorna (quantil contamination de decision_function, n de scores finitos,
+	fracao com decision < threshold_reference_decision, i.e. atipico_degree > -threshold_reference_decision).
+	"""
+	scores = _test_decision_scores(model, test_df, account_dict, unit_dict, feature_scaler)
+	return _summarize_test_decisions(scores, threshold_reference_decision, EIF_CONTAMINATION)
+
+
+def _test_decision_scores(
+	model: ExtendedIsolationForest,
+	test_df: pd.DataFrame,
+	account_dict: dict[str, Any],
+	unit_dict: dict[str, Any],
+	feature_scaler: StandardScaler | None,
+) -> np.ndarray:
+	"""decision_function do painel_test pelo modelo informado (float64 com os valores float32 do modelo)."""
 	if len(test_df) == 0:
-		return 0.0, 0, 0.0
-	X_test, _, _ = _prepare_model_matrix(test_df, account_dict, unit_dict)
-	scores = model.decision_function(X_test).astype(np.float64, copy=False)
+		return np.empty((0,), dtype=np.float64)
+	X_test, _, _ = _prepare_model_matrix(test_df, account_dict, unit_dict, feature_scaler)
+	scores = np.asarray(decision_function_batched(model, X_test, EIF_SCORE_BATCH_SIZE), dtype=np.float64)
+	del X_test
+	return scores
+
+
+def _summarize_test_decisions(scores: np.ndarray, threshold_reference_decision: float, contamination: float) -> tuple[float, int, float]:
+	"""(quantil contamination dos finitos, n de finitos, fracao com decision < threshold_reference_decision)."""
+	scores = np.asarray(scores, dtype=np.float64)
 	scores = scores[np.isfinite(scores)]
 	n_test_calibrated = int(len(scores))
 	if n_test_calibrated == 0:
 		return 0.0, 0, 0.0
-	threshold_test_decision = float(np.quantile(scores, q=float(EIF_CONTAMINATION)))
-	anomaly_rate_test = float((scores < threshold_test_decision).mean())
+	threshold_test_decision = float(np.quantile(scores, q=float(contamination)))
+	anomaly_rate_test = float((scores < float(threshold_reference_decision)).mean())
 	return threshold_test_decision, n_test_calibrated, anomaly_rate_test
 
 
+def _holdout_diagnostics_block(
+	*,
+	enabled: bool,
+	threshold_train_only: float | None = None,
+	threshold_test_calibrated: float | None = None,
+	anomaly_rate_test: float | None = None,
+	n_test: int | None = None,
+	skipped_reason: str | None = None,
+) -> dict[str, Any]:
+	"""Bloco holdout_diagnostics do meta (escala de atipico_degree); None quando desativado, pulado ou indefinido."""
+	threshold_delta_abs: float | None = None
+	threshold_delta_rel: float | None = None
+	threshold_stability_warning: bool | None = None
+	if threshold_train_only is not None and threshold_test_calibrated is not None:
+		threshold_delta_abs = float(abs(float(threshold_train_only) - float(threshold_test_calibrated)))
+		denominator = abs(float(threshold_train_only))
+		threshold_delta_rel = float(threshold_delta_abs / denominator) if denominator > 0.0 else 0.0
+		threshold_stability_warning = bool(threshold_delta_rel > float(EIF_THRESHOLD_STABILITY_ALERT))
+	return {
+		"enabled": bool(enabled),
+		"method": HOLDOUT_METHOD,
+		"holdout_months": int(TEST_HOLDOUT_MONTHS),
+		"skipped_reason": skipped_reason,
+		"threshold_train_only": None if threshold_train_only is None else float(threshold_train_only),
+		"threshold_test_calibrated": None if threshold_test_calibrated is None else float(threshold_test_calibrated),
+		"anomaly_rate_test": None if anomaly_rate_test is None else float(anomaly_rate_test),
+		"contamination": float(EIF_CONTAMINATION),
+		"threshold_delta_abs": threshold_delta_abs,
+		"threshold_delta_rel": threshold_delta_rel,
+		"threshold_stability_warning": threshold_stability_warning,
+		"n_test": None if n_test is None else int(n_test),
+	}
+
+
+def _format_holdout_log(holdout: dict[str, Any]) -> str:
+	if holdout.get("skipped_reason"):
+		return f"diagnostico pulado: {holdout['skipped_reason']}"
+	parts = []
+	for key in ["threshold_train_only", "threshold_test_calibrated", "anomaly_rate_test", "threshold_delta_rel"]:
+		value = holdout.get(key)
+		parts.append(f"{key}={'None' if value is None else f'{float(value):.6f}'}")
+	parts.append(f"threshold_stability_warning={holdout.get('threshold_stability_warning')}")
+	parts.append(f"n_test={holdout.get('n_test')}")
+	return "; ".join(parts)
+
+
+def _compute_holdout_diagnostics(
+	train_df: pd.DataFrame,
+	test_df: pd.DataFrame,
+	account_dict: dict[str, Any],
+	unit_dict: dict[str, Any],
+) -> tuple[dict[str, Any], dict[str, np.ndarray] | None]:
+	"""Ajusta um EIF auxiliar SO no painel_train (mesmos parametros, cap, padronizacao e preparo) e mede o painel_test.
+
+	Thresholds reportados na escala de atipico_degree (= -decision_function). O auxiliar e descartado ao final.
+	Devolve (bloco, graus do auxiliar para o --recalibrate: aux_train_degree e test_degree, float32 exatos).
+	painel_train vazio: diagnostico pulado (skipped_reason, graus None), sem abortar o treino.
+	"""
+	aux_fit_df = _downsample_training_frame(train_df)
+	if len(aux_fit_df) == 0:
+		return _holdout_diagnostics_block(enabled=True, skipped_reason="painel_train vazio; diagnostico fora da amostra nao calculado"), None
+	aux_scaler = _fit_feature_scaler(aux_fit_df)
+	X_aux, _, _ = _prepare_model_matrix(aux_fit_df, account_dict, unit_dict, aux_scaler)
+	del aux_fit_df
+	aux_model = _fit_eif(X_aux)
+	_, _, aux_train_degree = _train_threshold_decision(aux_model, X_aux)
+	del X_aux
+	test_decision = _test_decision_scores(aux_model, test_df, account_dict, unit_dict, aux_scaler)
+	del aux_model
+	holdout_degrees = {
+		"aux_train_degree": np.asarray(aux_train_degree, dtype=np.float32),
+		"test_degree": (-test_decision).astype(np.float32),
+	}
+	return _holdout_from_degrees(holdout_degrees, EIF_CONTAMINATION), holdout_degrees
+
+
+def _holdout_from_degrees(holdout_degrees: dict[str, np.ndarray], contamination: float) -> dict[str, Any]:
+	"""Bloco holdout_diagnostics a partir dos graus do auxiliar (treino e recalibracao usam esta mesma funcao)."""
+	threshold_train_only_decision, _ = _threshold_decision_from_degrees(holdout_degrees["aux_train_degree"], contamination)
+	threshold_test_decision, n_test, anomaly_rate_test = _summarize_test_decisions(
+		-np.asarray(holdout_degrees["test_degree"], dtype=np.float64), threshold_train_only_decision, contamination
+	)
+	has_test = int(n_test) > 0
+	return _holdout_diagnostics_block(
+		enabled=True,
+		threshold_train_only=float(-threshold_train_only_decision),
+		threshold_test_calibrated=float(-threshold_test_decision) if has_test else None,
+		anomaly_rate_test=float(anomaly_rate_test) if has_test else None,
+		n_test=int(n_test),
+	)
+
+
+def _build_recalibration(train_degree: np.ndarray, holdout_degrees: dict[str, np.ndarray] | None) -> dict[str, Any]:
+	"""Bloco `recalibration` do payload: graus do ajuste final (float32 exatos) e do auxiliar (diagnostico)."""
+	return {
+		"schema_version": RECALIBRATION_SCHEMA_VERSION,
+		"degree_orientation": "maior = mais atipico",
+		"reference": {"train_degree": np.asarray(train_degree, dtype=np.float32)},
+		"rule": RECALIBRATION_RULE,
+		"holdout": None if holdout_degrees is None else dict(holdout_degrees),
+	}
+
+
+def _holdout_compat_keys(holdout_diagnostics: dict[str, Any]) -> dict[str, Any]:
+	"""Chaves top-level do meta mantidas por compatibilidade (mesmos valores de holdout_diagnostics; None se desativado)."""
+	threshold_test_calibrated_degree = holdout_diagnostics.get("threshold_test_calibrated")
+	return {
+		"threshold_test_calibrated_decision": None if threshold_test_calibrated_degree is None else float(-threshold_test_calibrated_degree),
+		"threshold_test_calibrated_degree": threshold_test_calibrated_degree,
+		"threshold_delta_abs": holdout_diagnostics.get("threshold_delta_abs"),
+		"threshold_delta_rel": holdout_diagnostics.get("threshold_delta_rel"),
+		"threshold_stability_warning": holdout_diagnostics.get("threshold_stability_warning"),
+		"anomaly_rate_test": holdout_diagnostics.get("anomaly_rate_test"),
+		"n_test_calibrated": holdout_diagnostics.get("n_test"),
+	}
+
+
 def _compute_degree_stats(values: np.ndarray) -> dict[str, float]:
-	"""Calcula estatisticas descritivas dos scores de anomalia."""
 	arr = np.asarray(values, dtype=np.float64)
 	arr = arr[np.isfinite(arr)]
 	if arr.size == 0:
@@ -753,9 +1194,9 @@ def _compute_degree_stats(values: np.ndarray) -> dict[str, float]:
 
 
 def _load_embedding_dictionary(path: Path, field_name: str) -> dict[str, Any]:
-	"""Carrega e valida o dicionario de embeddings utilizado pelo modelo."""
-	with open(path, "r", encoding="utf-8-sig") as fp:
-		payload = json.load(fp)
+	"""Le o dicionario IK e o sha256 dos mesmos bytes (registrado no artefato e conferido no score-only)."""
+	raw = Path(path).read_bytes()
+	payload = json.loads(raw.decode("utf-8-sig"))
 	if "category_to_vector" not in payload:
 		raise KeyError(f"Formato de dicionario invalido em {path}: esperado 'category_to_vector'.")
 
@@ -780,115 +1221,160 @@ def _load_embedding_dictionary(path: Path, field_name: str) -> dict[str, Any]:
 				f"Dimensoes inconsistentes em {path}: token='{token}' tem {len(vec)}, esperado {embedding_dim}."
 			)
 
+	tokens, matrix = _build_embedding_lookup(category_to_vector, embedding_dim)
 	return {
 		"field": field_name,
 		"embedding_dim": embedding_dim,
 		"total_categories": len(category_to_vector),
 		"category_to_vector": category_to_vector,
+		"tokens": tokens,
+		"matrix": matrix,
+		"sha256": hashlib.sha256(raw).hexdigest(),
 	}
 
 
-def _load_iqr_dictionary(path: Path) -> pd.DataFrame:
-	"""Carrega e valida o dicionario IQR usado para enriquecimento de referencia."""
+def _load_iqr_dictionary(path: Path) -> tuple[pd.DataFrame, pd.DataFrame]:
 	with open(path, "r", encoding="utf-8-sig") as fp:
 		payload = json.load(fp)
 
 	dict_pair_df = pd.DataFrame(payload.get("rows", []))
-	required_pair = ["destino", "area_depto", "avg", "median"]
+	dict_1d_df = pd.DataFrame(payload.get("rows_tipo_doc", []))
+	required_pair = ["destino", "area_depto", "sign", "avg", "median"]
+	required_1d = ["tipo_doc", "sign", "avg", "median"]
 	missing_pair = [col for col in required_pair if col not in dict_pair_df.columns]
+	missing_1d = [col for col in required_1d if col not in dict_1d_df.columns]
 	if missing_pair:
 		raise KeyError(f"Colunas obrigatorias ausentes no dict_iqr nivel par: {missing_pair}")
+	if missing_1d:
+		raise KeyError(f"Colunas obrigatorias ausentes no dict_iqr nivel 1d: {missing_1d}")
 
 	dict_pair_df = dict_pair_df[required_pair].copy()
+	dict_1d_df = dict_1d_df[required_1d].copy()
 	dict_pair_df["destino"] = dict_pair_df["destino"].astype(str)
 	dict_pair_df["area_depto"] = dict_pair_df["area_depto"].astype(str)
+	dict_pair_df["sign"] = dict_pair_df["sign"].astype(str)
+	dict_1d_df["tipo_doc"] = dict_1d_df["tipo_doc"].astype(str)
+	dict_1d_df["sign"] = dict_1d_df["sign"].astype(str)
 	for col in ["avg", "median"]:
 		dict_pair_df[col] = pd.to_numeric(dict_pair_df[col], errors="coerce")
-	if dict_pair_df["median"].isna().all():
-		raise ValueError("Dicionario IQR invalido: coluna 'median' sem valores validos")
-	return dict_pair_df
+		dict_1d_df[col] = pd.to_numeric(dict_1d_df[col], errors="coerce")
+	return dict_pair_df, dict_1d_df
 
 
 def _enrich_with_reference_stats(
 	result_df: pd.DataFrame,
 	dict_pair_df: pd.DataFrame,
+	dict_1d_df: pd.DataFrame,
+	global_avg: float,
+	global_median: float,
 ) -> pd.DataFrame:
-	"""Enriquece os resultados com estatisticas de referencia por destino e area_depto."""
 	pair_stats = dict_pair_df.rename(columns={"avg": "avg_pair", "median": "median_pair"})
+	global_stats = dict_1d_df.rename(columns={"avg": "avg_1d", "median": "median_1d"})
 	enriched = result_df.merge(
 		pair_stats,
-		on=["destino", "area_depto"],
+		on=["destino", "area_depto", "sign"],
 		how="left",
 		validate="many_to_one",
 	)
-	enriched["avg"] = enriched["avg_pair"]
-	enriched["median"] = enriched["median_pair"]
+	enriched = enriched.merge(
+		global_stats,
+		on=["tipo_doc", "sign"],
+		how="left",
+		validate="many_to_one",
+	)
+	enriched["avg"] = enriched["avg_pair"].combine_first(enriched["avg_1d"]).fillna(global_avg)
+	enriched["median"] = enriched["median_pair"].combine_first(enriched["median_1d"]).fillna(global_median)
 	return enriched
 
 
 def _build_global_reference_stats(train_full: pd.DataFrame) -> tuple[float, float]:
-	"""Calcula media e mediana globais para fallback de referencias monetarias."""
-	base_col = "mont_mi_w" if "mont_mi_w" in train_full.columns else "mont_mi"
-	series = pd.to_numeric(train_full[base_col], errors="coerce").dropna()
+	# Mesma coluna de mont_mi/sign (montante bruto): fallback global na escala da saida.
+	series = pd.to_numeric(train_full[REFERENCE_BASE_COLUMN], errors="coerce").dropna()
 	if series.empty:
 		return 0.0, 0.0
 	return float(series.mean()), float(series.median())
 
 
+def _require_finite(name: str, value: float) -> float:
+	out = float(value)
+	if not np.isfinite(out):
+		raise ValueError(f"Valor nao finito para '{name}' ({value!r}); artefato nao persistido.")
+	return out
+
+
+def _feature_scaling_meta(feature_scaler: StandardScaler) -> dict[str, Any]:
+	return {
+		"method": "StandardScaler",
+		"features_scaled": [name for name in SCALAR_FEATURES if name not in PASSTHROUGH_FEATURES],
+		"passthrough_features": list(PASSTHROUGH_FEATURES),
+		"passthrough_note": PASSTHROUGH_NOTE,
+		"fit_on": "linhas de ajuste do modelo (train+test apos o cap); embeddings IK nao padronizados",
+		"mean": {name: float(value) for name, value in zip(SCALAR_FEATURES, feature_scaler.mean_)},
+		"scale": {name: float(value) for name, value in zip(SCALAR_FEATURES, feature_scaler.scale_)},
+	}
+
+
 def _persist_model(
 	*,
 	model: ExtendedIsolationForest,
+	feature_scaler: StandardScaler,
 	feature_names: list[str],
 	embedding_sizes: dict[str, int],
 	embedding_meta: dict[str, int],
+	embedding_hashes: dict[str, str],
 	training_meta: dict[str, Any],
 	threshold_degree: float,
 	threshold_decision: float,
-	threshold_test_calibrated_decision: float,
-	threshold_test_calibrated_degree: float,
-	threshold_delta_abs: float,
-	threshold_delta_rel: float,
-	threshold_stability_warning: bool,
 	anomaly_rate_train: float,
-	anomaly_rate_test: float,
-	n_test_calibrated: int,
-	score_rows: int,
-	anomaly_rows: int,
-	drift_stats_all: dict[str, float],
-	drift_stats_anomalies: dict[str, float],
+	holdout_diagnostics: dict[str, Any],
+	recalibration: dict[str, Any] | None = None,
 ) -> None:
-	"""Persiste o modelo treinado e os metadados de execucao."""
-	MODELS_DIR.mkdir(parents=True, exist_ok=True)
+	MODEL_ARTIFACTS_DIR.mkdir(parents=True, exist_ok=True)
+	threshold_degree = _require_finite("threshold_degree", threshold_degree)
+	threshold_decision = _require_finite("threshold_decision", threshold_decision)
+	anomaly_rate_train = _require_finite("anomaly_rate_train", anomaly_rate_train)
+	holdout_diagnostics = dict(holdout_diagnostics)
+	for key in ["threshold_train_only", "threshold_test_calibrated", "anomaly_rate_test", "threshold_delta_abs", "threshold_delta_rel"]:
+		if holdout_diagnostics.get(key) is not None:
+			holdout_diagnostics[key] = _require_finite(f"holdout_diagnostics.{key}", holdout_diagnostics[key])
+	global_avg = _require_finite("global_avg", training_meta["global_avg"])
+	global_median = _require_finite("global_median", training_meta["global_median"])
+	feature_scaling = _feature_scaling_meta(feature_scaler)
+	for stat in ("mean", "scale"):
+		for key, value in feature_scaling[stat].items():
+			_require_finite(f"feature_scaling.{stat}.{key}", value)
 	payload = {
+		"score_only_schema_version": SCORE_ONLY_SCHEMA_VERSION,
 		"model": model,
+		"feature_scaler": feature_scaler,
+		"scaled_feature_names": list(SCALAR_FEATURES),
+		"threshold_degree": float(threshold_degree),
+		"contamination": float(EIF_CONTAMINATION),
+		"global_avg": global_avg,
+		"global_median": global_median,
+		"reference_base_column": REFERENCE_BASE_COLUMN,
 		"feature_names": feature_names,
 		"scalar_features": SCALAR_FEATURES,
 		"category_features": CATEGORY_FEATURES,
 		"embedding_sizes": embedding_sizes,
-		"fill_values": {
-			"mont_mi_z": 0.0,
-			"tipo_doc_hot": 0,
-			"sin_data": 0.0,
-			"cos_data": 0.0,
-			"dias_ultimo": -1.0,
-			"e_primeiro": 0,
-			"log1p_var_median_3m": 0.0,
-			"oov_token": OOV_TOKEN,
-			"auto_token": AUTO_TOKEN,
-		},
+		"embedding_dict_sha256": dict(embedding_hashes),
 	}
-	joblib.dump(payload, MODEL_PATH, compress="lz4")  # type: ignore[arg-type]
+	if recalibration is not None:
+		payload["recalibration"] = recalibration
+		payload["recalibration_schema_version"] = RECALIBRATION_SCHEMA_VERSION
 
 	meta = {
 		"model_type": "EIF",
-		"implementation": "EIFTree - Python/NumPy puro, sem pacote eif externo",
-		"algorithm_reference": "Hariri et al. 2019 - Extended Isolation Forest",
+		"score_only_schema_version": SCORE_ONLY_SCHEMA_VERSION,
+		"implementation": "EIFTree/ExtendedIsolationForest em models._eif_core (Python/NumPy puro, sem pacote eif externo)",
+		"algorithm_reference": (
+			"Variante de Extended Isolation Forest (Hariri, Kind e Brunner, 2019): normal gaussiana normalizada por no "
+			"e intercepto uniforme em [min, max] da projecao dos pontos do no; c(n) de Liu, Ting e Zhou (2008) com c(2) = 1"
+		),
 		"created_at": datetime.now().isoformat(timespec="seconds"),
 		"input_files": {
 			"train": str(TRAIN_PATH),
 			"test": str(TEST_PATH),
-			"score": str(SCORE_PATH),
-			"dict_iqr": str(DICT_IQR_PATH),
 			"dict_account": str(DICT_DESTINO_IK_PATH),
 			"dict_unit": str(DICT_AREA_DEPTO_IK_PATH),
 		},
@@ -906,13 +1392,17 @@ def _persist_model(
 			"score_batch_size": EIF_SCORE_BATCH_SIZE,
 			"training_rows_cap": EIF_TRAINING_ROWS_CAP,
 			"random_state": EIF_RANDOM_STATE,
+			"n_jobs": EIF_N_JOBS,
 			"max_samples_resolved": model.max_samples_resolved,
 		},
-		"configured_features": ISOFOR_FEATURE_COLUMNS,
+		"configured_features": EIF_FEATURE_COLUMNS,
 		"feature_names": feature_names,
 		"scalar_features": SCALAR_FEATURES,
+		"scalar_fill_values": dict(SCALAR_FILL_VALUES),
+		"feature_scaling": feature_scaling,
 		"category_features": CATEGORY_FEATURES,
 		"embedding_sizes": embedding_sizes,
+		"embedding_dict_sha256": dict(embedding_hashes),
 		"embedding_source": {
 			"account_dim": embedding_meta["account_dim"],
 			"unit_dim": embedding_meta["unit_dim"],
@@ -923,56 +1413,80 @@ def _persist_model(
 		},
 		"threshold_degree": float(threshold_degree),
 		"threshold_decision": float(threshold_decision),
-		"threshold_test_calibrated_decision": float(threshold_test_calibrated_decision),
-		"threshold_test_calibrated_degree": float(threshold_test_calibrated_degree),
-		"threshold_test_calibrated": float(threshold_test_calibrated_degree),
-		"threshold_delta_abs": float(threshold_delta_abs),
-		"threshold_delta_rel": float(threshold_delta_rel),
-		"threshold_stability_warning": bool(threshold_stability_warning),
+		"contamination": float(EIF_CONTAMINATION),
 		"anomaly_rate_train": float(anomaly_rate_train),
-		"anomaly_rate_test": float(anomaly_rate_test),
-		"n_test_calibrated": int(n_test_calibrated),
+		"holdout_diagnostics": holdout_diagnostics,
+		# Chaves top-level mantidas por compatibilidade (mesmos valores de holdout_diagnostics; None se desativado).
+		**_holdout_compat_keys(holdout_diagnostics),
 		"training_rows": int(training_meta["training_rows_total"]),
-		"training_rows_fit": int(min(training_meta["training_rows_total"], EIF_TRAINING_ROWS_CAP)),
-		"score_rows": int(score_rows),
-		"anomaly_rows": int(anomaly_rows),
-		"drift_stats_all": drift_stats_all,
-		"drift_stats_anomalies": drift_stats_anomalies,
+		"training_rows_fit": int(training_meta["training_rows_fit"]),
+		"training_period": {
+			"start": training_meta.get("training_period_start"),
+			"end": training_meta.get("training_period_end"),
+		},
+		"global_avg": global_avg,
+		"global_median": global_median,
+		"reference_base_column": REFERENCE_BASE_COLUMN,
 		"score_definition": "atipico_degree = -decision_function(x); maior = mais anomalo",
-		"complementarity_note": "EIF usa hiperplanos aleatorios; IF usa cortes axis-aligned. Correlacao Spearman com IF em dados diagonais: ~0.83",
 	}
-	with open(MODEL_META_PATH, "w", encoding="utf-8") as fp:
-		json.dump(meta, fp, ensure_ascii=True, indent=2)
+	if recalibration is not None:
+		meta["recalibration_schema_version"] = RECALIBRATION_SCHEMA_VERSION
+		meta["recalibration_rule"] = RECALIBRATION_RULE
+	# Temporario + os.replace, meta por ultimo: interrupcao nunca deixa artefato parcial nem meta novo com payload velho.
+	_atomic_write_artifacts(payload, meta)
 
 
 def _save_outputs(df: pd.DataFrame) -> None:
-	"""Salva os resultados finais em parquet e csv."""
 	OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 	_save_parquet(df, OUTPUT_PARQUET_PATH)
 	_save_csv_brl(df, OUTPUT_CSV_PATH)
 
 
 def _save_parquet(df: pd.DataFrame, path: Path) -> None:
-	"""Salva o dataframe em arquivo parquet com compressao."""
 	table = pa.Table.from_pandas(df, preserve_index=False)
 	pq.write_table(table, path, compression="snappy")
 
 
 def _save_csv_brl(df: pd.DataFrame, path: Path) -> None:
-	"""Salva o dataframe em CSV no padrao brasileiro."""
 	csv_df = df.copy()
 	csv_df["data_lancto"] = pd.to_datetime(csv_df["data_lancto"], errors="coerce").dt.strftime("%d/%m/%Y")
-	fixed_format_columns = {"mont_mi", "mont_mi_z", "atipico_degree", "avg", "median"}
-	shap_columns = [col for col in csv_df.columns if col.lower().startswith("shap")]
-	columns_to_format = [
-		col for col in csv_df.columns if col in fixed_format_columns or col in shap_columns
-	]
-	for col in columns_to_format:
+	for col in ["mont_mi", "mont_mi_z", "atipico_degree", "avg", "median"]:
 		csv_df[col] = _format_brl_series(csv_df[col])
 	csv_df.to_csv(path, sep=";", encoding="utf-8", index=False)
 
 
+_BRL_TRANSLATION = str.maketrans({",": ".", ".": ","})
+
+
+def _format_brl_series(series: pd.Series) -> pd.Series:
+	"""Formata numeros no padrao brasileiro (1.234,56) de forma vetorizada; NaN -> ''."""
+	# Serie vazia ou sem valores numericos: o acessor .str falharia em dtype nao-string.
+	if not pd.to_numeric(series, errors="coerce").notna().any():
+		return pd.Series("", index=series.index, dtype=object)
+	values = pd.to_numeric(series, errors="coerce").astype(np.float64)
+	formatted = values.map("{:,.2f}".format, na_action="ignore").str.translate(_BRL_TRANSLATION)
+	return formatted.fillna("").astype(object)
+
+
 if __name__ == "__main__":
-	main()
+	import argparse
 
-
+	parser = argparse.ArgumentParser(description="Extended Isolation Forest: treino e score (padrao), apenas treino com --train-only, apenas score com --score-only ou recalibracao do threshold com --recalibrate.")
+	mode = parser.add_mutually_exclusive_group()
+	mode.add_argument(
+		"--score-only",
+		action="store_true",
+		help="Pontua apenas painel_score usando o artefato treinado em model_artifacts/, sem treinar.",
+	)
+	mode.add_argument(
+		"--train-only",
+		action="store_true",
+		help="Treina e persiste o artefato em model_artifacts/, sem ler o painel_score nem gravar saidas.",
+	)
+	mode.add_argument(
+		"--recalibrate",
+		action="store_true",
+		help="Recalcula o threshold do artefato com EIF_CONTAMINATION do config, sem retreinar nem ler paineis.",
+	)
+	args = parser.parse_args()
+	main(score_only=args.score_only, train_only=args.train_only, recalibrate=args.recalibrate)

@@ -1,12 +1,14 @@
-﻿from __future__ import annotations
+from __future__ import annotations
 
 import argparse
+import ast
 from datetime import datetime
 from pathlib import Path
 from typing import Any, TypeGuard
 import getpass
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -15,19 +17,16 @@ import sys
 import tempfile
 import traceback
 
+import convert_config2json
 from helpers import get_general_logger, log_execution_event
-from paths import ANALYZE_DIR, CONFIG_PATH
+from paths import ANALYZE_DIR, PROJ_DIR, SRC_DIR
 
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"
 
 
-_THIS = Path(__file__).resolve()
-SRC_DIR = _THIS.parent
-_DEFAULT_PROJ_DIR = _THIS.parents[1]
-_RUNTIME_ROOT = os.getenv("CONTABIL_RUNTIME_ROOT", "").strip()
-PROJ_DIR = Path(_RUNTIME_ROOT).resolve() if _RUNTIME_ROOT else _DEFAULT_PROJ_DIR
-CONFIG_PATH = CONFIG_PATH
+CONFIG_PATH = SRC_DIR / "config.py"
+# Os analisadores gravam em paths.ANALYZE_DIR (output/analyze); o modo interativo procura ali.
 ANALYSIS_DIR = ANALYZE_DIR
 AUDIT_DIR = PROJ_DIR / "audit"
 
@@ -47,18 +46,23 @@ MODEL_TO_CONFIG_KEY: dict[str, str] = {
     "benfordregression": "BENFORDREGRESSION_CONTAMINATION",
 }
 
+# Contamination (e os size buckets do KDEAdaptive) so definem o limite de decisao, recalculado a partir da
+# distribuicao de referencia persistida no treino: aplicar a decisao nao exige retreino.
+RECALIBRATE_NOTE = (
+    "Sem retreino: rode `python src/models/_<modelo>.py --recalibrate` (ou `python src/run_pipeline.py models "
+    "--recalibrate --models <lista>`) para recalcular o limite com a nova contamination e depois `--score-only` "
+    "para regenerar os outputs."
+)
+
 EXTRA_CONFIG_KEYS_BY_MODEL: dict[str, dict[str, str]] = {
     "kdeadaptive": {
         "size_buckets_enabled_new": "KDEADAPTIVE_SIZE_BUCKETS_ENABLED",
-        "size_bucket_q1_new": "KDEADAPTIVE_SIZE_BUCKET_Q1",
-        "size_bucket_q2_new": "KDEADAPTIVE_SIZE_BUCKET_Q2",
         "size_bucket_min_groups_new": "KDEADAPTIVE_SIZE_BUCKET_MIN_GROUPS",
     }
 }
 
 
 def _load_json(path: Path) -> dict[str, Any]:
-    """Carrega um arquivo JSON UTF-8 (com ou sem BOM) e valida raiz como objeto."""
     # Accept UTF-8 files with or without BOM.
     with open(path, "r", encoding="utf-8-sig") as fp:
         payload = json.load(fp)
@@ -68,22 +72,36 @@ def _load_json(path: Path) -> dict[str, Any]:
 
 
 def _is_number(value: Any) -> TypeGuard[int | float]:
-    """Retorna True quando o valor e numerico (int/float) e nao booleano."""
-    return isinstance(value, (int, float)) and not isinstance(value, bool)
+    """Numero finito (bool, NaN e +-inf rejeitados: json.load aceita NaN/Infinity, e `nan` no config.py
+    resultante passa no ast.parse mas quebra o import)."""
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(float(value))
+
+
+def _emit(logger: Any, message: str, *, level: str = "erro", step: str = "set_contamination - validacao") -> None:
+    """Mensagem ao usuario (stderr para erro/aviso) e evento JSON no pipeline_log (nunca texto puro)."""
+    prefix = "ERRO" if level == "erro" else "AVISO"
+    print(f"{prefix}: {message}", file=sys.stderr)
+    now = datetime.now()
+    log_execution_event(
+        logger,
+        executed_file=__file__,
+        process_step=step,
+        start_time=now,
+        end_time=now,
+        result=f"{level}: {message}",
+    )
 
 
 def _sha256_bytes(data: bytes) -> str:
-    """Calcula hash SHA-256 hexadecimal para um bloco de bytes."""
     return hashlib.sha256(data).hexdigest()
 
 
 def _canonical_path(path: Path) -> str:
-    """Normaliza caminho absoluto para comparacao deterministica entre plataformas."""
-    return str(path.resolve()).replace("\\", "/").lower()
+    # normcase so ignora maiusculas onde o sistema de arquivos ignora (Windows); no Linux, A.json != a.json.
+    return os.path.normcase(str(path.resolve()))
 
 
 def _resolve_analysis_path_from_metadata(path_text: str) -> Path:
-    """Resolve o caminho do arquivo de analise a partir do metadado informado."""
     p = Path(path_text)
     if p.is_absolute():
         return p
@@ -102,12 +120,10 @@ def _resolve_analysis_path_from_metadata(path_text: str) -> Path:
 
 
 def _read_config_text() -> str:
-    """Le o conteudo bruto de config.py em UTF-8."""
     return CONFIG_PATH.read_text(encoding="utf-8")
 
 
 def _parse_config_values(config_text: str) -> dict[str, float]:
-    """Extrai os valores atuais de contamination do texto de configuracao."""
     values: dict[str, float] = {}
     for key in MODEL_TO_CONFIG_KEY.values():
         pattern = rf"^{re.escape(key)}\s*=\s*([0-9eE+\-.]+)\s*(?:#.*)?$"
@@ -119,7 +135,8 @@ def _parse_config_values(config_text: str) -> dict[str, float]:
 
 
 def update_config_value_in_string(content: str, key: str, new_value: float) -> str:
-    """Atualiza um literal numerico de chave de configuracao no texto do arquivo."""
+    if not math.isfinite(float(new_value)):
+        raise ValueError(f"Valor nao finito para {key}: {new_value!r} (config.py resultante nao importaria).")
     pattern = rf"^({re.escape(key)}\s*=\s*)([0-9eE+\-.]+)(\s*(?:#.*)?)$"
     replacement = rf"\g<1>{float(new_value)!r}\g<3>"
     new_content, n_subs = re.subn(pattern, replacement, content, flags=re.MULTILINE)
@@ -132,7 +149,6 @@ def update_config_value_in_string(content: str, key: str, new_value: float) -> s
 
 
 def update_config_literal_in_string(content: str, key: str, new_value: Any) -> str:
-    """Atualiza um literal booleano/inteiro/float de chave extra no texto."""
     pattern = rf"^({re.escape(key)}\s*=\s*)([^\n#]+?)(\s*(?:#.*)?)$"
     if isinstance(new_value, bool):
         literal = "True" if new_value else "False"
@@ -157,7 +173,6 @@ def _validate_all(
     decisions_doc: dict[str, Any],
     config_values: dict[str, float],
 ) -> list[str]:
-    """Executa validacao cruzada entre analysis, decisions e valores atuais de config."""
     errors: list[str] = []
 
     metadata = decisions_doc.get("_metadata")
@@ -212,7 +227,7 @@ def _validate_all(
 
         curr_raw = decision.get("contamination_current")
         if not _is_number(curr_raw):
-            errors.append(f"decisions.{model_name}.contamination_current must be numeric")
+            errors.append(f"decisions.{model_name}.contamination_current must be a finite number")
             continue
 
         curr = float(curr_raw)
@@ -226,7 +241,7 @@ def _validate_all(
         if "contamination_new" in decision and decision.get("contamination_new") is not None:
             new_raw = decision.get("contamination_new")
             if not _is_number(new_raw):
-                errors.append(f"decisions.{model_name}.contamination_new must be numeric when provided")
+                errors.append(f"decisions.{model_name}.contamination_new must be a finite number when provided (NaN/inf rejeitados)")
             else:
                 new_val = float(new_raw)
                 if new_val < 0.0001 or new_val > 0.10:
@@ -237,20 +252,14 @@ def _validate_all(
             errors.append(f"decisions.{model_name}.justification must be a non-empty string")
 
         if model_name == "kdeadaptive":
-            q1 = decision.get("size_bucket_q1_new")
-            q2 = decision.get("size_bucket_q2_new")
             min_groups = decision.get("size_bucket_min_groups_new")
             enabled = decision.get("size_buckets_enabled_new")
-
-            if q1 is not None:
-                if not _is_number(q1) or not (0.05 <= float(q1) <= 0.90):
-                    errors.append("decisions.kdeadaptive.size_bucket_q1_new must be numeric in [0.05, 0.90]")
-            if q2 is not None:
-                if not _is_number(q2) or not (0.10 <= float(q2) <= 0.99):
-                    errors.append("decisions.kdeadaptive.size_bucket_q2_new must be numeric in [0.10, 0.99]")
-            if q1 is not None and q2 is not None and _is_number(q1) and _is_number(q2):
-                if float(q2) <= float(q1):
-                    errors.append("decisions.kdeadaptive.size_bucket_q2_new must be greater than size_bucket_q1_new")
+            for obsolete in ("size_bucket_q1_new", "size_bucket_q2_new"):
+                if decision.get(obsolete) is not None:
+                    errors.append(
+                        f"decisions.kdeadaptive.{obsolete} nao existe mais: as faixas do KDE sao por linhas da unidade "
+                        "(KDEADAPTIVE_UNIT_ROWS_BAND_EDGES no config.py)"
+                    )
 
             if min_groups is not None:
                 if not _is_number(min_groups) or int(float(min_groups)) < 1:
@@ -267,7 +276,6 @@ def _resolve_model_decisions(
     decisions_doc: dict[str, Any],
     config_values: dict[str, float],
 ) -> dict[str, dict[str, Any]]:
-    """Resolve o estado final por modelo (before/after) a partir de decisions e config."""
     decisions = decisions_doc.get("decisions")
     if not isinstance(decisions, dict):
         decisions = {}
@@ -347,17 +355,21 @@ def _build_audit_record(
     changes_omitted: list[dict[str, Any]],
     config_before_text: str,
     config_after_text: str,
+    dry_run: bool = False,
+    config_json_path: Path | None = None,
 ) -> dict[str, Any]:
-    """Monta o payload de auditoria da aplicacao de contamination."""
     metadata = decisions_doc.get("_metadata", {})
-    models_to_retrain = [item["model"] for item in changes_applied]
+    models_to_recalibrate = [item["model"] for item in changes_applied]
     return {
-        "audit_schema_version": 1,
+        # 3: models_to_retrain/retrain_note -> models_to_recalibrate/recalibrate_note (sem retreino).
+        "audit_schema_version": 3,
+        "timestamp": timestamp,
         "applied_at": datetime.now().isoformat(timespec="seconds"),
-        "dry_run": False,
+        "dry_run": bool(dry_run),
         "detached_mode": analysis_file is None,
         "analysis_file": None if analysis_file is None else str(analysis_file),
         "decisions_file": str(decisions_file),
+        "config_json_path": None if config_json_path is None else str(config_json_path),
         "analyst": str(metadata.get("analyst", "")),
         "analyst_justification": str(metadata.get("justification", "")),
         "execution_context": {
@@ -372,16 +384,15 @@ def _build_audit_record(
         "changes_applied": changes_applied,
         "changes_skipped": changes_skipped,
         "changes_omitted": changes_omitted,
-        "models_to_retrain": models_to_retrain,
-        "retrain_note": (
-            "Re-treinar todos os modelos alterados para que threshold_ reflita o novo contamination. "
-            "Usar o pipeline normal (features.py ou modulos individuais)."
-        ),
+        "models_to_recalibrate": models_to_recalibrate,
+        "recalibrate_note": RECALIBRATE_NOTE,
         "hashes": {
             "analysis_sha256": None if analysis_file is None else _sha256_bytes(analysis_file.read_bytes()),
             "decisions_sha256": _sha256_bytes(decisions_file.read_bytes()),
-            "config_before_sha256": _sha256_bytes(config_before_text.encode("utf-8")),
-            "config_after_sha256": _sha256_bytes(config_after_text.encode("utf-8")),
+            # Mesmo hash de config.json (_meta.config_sha256): fins de linha normalizados (CRLF -> LF).
+            "config_before_sha256": convert_config2json.config_text_sha256(config_before_text),
+            "config_after_sha256": convert_config2json.config_text_sha256(config_after_text),
+            "config_json_sha256": None if config_json_path is None else _sha256_bytes(config_json_path.read_bytes()),
         },
     }
 
@@ -393,17 +404,26 @@ def _print_summary(
     changes_omitted: list[dict[str, Any]],
     backup_path: Path | None,
     audit_path: Path | None,
+    dry_run: bool = False,
+    config_json_path: Path | None = None,
 ) -> None:
-    """Imprime resumo final da execucao com aplicados, omitidos e backup/auditoria."""
     print("\n=== APPLY CONTAMINATION SUMMARY ===")
-    print("dry_run: False")
+    print(f"dry_run: {bool(dry_run)}")
 
     print("\nDiff planned/applied:")
     if changes_applied:
         for item in changes_applied:
-            print(
-                f"  {item['model']}: {item['config_key']} {item['before']:.6f} -> {item['after']:.6f}"
-            )
+            before = float(item["before"])
+            after = float(item["after"])
+            extras = item.get("extra_updates") or {}
+            if abs(before - after) >= 1e-9:
+                line = f"  {item['model']}: {item['config_key']} {before:.6f} -> {after:.6f}"
+            else:
+                line = f"  {item['model']}: {item['config_key']} inalterado ({before:.6f})"
+            if extras:
+                extras_text = ", ".join(f"{k}={v}" for k, v in extras.items())
+                line += f"; extras: {extras_text}"
+            print(line)
     else:
         print("  (none)")
 
@@ -425,10 +445,15 @@ def _print_summary(
         print(f"\nBackup: {backup_path}")
     if audit_path is not None:
         print(f"Audit: {audit_path}")
+    if config_json_path is not None:
+        print(f"config.json regenerado: {config_json_path}")
+    if changes_applied and not dry_run:
+        models = ",".join(item["model"] for item in changes_applied)
+        print(f"\nProximo passo (sem retreino): python src/run_pipeline.py models --recalibrate --models {models}")
+        print(f"  depois: python src/run_pipeline.py models --score-only --models {models} (ou full --from score)")
 
 
 def _write_config_atomically(target_path: Path, content: str) -> None:
-    """Escreve config de forma atomica via arquivo temporario e replace."""
     with tempfile.NamedTemporaryFile("w", encoding="utf-8", delete=False, dir=str(target_path.parent)) as tf:
         tf.write(content)
         temp_name = tf.name
@@ -443,14 +468,19 @@ def apply_contamination(
     *,
     analysis_file: Path | None,
     decisions_file: Path,
+    dry_run: bool = False,
 ) -> int:
-    """Aplica as decisoes de contamination no config.py e gera trilha de auditoria."""
+    """Valida decisions + config.py e aplica as alteracoes.
+
+    dry_run=True executa toda a validacao e o diff, imprime o resumo e nao grava nada
+    (sem backup, sem config.py, sem audit, sem config.json).
+    """
     logger = get_general_logger(__file__)
     if not decisions_file.exists():
-        logger.error("Decisions file not found: %s", decisions_file)
+        _emit(logger, f"Decisions file not found: {decisions_file}")
         return 1
     if not CONFIG_PATH.exists():
-        logger.error("Config file not found: %s", CONFIG_PATH)
+        _emit(logger, f"Config file not found: {CONFIG_PATH}")
         return 1
 
     decisions_doc = _load_json(decisions_file)
@@ -464,11 +494,11 @@ def apply_contamination(
 
     if analysis_file is not None:
         if not analysis_file.exists():
-            logger.error("Analysis file not found: %s", analysis_file)
+            _emit(logger, f"Analysis file not found: {analysis_file}")
             return 1
         analysis = _load_json(analysis_file)
     else:
-        logger.warning("Analysis file ausente; seguindo em detached_mode com validacao focada em decisions/config.")
+        _emit(logger, "Analysis file ausente; seguindo em detached_mode com validacao focada em decisions/config.", level="aviso")
         analysis = {"models": {name: {} for name in MODEL_TO_CONFIG_KEY}}
 
     config_before = _read_config_text()
@@ -482,7 +512,7 @@ def apply_contamination(
     )
     if errors:
         for err in errors:
-            logger.error("%s", err)
+            _emit(logger, err)
         return 1
 
     resolved = _resolve_model_decisions(decisions_doc=decisions_doc, config_values=config_values)
@@ -540,10 +570,42 @@ def apply_contamination(
             }
         )
 
+    # O config.py resultante precisa continuar sendo Python valido antes de qualquer gravacao.
+    try:
+        ast.parse(config_after, filename=str(CONFIG_PATH))
+    except SyntaxError as exc:
+        _emit(logger, f"config.py resultante invalido; nada foi gravado. Detalhe: {exc}")
+        return 1
+
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+
+    if dry_run:
+        _print_summary(
+            changes_applied=changes_applied,
+            changes_skipped=changes_skipped,
+            changes_omitted=changes_omitted,
+            backup_path=None,
+            audit_path=None,
+            dry_run=True,
+        )
+        return 0
+
     AUDIT_DIR.mkdir(parents=True, exist_ok=True)
     backup_path = AUDIT_DIR / f"config.py.bak_{timestamp}"
     audit_path = AUDIT_DIR / f"audit_{timestamp}.json"
+
+    shutil.copy2(CONFIG_PATH, backup_path)
+    _write_config_atomically(CONFIG_PATH, config_after)
+
+    # Regenera config.json (ao lado do config.py) para que consumidores como probability.py
+    # nao leiam valores obsoletos; _meta.config_sha256 amarra o JSON ao config.py gravado.
+    config_json_path: Path | None = None
+    config_json_error: str | None = None
+    try:
+        config_json_path = convert_config2json.write_config_json(CONFIG_PATH)
+    except Exception as exc:
+        config_json_error = f"{type(exc).__name__}: {exc}"
+        _emit(logger, f"Falha ao regenerar config.json: {config_json_error}", step="set_contamination - config.json")
 
     audit_payload = _build_audit_record(
         timestamp=timestamp,
@@ -556,10 +618,11 @@ def apply_contamination(
         changes_omitted=changes_omitted,
         config_before_text=config_before,
         config_after_text=config_after,
+        dry_run=False,
+        config_json_path=config_json_path,
     )
-
-    shutil.copy2(CONFIG_PATH, backup_path)
-    _write_config_atomically(CONFIG_PATH, config_after)
+    if config_json_error is not None:
+        audit_payload["config_json_error"] = config_json_error
     with open(audit_path, "w", encoding="utf-8") as fp:
         json.dump(audit_payload, fp, indent=2, ensure_ascii=True)
 
@@ -569,12 +632,19 @@ def apply_contamination(
         changes_omitted=changes_omitted,
         backup_path=backup_path,
         audit_path=audit_path,
+        dry_run=False,
+        config_json_path=config_json_path,
     )
+    if config_json_error is not None:
+        print(
+            f"ERRO: config.py gravado, mas config.json nao foi regenerado ({config_json_error}). Rode src/convert_config2json.py.",
+            file=sys.stderr,
+        )
+        return 1
     return 0
 
 
 def _prompt_yes_no(label: str, default: bool = False) -> bool:
-    """Solicita confirmacao simples no terminal, com opcao padrao."""
     suffix = "[Y/n]" if default else "[y/N]"
     value = input(f"{label} {suffix}: ").strip().lower()
     if not value:
@@ -583,7 +653,6 @@ def _prompt_yes_no(label: str, default: bool = False) -> bool:
 
 
 def _choose_file(prompt: str, files: list[Path]) -> Path:
-    """Permite selecionar arquivo por indice ou caminho absoluto informado pelo usuario."""
     print(prompt)
     for idx, path in enumerate(files, start=1):
         print(f"  {idx}. {path}")
@@ -604,21 +673,18 @@ def _choose_file(prompt: str, files: list[Path]) -> Path:
 
 
 def _run_interactive() -> int:
-    """Executa fluxo interativo para selecionar analysis/decisions e aplicar mudancas."""
     logger = get_general_logger(__file__)
-    analysis_candidates = sorted(
-        set(ANALYSIS_DIR.glob("contamination_elbow_analysis.json"))
-        | set(ANALYSIS_DIR.glob("contamination_elbow_analysis_single_*.json"))
-        | set(ANALYSIS_DIR.glob("contamination_elbow_analysis_*.json")),
-        reverse=True,
-    )
+    # Arquivos datados (contamination_elbow_analysis_<ts>.json) e o nome antigo sem timestamp.
+    analysis_candidates = sorted(ANALYSIS_DIR.glob("contamination_elbow_analysis*.json"), reverse=True)
     if not analysis_candidates:
         # Backward compatibility for older generated artifacts.
         analysis_candidates = sorted(ANALYSIS_DIR.glob("elbow_analysis_*.json"), reverse=True)
 
-    decision_candidates = sorted(PROJ_DIR.glob("**/*decisions*.json"), reverse=True)
+    # Restrito a ANALYZE_DIR e a decisoes de contamination (templates contamination_decisions_template_*.json
+    # e as copias preenchidas); decisoes de embedding (set_embedding) nao entram na lista.
+    decision_candidates = sorted(ANALYSIS_DIR.glob("contamination_decisions*.json"), reverse=True)
     if not decision_candidates:
-        logger.error("No decisions JSON files found in workspace.")
+        _emit(logger, f"No contamination decisions JSON files found in {ANALYSIS_DIR}.")
         return 1
 
     print("Apply contamination calibration")
@@ -626,13 +692,14 @@ def _run_interactive() -> int:
     if analysis_candidates:
         analysis_file = _choose_file("Selecione o arquivo de analise:", analysis_candidates)
     else:
-        logger.warning("No analysis files found in %s. O script vai usar detached_mode.", ANALYSIS_DIR)
+        _emit(logger, f"No analysis files found in {ANALYSIS_DIR}. O script vai usar detached_mode.", level="aviso")
     decisions_file = _choose_file("Selecione o arquivo de decisao:", decision_candidates)
+    dry_run = _prompt_yes_no("Executar em dry-run (validar e mostrar diff sem gravar)?", default=False)
 
     print("\nResumo da execucao:")
     print(f"  analysis_file: {analysis_file if analysis_file is not None else '<detached_mode>'}")
     print(f"  decisions_file: {decisions_file}")
-    print("  dry_run: False")
+    print(f"  dry_run: {dry_run}")
 
     if not _prompt_yes_no("Confirmar execucao?", default=False):
         print("Operacao cancelada.")
@@ -641,26 +708,27 @@ def _run_interactive() -> int:
     return apply_contamination(
         analysis_file=analysis_file,
         decisions_file=decisions_file,
+        dry_run=dry_run,
     )
 
 
 def _run_cli() -> int:
-    """Executa fluxo CLI nao interativo para aplicar contamination."""
     parser = argparse.ArgumentParser(description="Apply contamination decisions to config.py")
     parser.add_argument("--analysis-file", type=str, default=None)
     parser.add_argument("--decisions-file", type=str, default=None)
     parser.add_argument("--no-confirm", action="store_true")
+    parser.add_argument("--dry-run", action="store_true", help="Valida e mostra o diff sem gravar config.py/audit.")
     args = parser.parse_args()
 
-    has_any = bool(args.analysis_file or args.decisions_file or args.no_confirm)
+    has_any = bool(args.analysis_file or args.decisions_file or args.no_confirm or args.dry_run)
     if not has_any:
         return _run_interactive()
 
     if not args.decisions_file:
-        print("ERRO: --decisions-file e obrigatorio no modo CLI")
+        print("ERRO: --decisions-file e obrigatorio no modo CLI", file=sys.stderr)
         return 1
 
-    if (not args.no_confirm) and (not _prompt_yes_no("Confirmar execucao?", default=False)):
+    if (not args.dry_run) and (not args.no_confirm) and (not _prompt_yes_no("Confirmar execucao?", default=False)):
         print("Operacao cancelada.")
         return 1
 
@@ -668,11 +736,11 @@ def _run_cli() -> int:
     return apply_contamination(
         analysis_file=analysis_file,
         decisions_file=Path(args.decisions_file),
+        dry_run=bool(args.dry_run),
     )
 
 
 def main() -> int:
-    """Ponto de entrada principal com tratamento de erro e log de execucao."""
     logger = get_general_logger(__file__)
     step_start = datetime.now()
     result = "ok"
@@ -700,4 +768,3 @@ def main() -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
-

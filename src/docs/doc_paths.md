@@ -1,6 +1,6 @@
 ﻿# doc_paths.md
 
-Última versão em: 29/03/2026
+Última versão em: 28/09/2026
 
 ## 1. Identificação
 
@@ -17,15 +17,17 @@ Documentar as constantes de caminhos de src/paths.py e seu papel no fluxo de dad
 | Constante | Caminho relativo | Conteúdo |
 | --- | --- | --- |
 | SRC_DIR | src/ | Código-fonte do projeto |
-| PROJ_DIR | . | Raiz do repositório |
+| PROJ_DIR | . | Raiz do runtime: a raiz do repositório, ou `CONTABIL_RUNTIME_ROOT` quando definida (nome da variável herdado do projeto contábil de referência) (o pytest aponta para um diretório temporário via `conftest.py`) |
 | MODELS_DIR | src/models/ | Implementações dos detectores |
 | MODEL_ARTIFACTS_DIR | model_artifacts/ | Modelos serializados, metadados e dicionários |
 | INPUT_DIR | input/ | Dados de entrada |
+| ETL_PATH | input/ | Destino dos extratos FBL1N (`sap_fbl1n_*.xlsx`/`.parquet` por período) gerados pela ingestão SAP (src/ingestion.py) |
 | PROCESSED_DIR | input/processed/ | Painéis processados para treino/teste/score |
 | OUTPUT_DIR | output/ | Saídas tabulares por modelo e ensemble |
 | ANALYZE_DIR | output/analyze/ | Artefatos analíticos complementares (ex.: analyze_ia) |
 | LOG_DIR | log/ | Logs JSONL de execução, drift e testes |
-| AWS_KEY_PATH | aws.key | Chave de autenticação da integração Bedrock no root do projeto |
+| TESTS_DIR | tests/ | Diretório de testes; criado por src/ingestion.py via `ensure_project_dirs` |
+| REVIEWS_DIR | input/revisoes/ | Registro das revisões humanas |
 
 ## 4. Paths por categoria
 
@@ -33,10 +35,14 @@ Documentar as constantes de caminhos de src/paths.py e seu papel no fluxo de dad
 
 | Constante | Arquivo | Gerado por | Consumido por |
 | --- | --- | --- | --- |
-| RAW_LEDGER_PATH | input/lanc_contabeis_sap.parquet | src/ingestion.py | src/features.py, src/models/_benford.py |
+| RAW_PAYMENTS_PATH | input/base_pagamentos_raw.parquet | src/ingestion.py (base consolidada FBL1N) | src/features.py, src/models/_benford.py, src/base_bp.py, src/analyze_ia.py (textos do pagamento por id), src/export_xlsx.py (`--payments`), src/run_pipeline.py (pré-requisito das etapas features, benford e score) |
+| BASE_USERS | input/processed/base_users.parquet | src/base_users.py | src/features.py (area_depto a partir de user2), src/run_pipeline.py (pré-requisito de features) |
+| BASE_BP_PATH | input/processed/base_bp.parquet | src/base_bp.py | src/analyze_ia.py (nome/cpf_cnpj/termo por destino), src/run_pipeline.py |
+| REVIEWS_PATH | input/revisoes/revisoes_piloto.csv | Revisão humana (uma linha por no_doc revisado) | src/phi_estimator.py (usado por src/probability.py e src/outcome_reader.py) |
 | PANEL_TRAIN_PATH | input/processed/painel_train.parquet | src/features.py | src/train_embedding_ik.py, src/models/_*.py, src/analyze_embedding.py |
 | PANEL_TEST_PATH | input/processed/painel_test.parquet | src/features.py | src/models/_*.py (modelos que usam teste) |
-| PANEL_SCORE_PATH | input/processed/painel_fit.parquet | src/features.py | src/models/_*.py, src/outcome_reader.py, src/probability.py, src/analyze_contamination.py |
+| PANEL_SCORE_PATH | input/processed/painel_score.parquet | src/features.py | src/models/_*.py, src/outcome_reader.py, src/probability.py, src/analyze_ia.py (fallback sem analise_[período].parquet) |
+| PANEL_SCORE_CONTEXT_PATH | input/processed/painel_score_context.parquet | src/features.py (modos normal e --score-only) | src/models/_tcnautoencoder.py no score (contexto das primeiras janelas de cada grupo; linhas nunca pontuadas) |
 
 ### Modelos e metadados
 
@@ -56,7 +62,8 @@ Documentar as constantes de caminhos de src/paths.py e seu papel no fluxo de dad
 | FABOD_MODEL_PATH / FABOD_META_PATH | model_artifacts/fastabod.joblib, fastabod_meta.json | src/models/_fastabod.py | Reexecução do próprio modelo e análise técnica |
 | MCD_MODEL_PATH / MCD_META_PATH | model_artifacts/mcd.joblib, mcd_meta.json | src/models/_mcd.py | Reexecução do próprio modelo e análise técnica |
 | GMM_MODEL_PATH / GMM_META_PATH | model_artifacts/gmm.joblib, gmm_meta.json | src/models/_gmm.py | Reexecução do próprio modelo e análise técnica |
-| BENFORD_RESULT_JSON_PATH | model_artifacts/result_benford.json | src/models/_benford.py | Consulta analítica de resultados Benford |
+| BENFORD_RESULT_JSON_PATH | model_artifacts/result_benford.json | src/models/_benford.py | Referência Benford do treino (START_TRAIN..END_TRAIN) |
+| BENFORD_SCORE_JSON_PATH | output/benford_score.json | src/models/_benford.py | Benford do período de score comparado à referência do treino |
 
 ### Outputs de modelos e do ensemble
 
@@ -86,15 +93,16 @@ Documentar as constantes de caminhos de src/paths.py e seu papel no fluxo de dad
 | --- | --- | --- | --- |
 | DICT_IQR_PATH | model_artifacts/dict_iqr.json | src/features.py | src/models/_iqr.py |
 | RULER_PATH | model_artifacts/ruler.json | src/features.py | src/features.py (build_score), modelos que referenciam padronização |
-| DICT_ACCOUNT_AUTOENCODER_PATH / DICT_UNIT_AUTOENCODER_PATH | model_artifacts/dict_account_autoencoder.json, dict_unit_autoencoder.json | src/models/_autoencoder.py | src/models/_autoencoder.py, src/models/_isoforest.py |
+| DICT_ACCOUNT_AUTOENCODER_PATH / DICT_UNIT_AUTOENCODER_PATH | model_artifacts/dict_account_autoencoder.json, dict_unit_autoencoder.json | src/models/_autoencoder.py | src/models/_autoencoder.py (apenas; IF, EIF, kNN e LOF usam os dicionários IK; o analyze_contamination lê só os .joblib dos modelos) |
 | DICT_ACCOUNT_TCN_AUTOENCODER_PATH / DICT_UNIT_TCN_AUTOENCODER_PATH | model_artifacts/dict_account_tcnautoencoder.json, dict_unit_tcnautoencoder.json | src/models/_tcnautoencoder.py | src/models/_tcnautoencoder.py |
-| DICT_DESTINO_IK_PATH / DICT_AREA_DEPTO_IK_PATH | model_artifacts/dict_destino_ik.json, dict_area_depto_ik.json | src/train_embedding_ik.py | Modelos com embeddings IK (ex.: _isoforest.py,_eif.py, _knn.py,_lof.py) |
+| DICT_DESTINO_IK_PATH / DICT_AREA_DEPTO_IK_PATH | model_artifacts/dict_destino_ik.json, dict_area_depto_ik.json | src/train_embedding_ik.py | `_isoforest.py`, `_eif.py`, `_knn.py`, `_lof.py` |
+| DICT_DESTINO_IK_TRAIN_PATH / DICT_AREA_DEPTO_IK_TRAIN_PATH | model_artifacts/dict_destino_ik_train.json, dict_area_depto_ik_train.json | src/train_embedding_ik.py (ajustados so no painel_train) | `_isoforest.py`, `_eif.py`, `_knn.py`, `_lof.py`, apenas no auxiliar do diagnostico fora da amostra |
 | IK_META_PATH | model_artifacts/ik_meta.json | src/train_embedding_ik.py | Auditoria e análise de qualidade de embedding |
 
 ### Logs
 
 | Constante | Arquivo | Gerado por | Consumido por |
 | --- | --- | --- | --- |
-| GENERAL_LOG_PATH | log/pipeline_log.jsonl | src/helpers.py (via get_general_logger + log_execution_event) | Scripts do pipeline e revisão operacional |
+| GENERAL_LOG_PATH | log/pipeline_log.jsonl | src/helpers.py (via get_general_logger(log_path=GENERAL_LOG_PATH) + log_execution_event) | Scripts do pipeline e revisão operacional |
 | DRIFT_MONITOR_LOG_PATH | log/drift_monitor.jsonl | src/helpers.py (via get_drift_logger + log_drift_event) | Monitoramento de drift |
 | TESTS_LOG_PATH | log/tests_log.jsonl | src/helpers.py (via get_tests_logger + log_test_event) | Execução/revisão de testes |

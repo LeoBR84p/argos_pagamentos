@@ -1,9 +1,10 @@
-﻿from __future__ import annotations
+from __future__ import annotations
 
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 import json
+import os
 import sys
 
 _THIS = Path(__file__).resolve()
@@ -20,20 +21,24 @@ from tqdm import tqdm
 
 from config import (
 	COPOD_CONTAMINATION,
-	COPOD_N_JOBS,
 	COPOD_RANDOM_STATE,
+	COPOD_SCORE_BATCH_SIZE,
+	COPOD_THRESHOLD_STABILITY_ALERT,
 	COPOD_TRAINING_ROWS_CAP,
 	COPOD_ZERO_VARIANCE_EPSILON,
 	FEATURE_ABS_CLIP,
+	HOLDOUT_DIAGNOSTICS,
+	TEST_HOLDOUT_MONTHS,
 )
-from helpers import get_drift_logger, get_general_logger, log_drift_event, log_execution_event, _format_brl_series
+from helpers import get_drift_logger, get_general_logger, log_drift_event, log_execution_event
+from models._scoring_core import EcdfOutlierScorer
 from paths import (
 	COPOD_META_PATH,
 	COPOD_MODEL_PATH,
 	COPOD_OUTPUT_CSV_PATH,
 	COPOD_OUTPUT_PARQUET_PATH,
 	DICT_IQR_PATH,
-	MODELS_DIR,
+	MODEL_ARTIFACTS_DIR,
 	OUTPUT_DIR,
 	PANEL_SCORE_PATH,
 	PANEL_TEST_PATH,
@@ -42,11 +47,10 @@ from paths import (
 
 try:
 	import pyod
-	from pyod.models.copod import COPOD
-except ImportError as exc:
-	raise ImportError(
-		"Dependencia ausente: pyod. Instale com 'pip install pyod' para executar o COPOD."
-	) from exc
+
+	PYOD_VERSION = str(getattr(pyod, "__version__", "unknown"))
+except ImportError:  # pragma: no cover - pyod e apenas referencia; o scoring nao depende dele
+	PYOD_VERSION = "unavailable"
 
 
 TRAIN_PATH = PANEL_TRAIN_PATH
@@ -57,26 +61,47 @@ MODEL_META_PATH = COPOD_META_PATH
 OUTPUT_CSV_PATH = COPOD_OUTPUT_CSV_PATH
 OUTPUT_PARQUET_PATH = COPOD_OUTPUT_PARQUET_PATH
 
+# 2: artefato passa a conter EcdfOutlierScorer (ECDF do treino); artefatos com objeto pyod exigem retreino.
+# 3: contrato de montante (mont_mi_z bruto padronizado no treino e no score; sinal/referencias de mont_mi bruto).
+# 4: sin_data/cos_data fora das features (falso positivo sazonal nos dias de virada de trimestre); artefatos
+#    com essas colunas exigem retreino.
+SCORE_ONLY_SCHEMA_VERSION = 4
+IMPLEMENTATION_NOTE = "EcdfOutlierScorer (ECDF do treino, searchsorted)"
+BRL_TRANSLATION = str.maketrans({",": ".", ".": ","})
+AMOUNT_COLUMNS = ["mont_mi", "mont_mi_z"]
+# --recalibrate: chave `recalibration` do payload (graus de referencia persistidos no treino); outra versao exige retreino.
+RECALIBRATION_SCHEMA_VERSION = 1
+RECALIBRATION_RULE = (
+	"threshold_degree = np.percentile(reference['train'], 100 * (1 - contamination)) (interpolacao linear; "
+	"reference['train'] = decision_scores_ do modelo final, float64, mesma orientacao de atipico_degree). "
+	"holdout: threshold_train_only = mesma regra em holdout['train'] (graus de treino do auxiliar); "
+	"threshold_test_calibrated = np.quantile(graus finitos de holdout['test'], 1 - contamination); "
+	"anomaly_rate_test = fracao de holdout['test'] > threshold_train_only"
+)
+AMOUNT_CONTRACT_NOTE = (
+	"mont_mi_z = (mont_mi bruto - media) / desvio da regua (winsorizado do painel_train), mesma coluna no treino e "
+	"no score: o modelo ve as caudas naturais no treino e contamination fica calibrada na escala do score. "
+	"mont_mi bruto define sign e as referencias avg/median."
+)
+HOLDOUT_METHOD_NOTE = "modelo auxiliar ajustado so no painel_train; painel_test = ultimos TEST_HOLDOUT_MONTHS meses"
+
+# sin_data/cos_data fora: a cauda da ECDF de uma codificacao ciclica cai nos dias de virada de trimestre
+# (falso positivo sazonal; mesmo motivo da exclusao no ECOD e no HBOS).
 COPOD_FEATURE_COLUMNS = [
 	"mont_mi_z",
 	"tipo_doc_hot",
-	"sin_data",
-	"cos_data",
 	"dias_ultimo",
 	"e_primeiro",
 	"log1p_var_median_3m",
 ]
 
-FEATURE_INCLUSION_RATIONALE = {
-	"sin_data": "par circular com cos_data - dependencia modelada por copula",
-	"cos_data": "par circular com sin_data - dependencia modelada por copula",
-	"e_primeiro": "raridade estrutural menos problematica no COPOD - modelo pontua combinacoes",
+FEATURE_FILL_VALUES = {
+	"mont_mi_z": 0.0,
+	"tipo_doc_hot": 0.0,
+	"dias_ultimo": -1.0,
+	"e_primeiro": 0.0,
+	"log1p_var_median_3m": 0.0,
 }
-
-N_JOBS_REGULATORY_RATIONALE = (
-	"COPOD_N_JOBS=-1 para consistencia operacional e performance; "
-	"classificacao final usa threshold_train_model para auditabilidade"
-)
 
 OUTPUT_COLUMNS = [
 	"id",
@@ -98,26 +123,41 @@ LOAD_COLUMNS = sorted(
 		OUTPUT_COLUMNS
 		+ [
 			"tipo_doc_hot",
-			"sin_data",
-			"cos_data",
 			"dias_ultimo",
 			"e_primeiro",
 			"log1p_var_median_3m",
-			"mont_mi_w",
-			"mont_mi_wz",
 		]
 	)
 )
 
 
-def main() -> None:
-	"""Executa o fluxo principal deste modulo."""
+def main(score_only: bool = False, train_only: bool = False, recalibrate: bool = False) -> None:
+	"""Padrao: treino (painel_train + painel_test) e depois score do painel_score.
+
+	`score_only` pontua com o artefato existente; `train_only` so treina e persiste o artefato (nao le
+	painel_score). `train_only` seguido de `score_only` equivale a execucao padrao. `recalibrate` recalcula o
+	limite com a contamination atual do config, sem retreino e sem ler paineis (recalibrate_pipeline).
+	"""
+	if int(bool(score_only)) + int(bool(train_only)) + int(bool(recalibrate)) > 1:
+		raise ValueError("score_only, train_only e recalibrate sao mutuamente exclusivos")
+	if recalibrate:
+		recalibrate_pipeline()
+		return
+	if score_only:
+		score_pipeline()
+		return
+	train_pipeline()
+	if train_only:
+		return
+	score_pipeline()
+
+
+def train_pipeline() -> None:
+	"""Treina em painel_train + painel_test e persiste o artefato; nao le painel_score (score em score_pipeline)."""
 	logger = get_general_logger(__file__)
-	drift_logger = get_drift_logger()
-	total_steps = 9
+	total_steps = 7
 
 	def _log_step(step_idx: int, step_name: str, step_start: datetime, result: str) -> None:
-		"""Executa a rotina log step da etapa."""
 		log_execution_event(
 			logger,
 			executed_file=__file__,
@@ -129,29 +169,33 @@ def main() -> None:
 
 	with tqdm(total=total_steps, desc="Pipeline COPOD", unit="etapa") as pbar:
 		step_start = datetime.now()
-		train_df, test_df, score_df = _load_panels()
-		_log_step(1, "carregar paineis", step_start, f"train={len(train_df)}; test={len(test_df)}; score={len(score_df)}")
+		train_df, test_df = _load_panels()
+		_log_step(1, "carregar paineis", step_start, f"train={len(train_df)}; test={len(test_df)}")
 		pbar.update(1)
 
 		step_start = datetime.now()
 		_validate_required_columns(train_df, "painel_train")
 		_validate_required_columns(test_df, "painel_test")
-		_validate_required_columns(score_df, "PAINEL_FIT")
 		_log_step(2, "validar colunas obrigatorias", step_start, "validacao_ok")
 		pbar.update(1)
 
 		step_start = datetime.now()
 		train_full = pd.concat([train_df, test_df], axis=0, ignore_index=True)
-		train_full = _prepare_reference_keys(train_full)
-		test_df = _prepare_reference_keys(test_df)
-		score_df = _prepare_reference_keys(score_df)
+		# painel_train isolado so e mantido quando o modelo auxiliar dos diagnosticos fora da amostra sera ajustado
+		holdout_train_df = train_df if HOLDOUT_DIAGNOSTICS else None
+		del train_df
+		# sem _prepare_reference_keys no treino (so no score): sign/tipo_doc/area_depto normalizada nao entram no
+		# ajuste; metadados leem mont_mi com pd.to_numeric e a amostragem estratifica pela coluna tipo_doc do painel.
 		training_meta = _collect_training_metadata(train_full)
 		train_fit_df = _downsample_training_frame(train_full)
+		del train_full
 		_log_step(3, "preparar base de treino", step_start, f"treino_total={training_meta['training_rows_total']}; ajuste={len(train_fit_df)}")
 		pbar.update(1)
 
 		step_start = datetime.now()
 		X_train_all, feature_names = _prepare_scalar_matrix(train_fit_df, selected_features=COPOD_FEATURE_COLUMNS)
+		train_rows_fit = int(len(train_fit_df))
+		del train_fit_df
 		(
 			X_train,
 			active_features,
@@ -159,6 +203,7 @@ def main() -> None:
 			active_mask,
 			feature_variances,
 		) = _select_active_features(X_train_all, feature_names)
+		del X_train_all
 		if X_train.shape[1] == 0:
 			raise ValueError("Nenhuma feature ativa restante para o COPOD apos excluir colunas com variancia zero.")
 		_log_step(
@@ -174,15 +219,16 @@ def main() -> None:
 
 		step_start = datetime.now()
 		model = _fit_copod(X_train)
-		threshold_train_model = float(getattr(model, "threshold_", 0.0))
-		n_jobs_effective = int(getattr(model, "n_jobs", COPOD_N_JOBS))
+		del X_train
+		# limite pela funcao compartilhada com o --recalibrate (mesma regra do fit: percentil dos graus do treino)
+		threshold_train_model = _threshold_from_reference(model.decision_scores_, COPOD_CONTAMINATION)
+		model.threshold_ = threshold_train_model
 		_log_step(
 			5,
 			"treinar copod",
 			step_start,
 			(
 				f"threshold_train_model={threshold_train_model:.6f}; "
-				f"n_jobs_effective={n_jobs_effective}; "
 				f"features_ativas={len(active_features)}; "
 				f"features_excluidas={len(excluded_features)}"
 			),
@@ -190,71 +236,13 @@ def main() -> None:
 		pbar.update(1)
 
 		step_start = datetime.now()
-		threshold_test_calibrated = _calibrate_threshold_test(model, test_df, active_features)
-		threshold_delta_abs = abs(threshold_train_model - threshold_test_calibrated)
-		threshold_delta_rel = threshold_delta_abs / threshold_train_model if abs(threshold_train_model) > 0.0 else 0.0
-		_log_step(
-			6,
-			"calibrar threshold no painel_test",
-			step_start,
-			(
-				f"threshold_train_model={threshold_train_model:.6f}; "
-				f"threshold_test_calibrated={threshold_test_calibrated:.6f}; "
-				f"threshold_delta_abs={threshold_delta_abs:.6f}; "
-				f"threshold_delta_rel={threshold_delta_rel:.6f}"
-			),
-		)
-		pbar.update(1)
-
-		step_start = datetime.now()
-		result_df, threshold_train_model = _score_copod(model, score_df, active_features)
-		all_stats = _compute_degree_stats(result_df["atipico_degree"].to_numpy(dtype=np.float32, copy=False))
-		anomaly_stats = _compute_degree_stats(
-			result_df.loc[result_df["atipico"] == 1, "atipico_degree"].to_numpy(dtype=np.float32, copy=False)
-		)
-		log_drift_event(
-			drift_logger,
-			executed_file=__file__,
-			model_name="copod",
-			stage="score",
-			stats_all=all_stats,
-			stats_anomalies=anomaly_stats,
-			extra={
-				"threshold_train_model": threshold_train_model,
-				"threshold_test_calibrated": threshold_test_calibrated,
-				"threshold_delta_abs": threshold_delta_abs,
-				"threshold_delta_rel": threshold_delta_rel,
-				"contamination": float(COPOD_CONTAMINATION),
-				"score_rows": int(len(result_df)),
-				"anomaly_rows": int((result_df["atipico"] == 1).sum()),
-				"feature_count_total": len(feature_names),
-				"feature_count_active": len(active_features),
-				"feature_count_excluded": len(excluded_features),
-			},
-		)
-		_log_step(
-			7,
-			"pontuar score",
-			step_start,
-			(
-				f"atipicos={int(result_df['atipico'].sum())}; "
-				f"score_rows={len(result_df)}; "
-				f"threshold_train_model={threshold_train_model:.6f}; "
-				f"p50={all_stats['p50']:.6f}; p90={all_stats['p90']:.6f}; "
-				f"p95={all_stats['p95']:.6f}; p99={all_stats['p99']:.6f}; max={all_stats['max']:.6f}"
-			),
-		)
-		pbar.update(1)
-
-		step_start = datetime.now()
-		dict_pair_df = _load_iqr_dictionary(DICT_IQR_PATH)
-		result_df = _enrich_with_reference_stats(
-			result_df,
-			dict_pair_df,
-		)
-		anomaly_rows = int((result_df["atipico"] == 1).sum())
-		result_df = result_df.loc[result_df["atipico"] == 1, OUTPUT_COLUMNS].copy()
-		_log_step(8, "enriquecer referencias e filtrar", step_start, f"saida_parquet={len(result_df)}")
+		holdout_reference: dict[str, np.ndarray] | None = None
+		if holdout_train_df is not None:
+			holdout, holdout_reference = _compute_holdout_diagnostics(holdout_train_df, test_df)
+		else:
+			holdout = _build_holdout_diagnostics(enabled=False)
+		del holdout_train_df, test_df
+		_log_step(6, "diagnosticos fora da amostra (modelo auxiliar)", step_start, _format_holdout_log(holdout))
 		pbar.update(1)
 
 		step_start = datetime.now()
@@ -267,54 +255,416 @@ def main() -> None:
 			feature_variances=feature_variances,
 			training_meta=training_meta,
 			threshold_train_model=threshold_train_model,
-			threshold_test_calibrated=threshold_test_calibrated,
-			threshold_delta_abs=threshold_delta_abs,
-			threshold_delta_rel=threshold_delta_rel,
-			score_rows=int(len(score_df)),
-			anomaly_rows=anomaly_rows,
-			drift_stats_all=all_stats,
-			drift_stats_anomalies=anomaly_stats,
-			train_rows_after_downsampling=int(len(train_fit_df)),
-			n_jobs_effective=n_jobs_effective,
-			pyod_version=str(getattr(pyod, "__version__", "unknown")),
+			holdout=holdout,
+			train_rows_after_downsampling=train_rows_fit,
+			holdout_reference=holdout_reference,
 		)
-		_save_outputs(result_df)
 		_log_step(
-			9,
-			"persistir modelo e saidas",
+			7,
+			"persistir modelo",
 			step_start,
-			f"modelo={MODEL_PATH.name}; meta={MODEL_META_PATH.name}; parquet_registros={len(result_df)}",
+			f"modelo={MODEL_PATH.name}; meta={MODEL_META_PATH.name}; threshold_degree={threshold_train_model:.6f}",
 		)
+		pbar.update(1)
+
+	print(f"Modelo salvo: {MODEL_PATH}")
+	print(f"Metadados salvos: {MODEL_META_PATH}")
+
+
+def score_pipeline() -> None:
+	logger = get_general_logger(__file__)
+	drift_logger = get_drift_logger()
+	total_steps = 5
+
+	def _log_step(step_idx: int, step_name: str, step_start: datetime, result: str) -> None:
+		log_execution_event(
+			logger,
+			executed_file=__file__,
+			process_step=f"score-only {step_idx}/{total_steps} - {step_name}",
+			start_time=step_start,
+			end_time=datetime.now(),
+			result=result,
+		)
+
+	with tqdm(total=total_steps, desc="Pipeline COPOD (score-only)", unit="etapa") as pbar:
+		step_start = datetime.now()
+		meta, payload = _load_score_artifacts()
+		model = payload["model"]
+		feature_names = list(payload["feature_names"])
+		active_features = list(payload["active_features"])
+		excluded_features = list(payload.get("excluded_features", []))
+		threshold_degree = float(payload["threshold_degree"])
+		model.threshold_ = threshold_degree
+		_warn_contamination_divergence(logger, meta, payload)
+		_log_step(
+			1,
+			"carregar artefato",
+			step_start,
+			(
+				f"modelo={MODEL_PATH.name}; treinado_em={meta.get('created_at')}; "
+				f"features_ativas={len(active_features)}; threshold_degree={threshold_degree:.6f}"
+			),
+		)
+		pbar.update(1)
+
+		step_start = datetime.now()
+		score_df = _load_score_panel()
+		_validate_required_columns(score_df, "painel_score")
+		_validate_score_features(score_df, active_features)
+		score_df = _prepare_reference_keys(score_df)
+		score_rows = int(len(score_df))
+		_log_step(2, "carregar painel_score", step_start, f"score={score_rows}")
+		pbar.update(1)
+
+		step_start = datetime.now()
+		result_df, threshold_train_model = _score_copod(model, score_df, active_features)
+		del score_df
+		all_stats = _compute_degree_stats(result_df["atipico_degree"].to_numpy(dtype=np.float32, copy=False))
+		anomaly_stats = _compute_degree_stats(
+			result_df.loc[result_df["atipico"] == 1, "atipico_degree"].to_numpy(dtype=np.float32, copy=False)
+		)
+		anomaly_rows = int((result_df["atipico"] == 1).sum())
+		log_drift_event(
+			drift_logger,
+			executed_file=__file__,
+			model_name="copod",
+			stage="score_only",
+			stats_all=all_stats,
+			stats_anomalies=anomaly_stats,
+			extra={
+				"threshold_degree": threshold_train_model,
+				"contamination": float(meta.get("parameters", {}).get("contamination", COPOD_CONTAMINATION)),
+				"score_rows": score_rows,
+				"anomaly_rows": anomaly_rows,
+				"feature_count_total": len(feature_names),
+				"feature_count_active": len(active_features),
+				"feature_count_excluded": len(excluded_features),
+				"model_created_at": meta.get("created_at"),
+			},
+		)
+		_log_step(
+			3,
+			"pontuar score",
+			step_start,
+			(
+				f"atipicos={anomaly_rows}; "
+				f"score_rows={score_rows}; "
+				f"threshold_train_model={threshold_train_model:.6f}; "
+				f"p50={all_stats['p50']:.6f}; p90={all_stats['p90']:.6f}; "
+				f"p95={all_stats['p95']:.6f}; p99={all_stats['p99']:.6f}; max={all_stats['max']:.6f}"
+			),
+		)
+		pbar.update(1)
+
+		step_start = datetime.now()
+		result_df = _enrich_anomalies(result_df, float(meta["global_avg"]), float(meta["global_median"]))
+		_log_step(4, "enriquecer referencias e filtrar", step_start, f"saida_parquet={len(result_df)}")
+		pbar.update(1)
+
+		step_start = datetime.now()
+		_save_outputs(result_df)
+		_log_step(5, "persistir saidas", step_start, f"parquet_registros={len(result_df)}")
 		pbar.update(1)
 
 	print(f"CSV salvo: {OUTPUT_CSV_PATH}")
 	print(f"Parquet salvo: {OUTPUT_PARQUET_PATH}")
-	print(f"Modelo salvo: {MODEL_PATH}")
-	print(f"Metadados salvos: {MODEL_META_PATH}")
 	print(f"Total de registros atipicos: {len(result_df):,}")
+	print(f"Score (artefato: {MODEL_PATH}; treinado em {meta.get('created_at')})")
 
 
-def _load_panels() -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
-	"""Carrega os paineis de treino, teste e score a partir dos caminhos configurados."""
-	for path in [TRAIN_PATH, TEST_PATH, SCORE_PATH, DICT_IQR_PATH]:
+def recalibrate_pipeline() -> None:
+	"""--recalibrate: recalcula threshold_degree (e holdout_diagnostics) com a contamination ATUAL do config a partir
+	dos graus de referencia persistidos no treino (payload["recalibration"]), com as mesmas funcoes do treino.
+
+	Nao retreina, nao le paineis, nao pontua e nao escreve output. Regrava payload e meta atomicamente (arquivo
+	temporario + os.replace) e acrescenta a mudanca em meta["recalibration_history"]. Contamination igual a do
+	artefato: nada muda (no-op com mensagem).
+	"""
+	logger = get_general_logger(__file__)
+	start_time = datetime.now()
+	meta, payload = _load_recalibration_artifacts()
+	recalibration = payload["recalibration"]
+	contamination_old = float(_artifact_contamination(meta, payload))
+	threshold_old = float(payload["threshold_degree"])
+	contamination_new = float(COPOD_CONTAMINATION)
+	event: dict[str, Any] = {
+		"evento": "recalibrate",
+		"modelo": "copod",
+		"contamination_anterior": contamination_old,
+		"threshold_anterior": threshold_old,
+		"contamination_nova": contamination_new,
+	}
+	if contamination_new == contamination_old:
+		event.update({"evento": "recalibrate_noop", "threshold_novo": threshold_old})
+		_log_recalibration(logger, start_time, event)
+		print(
+			f"Recalibracao COPOD: contamination do config ({contamination_new}) igual a do artefato; nada a recalibrar "
+			f"(threshold_degree={threshold_old:.6f})"
+		)
+		return
+	if not (0.0 < contamination_new < 0.5):
+		raise ValueError(f"COPOD_CONTAMINATION fora de (0, 0.5): {contamination_new}")
+
+	threshold_new = _threshold_from_reference(recalibration["reference"]["train"], contamination_new)
+	holdout = _recalibrate_holdout(recalibration.get("holdout"), meta.get("holdout_diagnostics") or {})
+	_require_finite(
+		{
+			"threshold_degree": threshold_new,
+			"threshold_train_only": holdout.get("threshold_train_only"),
+			"threshold_test_calibrated": holdout.get("threshold_test_calibrated"),
+			"anomaly_rate_test": holdout.get("anomaly_rate_test"),
+			"threshold_delta_abs": holdout.get("threshold_delta_abs"),
+			"threshold_delta_rel": holdout.get("threshold_delta_rel"),
+		}
+	)
+	recalibrated_at = datetime.now().isoformat(timespec="seconds")
+	model = payload["model"]
+	model.threshold_ = threshold_new
+	model.contamination = contamination_new
+	payload["threshold_degree"] = threshold_new
+	payload["contamination"] = contamination_new
+	meta["threshold_degree"] = threshold_new
+	meta["contamination"] = contamination_new
+	meta.setdefault("parameters", {})["contamination"] = contamination_new
+	meta["holdout_diagnostics"] = holdout
+	meta["recalibrated_at"] = recalibrated_at
+	history = list(meta.get("recalibration_history") or [])
+	history.append(
+		{
+			"at": recalibrated_at,
+			"contamination_anterior": contamination_old,
+			"threshold_anterior": threshold_old,
+			"contamination_nova": contamination_new,
+			"threshold_novo": threshold_new,
+		}
+	)
+	meta["recalibration_history"] = history
+	_write_atomic_many(
+		[
+			(MODEL_PATH, lambda path: joblib.dump(payload, path, compress="lz4")),  # type: ignore[arg-type]
+			(
+				MODEL_META_PATH,
+				lambda path: path.write_text(json.dumps(meta, ensure_ascii=True, indent=2, allow_nan=False), encoding="utf-8"),
+			),
+		]
+	)
+	event["threshold_novo"] = threshold_new
+	_log_recalibration(logger, start_time, event)
+	print(
+		f"Recalibracao COPOD (sem retreino): contamination {contamination_old} -> {contamination_new}; "
+		f"threshold_degree {threshold_old:.6f} -> {threshold_new:.6f}"
+	)
+	print(f"Artefato regravado: {MODEL_PATH}; {MODEL_META_PATH}")
+
+
+def _load_recalibration_artifacts() -> tuple[dict[str, Any], dict[str, Any]]:
+	"""Meta e payload do artefato (sem painel_score nem dict_iqr); sem `recalibration` compativel -> RuntimeError."""
+	for path in [MODEL_PATH, MODEL_META_PATH]:
+		if not path.exists():
+			raise FileNotFoundError(f"Arquivo nao encontrado: {path}")
+	with open(MODEL_META_PATH, "r", encoding="utf-8-sig") as fp:
+		meta = json.load(fp)
+	payload = joblib.load(MODEL_PATH)
+	recalibration = payload.get("recalibration") if isinstance(payload, dict) else None
+	if (
+		not isinstance(recalibration, dict)
+		or int(recalibration.get("schema_version", 0) or 0) != RECALIBRATION_SCHEMA_VERSION
+		or "train" not in (recalibration.get("reference") or {})
+		or "threshold_degree" not in payload
+	):
+		raise RuntimeError(
+			f"Artefato {MODEL_PATH} sem suporte a --recalibrate (chave recalibration ausente ou "
+			f"recalibration_schema_version diferente de {RECALIBRATION_SCHEMA_VERSION}). "
+			"Reexecute o treino: python src/models/_copod.py --train-only"
+		)
+	return meta, payload
+
+
+def _artifact_contamination(meta: dict[str, Any], payload: dict[str, Any]) -> float | None:
+	value = payload.get("contamination")
+	if value is None:
+		value = (meta.get("parameters") or {}).get("contamination")
+	return None if value is None else float(value)
+
+
+def _warn_contamination_divergence(logger: Any, meta: dict[str, Any], payload: dict[str, Any]) -> None:
+	"""Score-only: aviso quando a contamination do config difere da do artefato (o score usa o limite do artefato)."""
+	artifact_contamination = _artifact_contamination(meta, payload)
+	if artifact_contamination is None or artifact_contamination == float(COPOD_CONTAMINATION):
+		return
+	message = (
+		f"COPOD_CONTAMINATION do config ({float(COPOD_CONTAMINATION)}) difere da contamination do artefato "
+		f"({artifact_contamination}); o score usa o threshold_degree do artefato. Recalibre sem retreino: "
+		"python src/models/_copod.py --recalibrate"
+	)
+	print(f"AVISO [{Path(__file__).name}]: {message}")
+	now = datetime.now()
+	log_execution_event(
+		logger,
+		executed_file=__file__,
+		process_step="aviso - contamination_divergente",
+		start_time=now,
+		end_time=now,
+		result=json.dumps(
+			{
+				"level": "WARNING",
+				"evento": "contamination_divergente",
+				"mensagem": message,
+				"contamination_config": float(COPOD_CONTAMINATION),
+				"contamination_artefato": artifact_contamination,
+			},
+			ensure_ascii=True,
+		),
+	)
+
+
+def _log_recalibration(logger: Any, start_time: datetime, event: dict[str, Any]) -> None:
+	log_execution_event(
+		logger,
+		executed_file=__file__,
+		process_step="recalibrate - recalcular limite sem retreino",
+		start_time=start_time,
+		end_time=datetime.now(),
+		result=json.dumps(event, ensure_ascii=True),
+	)
+
+
+def _write_atomic_many(items: list[tuple[Path, Any]]) -> None:
+	"""Grava TODOS os arquivos em temporarios no mesmo diretorio e so depois troca cada um com os.replace, na ordem
+	dada (meta por ultimo). Falha em qualquer gravacao (erro, disco cheio, interrupcao) deixa o par payload/meta
+	anterior intacto e remove os temporarios; nunca sobra payload novo com meta antigo nem meta pela metade."""
+	tmp_paths = [path.with_name(f".{path.name}.{os.getpid()}.tmp") for path, _ in items]
+	try:
+		for (_, writer), tmp_path in zip(items, tmp_paths):
+			writer(tmp_path)
+		for (path, _), tmp_path in zip(items, tmp_paths):
+			os.replace(tmp_path, path)
+	finally:
+		for tmp_path in tmp_paths:
+			tmp_path.unlink(missing_ok=True)
+
+
+def _write_json(path: Path, obj: Any) -> None:
+	with open(path, "w", encoding="utf-8") as fp:
+		json.dump(obj, fp, ensure_ascii=True, indent=2, allow_nan=False)
+
+
+def _load_score_artifacts() -> tuple[dict[str, Any], dict[str, Any]]:
+	for path in [MODEL_PATH, MODEL_META_PATH, DICT_IQR_PATH, SCORE_PATH]:
+		if not path.exists():
+			raise FileNotFoundError(f"Arquivo nao encontrado: {path}")
+
+	with open(MODEL_META_PATH, "r", encoding="utf-8-sig") as fp:
+		meta = json.load(fp)
+	schema_version = int(meta.get("score_only_schema_version", 0) or 0)
+	required_meta = ["global_avg", "global_median", "threshold_degree"]
+	if schema_version < SCORE_ONLY_SCHEMA_VERSION or any(meta.get(key) is None for key in required_meta):
+		raise RuntimeError(
+			f"Artefato {MODEL_META_PATH} sem suporte a score-only (score_only_schema_version ausente ou "
+			f"anterior a {SCORE_ONLY_SCHEMA_VERSION}). Reexecute o treino: python src/models/_copod.py"
+		)
+
+	payload = joblib.load(MODEL_PATH)
+	if not isinstance(payload, dict) or "model" not in payload:
+		raise ValueError(f"Artefato {MODEL_PATH} invalido (payload sem 'model'). Reexecute o treino: python src/models/_copod.py")
+	if not isinstance(payload["model"], EcdfOutlierScorer):
+		raise ValueError(
+			f"Artefato {MODEL_PATH} com modelo {type(payload['model']).__name__}; esperado EcdfOutlierScorer. "
+			"Reexecute o treino: python src/models/_copod.py"
+		)
+	expected_features = list(COPOD_FEATURE_COLUMNS)
+	if list(payload.get("feature_names", [])) != expected_features:
+		raise ValueError(
+			f"feature_names do artefato {MODEL_PATH} divergem das features configuradas para o COPOD "
+			f"(artefato={payload.get('feature_names')}; esperado={expected_features}). "
+			"Reexecute o treino: python src/models/_copod.py"
+		)
+	active_features = list(payload.get("active_features", []))
+	if not active_features or any(feature not in expected_features for feature in active_features):
+		raise ValueError(
+			f"active_features do artefato {MODEL_PATH} invalidas ({active_features}). "
+			"Reexecute o treino: python src/models/_copod.py"
+		)
+	if payload.get("threshold_degree") is None:
+		payload["threshold_degree"] = float(meta["threshold_degree"])
+	return meta, payload
+
+
+def _validate_score_features(score_df: pd.DataFrame, active_features: list[str]) -> None:
+	"""Confere o painel_score REAL antes de montar a matriz (mesma regra do _validate_score_artifact do MCD).
+
+	- cada feature ativa do artefato existe no painel e tem ao menos um valor numerico finito (coluna inteira
+	  NaN/texto viraria o valor de preenchimento em todas as linhas e o score seria lixo silencioso) -> ValueError;
+	- feature ativa constante no painel (mais de 1 linha) gera aviso + evento: pode ser legitimo (ex.: painel
+	  curto), mas tambem pode indicar coluna quebrada na geracao do painel.
+	"""
+	missing = [name for name in active_features if name not in score_df.columns]
+	if missing:
+		raise ValueError(f"painel_score sem as features do artefato {MODEL_PATH}: {missing}. Reexecute src/features.py")
+	if len(score_df) == 0:
+		return
+	without_values: list[str] = []
+	constant: list[str] = []
+	for name in active_features:
+		values = pd.to_numeric(score_df[name], errors="coerce").to_numpy(dtype=np.float64)
+		finite = values[np.isfinite(values)]
+		if finite.size == 0:
+			without_values.append(name)
+		elif len(score_df) > 1 and float(finite.min()) == float(finite.max()):
+			constant.append(name)
+	if without_values:
+		raise ValueError(
+			f"painel_score com features sem nenhum valor numerico finito: {without_values}. Verifique src/features.py"
+		)
+	if constant:
+		_warn_event(
+			"score_feature_constante",
+			f"features constantes no painel_score ({len(score_df)} linhas): {constant}",
+			{"features": constant, "score_rows": int(len(score_df))},
+		)
+
+
+def _warn_event(evento: str, mensagem: str, extra: dict[str, Any] | None = None) -> None:
+	"""Aviso impresso e registrado como evento JSON (log_execution_event); nunca texto puro no log."""
+	print(f"AVISO [{Path(__file__).name}]: {mensagem}")
+	now = datetime.now()
+	result: dict[str, Any] = {"level": "WARNING", "evento": evento, "mensagem": mensagem}
+	if extra:
+		result.update(extra)
+	log_execution_event(
+		get_general_logger(__file__),
+		executed_file=__file__,
+		process_step=f"aviso - {evento}",
+		start_time=now,
+		end_time=now,
+		result=json.dumps(result, ensure_ascii=True, default=str),
+	)
+
+
+def _load_score_panel() -> pd.DataFrame:
+	if not SCORE_PATH.exists():
+		raise FileNotFoundError(f"Arquivo nao encontrado: {SCORE_PATH}")
+	return _read_panel(SCORE_PATH)
+
+
+def _load_panels() -> tuple[pd.DataFrame, pd.DataFrame]:
+	"""Paineis do treino (painel_train, painel_test); o painel_score so e lido no score_pipeline."""
+	for path in [TRAIN_PATH, TEST_PATH, DICT_IQR_PATH]:
 		if not path.exists():
 			raise FileNotFoundError(f"Arquivo nao encontrado: {path}")
 
 	train_df = _read_panel(TRAIN_PATH)
 	test_df = _read_panel(TEST_PATH)
-	score_df = _read_panel(SCORE_PATH)
-	return train_df, test_df, score_df
+	return train_df, test_df
 
 
 def _read_panel(path: Path) -> pd.DataFrame:
-	"""Le um painel em parquet selecionando apenas as colunas necessarias."""
 	available_columns = set(pq.ParquetFile(path).schema_arrow.names)
 	selected_columns = [column for column in LOAD_COLUMNS if column in available_columns]
-	return pd.read_parquet(path, columns=selected_columns)
+	return pd.read_parquet(path, engine="pyarrow", columns=selected_columns)
 
 
 def _validate_required_columns(df: pd.DataFrame, label: str) -> None:
-	"""Valida a presenca das colunas obrigatorias no painel informado."""
 	required = [
 		"id",
 		"emp",
@@ -323,30 +673,38 @@ def _validate_required_columns(df: pd.DataFrame, label: str) -> None:
 		"destino",
 		"area_depto",
 		"data_lancto",
+		"tipo_doc_hot",
+		"dias_ultimo",
+		"e_primeiro",
 		"log1p_var_median_3m",
 	]
 	missing = [col for col in required if col not in df.columns]
 	if missing:
 		raise KeyError(f"Colunas obrigatorias ausentes em {label}: {missing}")
 
-	if "mont_mi_z" not in df.columns and "mont_mi_wz" not in df.columns:
-		raise KeyError(f"Coluna obrigatoria ausente em {label}: esperado 'mont_mi_z' ou 'mont_mi_wz'")
+	# contrato de montante: mont_mi_z (feature, mesma coluna no treino e no score) e mont_mi bruto (sinal/referencias)
+	missing_amount = [col for col in AMOUNT_COLUMNS if col not in df.columns]
+	if missing_amount:
+		raise KeyError(
+			f"Colunas de montante ausentes em {label}: {missing_amount}. O contrato exige mont_mi (bruto) e "
+			"mont_mi_z = (mont_mi - media) / desvio da regua do painel_train; reexecute src/features.py"
+		)
 
 
 def _prepare_reference_keys(df: pd.DataFrame) -> pd.DataFrame:
-	"""Normaliza chaves e colunas de referencia para uso consistente no pipeline."""
 	work = df.copy()
 	work["destino"] = work["destino"].astype(str)
+	work["tipo_doc"] = work["tipo_doc"].astype(str)
 	work["area_depto"] = work["area_depto"].fillna("AUTO").astype(str).str.strip().replace("", "AUTO")
-	base_col = "mont_mi" if "mont_mi" in work.columns else "mont_mi_w"
-	if base_col not in work.columns:
-		raise KeyError("Coluna obrigatoria ausente para inferencia de sinal: mont_mi ou mont_mi_w")
-	work["mont_mi"] = pd.to_numeric(work[base_col], errors="coerce")
+	if "mont_mi" not in work.columns:
+		raise KeyError("Coluna obrigatoria ausente para inferencia de sinal: mont_mi (valor bruto)")
+	work["mont_mi"] = pd.to_numeric(work["mont_mi"], errors="coerce")
+	# mont_mi NaN nao tem sinal: fica sem par no dict_iqr e recebe as referencias globais
+	work["sign"] = np.where(work["mont_mi"].isna(), None, np.where(work["mont_mi"].ge(0), "positive", "negative"))
 	return work
 
 
 def _collect_training_metadata(train_full: pd.DataFrame) -> dict[str, Any]:
-	"""Coleta metadados do conjunto de treino para rastreabilidade do modelo."""
 	train_start = pd.to_datetime(train_full["data_lancto"], errors="coerce").min()
 	train_end = pd.to_datetime(train_full["data_lancto"], errors="coerce").max()
 	global_avg, global_median = _build_global_reference_stats(train_full)
@@ -360,27 +718,30 @@ def _collect_training_metadata(train_full: pd.DataFrame) -> dict[str, Any]:
 
 
 def _downsample_training_frame(train_full: pd.DataFrame) -> pd.DataFrame:
-	"""Aplica amostragem estratificada no treino quando o volume excede o limite configurado."""
+	# Amostragem estratificada proporcional por periodo (YYYY-MM) e tipo_doc, sem copiar o frame:
+	# mesmas linhas da implementacao original (mesmo random_state e mesma ordem de estratos).
 	if COPOD_TRAINING_ROWS_CAP <= 0 or len(train_full) <= COPOD_TRAINING_ROWS_CAP:
 		return train_full
 
-	if "data_lancto" not in train_full.columns or "destino" not in train_full.columns:
+	if "data_lancto" not in train_full.columns or "tipo_doc" not in train_full.columns:
 		return (
 			train_full.sample(n=COPOD_TRAINING_ROWS_CAP, random_state=COPOD_RANDOM_STATE)
 			.sort_index(kind="stable")
 			.reset_index(drop=True)
 		)
 
-	work = train_full.copy()
-	work["data_lancto"] = pd.to_datetime(work["data_lancto"], errors="coerce")
-	work["period_ym"] = work["data_lancto"].dt.to_period("M").astype(str)
-	work["stratum"] = work["period_ym"].fillna("unknown") + "|" + work["destino"].astype(str).fillna("?")
-
-	total_rows = len(work)
+	total_rows = len(train_full)
 	if total_rows == 0:
-		return work
+		return train_full
 
-	by_stratum = work.groupby("stratum", sort=False).size().reset_index(name="n")
+	dates = pd.to_datetime(train_full["data_lancto"], errors="coerce")
+	# NaT vira o estrato "unknown" (to_period(...).astype(str) daria "NaT", que fillna nao alcanca)
+	period_ym = dates.dt.to_period("M").astype(str).mask(dates.isna(), "unknown")
+	tipo_doc = train_full["tipo_doc"].astype(str)
+	stratum = (period_ym + "|" + tipo_doc).rename("stratum")
+
+	by_stratum = stratum.to_frame().groupby("stratum", sort=False).size().reset_index(name="n")
+	stratum_order = by_stratum["stratum"].astype(str).tolist()
 	target = int(COPOD_TRAINING_ROWS_CAP)
 	by_stratum["quota_float"] = by_stratum["n"] * (target / total_rows)
 	by_stratum["quota"] = np.floor(by_stratum["quota_float"]).astype(int)
@@ -407,63 +768,54 @@ def _downsample_training_frame(train_full: pd.DataFrame) -> pd.DataFrame:
 			by_stratum["quota"].to_numpy(dtype=np.int64, copy=False).tolist(),
 		)
 	)
-	parts: list[pd.DataFrame] = []
-	for stratum, grp in work.groupby("stratum", sort=False):
-		n_take = quota_map.get(str(stratum), 0)
+	# Amostragem por posicoes (mesma variante de _gmm/_mcd/_fastabod): DataFrame.sample(n, random_state=int) e
+	# RandomState(seed).choice(len, n, replace=False) sobre as posicoes do estrato; os estratos sao percorridos na
+	# ordem de primeira aparicao e o frame e fatiado uma unica vez (sem iloc/concat por estrato).
+	group_positions = stratum.groupby(stratum, sort=False).indices
+	parts: list[np.ndarray] = []
+	for key in stratum_order:
+		n_take = int(quota_map.get(key, 0))
 		if n_take <= 0:
 			continue
-		if n_take >= len(grp):
-			parts.append(grp)
+		positions = np.asarray(group_positions[key], dtype=np.intp)
+		if n_take >= len(positions):
+			parts.append(positions)
 		else:
-			parts.append(grp.sample(n=n_take, random_state=COPOD_RANDOM_STATE))
+			chosen = np.random.RandomState(COPOD_RANDOM_STATE).choice(len(positions), size=n_take, replace=False)
+			parts.append(positions[chosen])
 
-	sampled = pd.concat(parts, axis=0, ignore_index=False) if parts else work.iloc[0:0].copy()
-	if len(sampled) > target:
-		sampled = sampled.sample(n=target, random_state=COPOD_RANDOM_STATE)
-	sampled = sampled.sort_index(kind="stable").reset_index(drop=True)
-	return sampled.drop(columns=["period_ym", "stratum"], errors="ignore")
+	selected = np.concatenate(parts) if parts else np.empty(0, dtype=np.intp)
+	if len(selected) > target:
+		chosen = np.random.RandomState(COPOD_RANDOM_STATE).choice(len(selected), size=target, replace=False)
+		selected = selected[chosen]
+	return train_full.iloc[selected].sort_index(kind="stable").reset_index(drop=True)
 
 
 def _resolve_feature_series(df: pd.DataFrame, feature_name: str) -> pd.Series:
-	"""Resolve a serie de feature correspondente, considerando aliases de coluna."""
-	if feature_name == "mont_mi_z":
-		source_col = "mont_mi_z" if "mont_mi_z" in df.columns else "mont_mi_wz"
-	else:
-		source_col = feature_name
-	if source_col not in df.columns:
-		raise KeyError(f"Coluna obrigatoria ausente para o COPOD: {source_col}")
-	return df[source_col]
+	# sem fallback para mont_mi_wz: treino e score usam a mesma coluna mont_mi_z (contrato de montante)
+	if feature_name not in df.columns:
+		raise KeyError(f"Coluna obrigatoria ausente para o COPOD: {feature_name}")
+	return df[feature_name]
 
 
 def _to_float32_feature(series: pd.Series, fill_value: float) -> np.ndarray:
-	"""Converte uma serie numerica para float32 com tratamento de nulos e infinitos."""
-	values = pd.to_numeric(series, errors="coerce").to_numpy(dtype=np.float64, copy=False)
-	values = np.nan_to_num(values, nan=fill_value, posinf=fill_value, neginf=fill_value)
+	values = pd.to_numeric(series, errors="coerce").to_numpy(dtype=np.float64, copy=True)
+	np.nan_to_num(values, copy=False, nan=fill_value, posinf=fill_value, neginf=fill_value)
 	return values.astype(np.float32, copy=False)
 
 
 def _prepare_scalar_matrix(df: pd.DataFrame, selected_features: list[str] | None = None) -> tuple[np.ndarray, list[str]]:
-	"""Monta a matriz escalar de entrada a partir das colunas numericas configuradas."""
 	feature_names = list(selected_features) if selected_features is not None else list(COPOD_FEATURE_COLUMNS)
 	columns: list[np.ndarray] = []
-	fill_values = {
-		"mont_mi_z": 0.0,
-		"tipo_doc_hot": 0.0,
-		"sin_data": 0.0,
-		"cos_data": 0.0,
-		"dias_ultimo": -1.0,
-		"e_primeiro": 0.0,
-		"log1p_var_median_3m": 0.0,
-	}
 	for feature_name in feature_names:
 		series = _resolve_feature_series(df, feature_name)
-		columns.append(_to_float32_feature(series, fill_value=float(fill_values.get(feature_name, 0.0))))
+		columns.append(_to_float32_feature(series, fill_value=float(FEATURE_FILL_VALUES.get(feature_name, 0.0))))
 
 	if not columns:
 		return np.empty((len(df), 0), dtype=np.float32), feature_names
 
 	matrix = np.column_stack(columns).astype(np.float32, copy=False)
-	matrix = np.nan_to_num(matrix, nan=0.0, posinf=0.0, neginf=0.0)
+	np.nan_to_num(matrix, copy=False, nan=0.0, posinf=0.0, neginf=0.0)
 	np.clip(matrix, -FEATURE_ABS_CLIP, FEATURE_ABS_CLIP, out=matrix)
 	return matrix, feature_names
 
@@ -473,7 +825,6 @@ def _select_active_features(
 	feature_names: list[str],
 	variance_epsilon: float = COPOD_ZERO_VARIANCE_EPSILON,
 ) -> tuple[np.ndarray, list[str], list[str], list[bool], dict[str, float]]:
-	"""Seleciona as features ativas que possuem variancia util para treinamento."""
 	if matrix.ndim != 2:
 		raise ValueError("A matriz de features do COPOD deve ser bidimensional.")
 	if matrix.shape[1] != len(feature_names):
@@ -492,40 +843,192 @@ def _select_active_features(
 	return filtered, active_features, excluded_features, active_mask, feature_variances
 
 
-def _fit_copod(X_train: np.ndarray) -> COPOD:
-	"""Ajusta copod."""
-	model = COPOD(contamination=COPOD_CONTAMINATION, n_jobs=COPOD_N_JOBS)
+def _fit_copod(X_train: np.ndarray) -> EcdfOutlierScorer:
+	model = EcdfOutlierScorer(mode="copod", contamination=COPOD_CONTAMINATION)
 	model.fit(X_train)
 	return model
 
 
-def _score_copod(model: COPOD, score_df: pd.DataFrame, active_features: list[str]) -> tuple[pd.DataFrame, float]:
-	"""Pontua copod."""
-	threshold_degree = float(getattr(model, "threshold_", 0.0))
+def _threshold_from_reference(reference: Any, contamination: float) -> float:
+	"""Limite de decisao = percentil 100 * (1 - contamination) dos graus de referencia (mesma regra do fit do
+	EcdfOutlierScorer). Formula unica do limite: modelo final e auxiliar no treino e --recalibrate."""
+	return float(np.percentile(np.asarray(reference, dtype=np.float64), 100.0 * (1.0 - float(contamination))))
+
+
+def _decision_degrees(model: Any, X: np.ndarray) -> np.ndarray:
+	"""Graus float64 (decision_function) em lotes de COPOD_SCORE_BATCH_SIZE."""
+	n_rows = X.shape[0]
+	degree = np.empty(n_rows, dtype=np.float64)
+	for start in tqdm(range(0, n_rows, COPOD_SCORE_BATCH_SIZE), desc="Aplicando score", unit="lote", leave=False):
+		stop = min(start + COPOD_SCORE_BATCH_SIZE, n_rows)
+		degree[start:stop] = np.asarray(model.decision_function(X[start:stop]), dtype=np.float64)
+	return degree
+
+
+def _score_copod(model: Any, score_df: pd.DataFrame, active_features: list[str]) -> tuple[pd.DataFrame, float]:
+	# ECDF fixada no treino: o score nao depende do lote. Matriz montada uma vez e fatiada por lote;
+	# colunas atribuidas in place (sem copia do painel).
 	X_score, _ = _prepare_scalar_matrix(score_df, selected_features=active_features)
-	atipico_degree = np.asarray(model.decision_function(X_score), dtype=np.float32)
-	predictions = (atipico_degree > threshold_degree).astype(np.int8)
-	out = score_df.copy()
-	out["atipico"] = predictions
-	out["atipico_degree"] = atipico_degree
-	return out, threshold_degree
+	threshold_degree = float(getattr(model, "threshold_", 0.0))
+	degree = _decision_degrees(model, X_score)
+
+	# comparacao em float64 antes do cast da saida para float32
+	score_df["atipico"] = (degree > threshold_degree).astype(np.int8)
+	score_df["atipico_degree"] = degree.astype(np.float32)
+	return score_df, threshold_degree
 
 
-def _calibrate_threshold_test(model: COPOD, test_df: pd.DataFrame, active_features: list[str]) -> float:
-	"""Calibra o limiar de anomalia com base nos scores do painel de teste."""
+def _finite_or_none(value: Any) -> float | None:
+	if value is None:
+		return None
+	value = float(value)
+	return value if np.isfinite(value) else None
+
+
+def _build_holdout_diagnostics(
+	*,
+	enabled: bool,
+	threshold_train_only: float | None = None,
+	threshold_test_calibrated: float | None = None,
+	anomaly_rate_test: float | None = None,
+	n_test: int | None = None,
+) -> dict[str, Any]:
+	"""Bloco holdout_diagnostics do meta. Campos ausentes/nao finitos viram None (JSON null)."""
+	threshold_train_only = _finite_or_none(threshold_train_only)
+	threshold_test_calibrated = _finite_or_none(threshold_test_calibrated)
+	anomaly_rate_test = _finite_or_none(anomaly_rate_test)
+	threshold_delta_abs: float | None = None
+	threshold_delta_rel: float | None = None
+	threshold_stability_warning: bool | None = None
+	if threshold_train_only is not None and threshold_test_calibrated is not None:
+		threshold_delta_abs = abs(threshold_train_only - threshold_test_calibrated)
+		denominator = abs(threshold_train_only)
+		threshold_delta_rel = threshold_delta_abs / denominator if denominator > 0.0 else 0.0
+		threshold_stability_warning = bool(threshold_delta_rel > float(COPOD_THRESHOLD_STABILITY_ALERT))
+	return {
+		"enabled": bool(enabled),
+		"method": HOLDOUT_METHOD_NOTE,
+		"holdout_months": int(TEST_HOLDOUT_MONTHS),
+		"threshold_train_only": threshold_train_only,
+		"threshold_test_calibrated": threshold_test_calibrated,
+		"anomaly_rate_test": anomaly_rate_test,
+		"contamination": float(COPOD_CONTAMINATION),
+		"threshold_delta_abs": threshold_delta_abs,
+		"threshold_delta_rel": threshold_delta_rel,
+		"threshold_stability_warning": threshold_stability_warning,
+		"stability_alert": float(COPOD_THRESHOLD_STABILITY_ALERT),
+		"n_test": None if n_test is None else int(n_test),
+	}
+
+
+def _score_holdout_test(model: Any, test_df: pd.DataFrame, active_features: list[str]) -> np.ndarray:
+	"""Graus float64 do painel_test pelo modelo auxiliar (mesma funcao de score do modelo final); o painel nao e alterado."""
 	if len(test_df) == 0:
-		return 0.0
+		return np.empty(0, dtype=np.float64)
 	X_test, _ = _prepare_scalar_matrix(test_df, selected_features=active_features)
-	test_scores = np.asarray(model.decision_function(X_test), dtype=np.float64)
-	test_scores = test_scores[np.isfinite(test_scores)]
-	if test_scores.size == 0:
-		return 0.0
+	return _decision_degrees(model, X_test)
+
+
+def _summarize_holdout_test(degree: Any, threshold_reference: float) -> tuple[float | None, float | None]:
+	"""(threshold_test_calibrated, anomaly_rate_test) dos graus float64 do painel_test pelo auxiliar: quantil
+	(1 - contamination) dos graus finitos e fracao do painel_test com grau > threshold_reference (threshold do
+	auxiliar; NaN nunca conta como atipico). Compartilhada pelo treino e pelo --recalibrate.
+	"""
+	degree = np.asarray(degree, dtype=np.float64)
+	if degree.size == 0:
+		return None, None
+	anomaly_rate_test = float(np.mean(degree > float(threshold_reference)))
+	finite = degree[np.isfinite(degree)]
+	if finite.size == 0:
+		return None, anomaly_rate_test
 	quantile = min(max(1.0 - float(COPOD_CONTAMINATION), 0.0), 1.0)
-	return float(np.quantile(test_scores, q=quantile))
+	return float(np.quantile(finite, q=quantile)), anomaly_rate_test
+
+
+def _compute_holdout_diagnostics(
+	train_df: pd.DataFrame, test_df: pd.DataFrame
+) -> tuple[dict[str, Any], dict[str, np.ndarray] | None]:
+	"""Ajusta um COPOD auxiliar SO no painel_train (mesmo preparo, cap e selecao de features do modelo final)
+	e mede no painel_test (ultimos TEST_HOLDOUT_MONTHS meses) a estabilidade do threshold e a taxa de alertas
+	fora da amostra. O auxiliar e descartado; o modelo final e o threshold de decisao nao mudam.
+
+	Devolve (bloco holdout_diagnostics, graus do auxiliar {"train", "test"} para o --recalibrate ou None).
+	"""
+	n_test = int(len(test_df))
+	train_fit_df = _downsample_training_frame(train_df)
+	X_all, feature_names = _prepare_scalar_matrix(train_fit_df, selected_features=COPOD_FEATURE_COLUMNS)
+	del train_fit_df
+	X_aux, aux_active_features, _, _, _ = _select_active_features(X_all, feature_names)
+	del X_all
+	if X_aux.shape[0] == 0 or X_aux.shape[1] == 0:
+		return _build_holdout_diagnostics(enabled=True, n_test=n_test), None
+	aux_model = _fit_copod(X_aux)
+	del X_aux
+	aux_train_degree = np.asarray(aux_model.decision_scores_, dtype=np.float64)
+	threshold_train_only = _threshold_from_reference(aux_train_degree, COPOD_CONTAMINATION)
+	test_degree = _score_holdout_test(aux_model, test_df, aux_active_features)
+	threshold_test_calibrated, anomaly_rate_test = _summarize_holdout_test(test_degree, threshold_train_only)
+	holdout = _build_holdout_diagnostics(
+		enabled=True,
+		threshold_train_only=threshold_train_only,
+		threshold_test_calibrated=threshold_test_calibrated,
+		anomaly_rate_test=anomaly_rate_test,
+		n_test=n_test,
+	)
+	return holdout, {"train": aux_train_degree, "test": test_degree}
+
+
+def _recalibrate_holdout(holdout_reference: dict[str, Any] | None, previous: dict[str, Any]) -> dict[str, Any]:
+	"""Bloco holdout_diagnostics com a contamination atual, a partir dos graus persistidos do auxiliar (mesmas funcoes
+	do treino). Sem graus (diagnostico desativado ou auxiliar nao ajustado) so os campos de configuracao mudam."""
+	if not holdout_reference:
+		return _build_holdout_diagnostics(enabled=bool(previous.get("enabled", False)), n_test=previous.get("n_test"))
+	threshold_train_only = _threshold_from_reference(holdout_reference["train"], COPOD_CONTAMINATION)
+	threshold_test_calibrated, anomaly_rate_test = _summarize_holdout_test(holdout_reference["test"], threshold_train_only)
+	return _build_holdout_diagnostics(
+		enabled=True,
+		threshold_train_only=threshold_train_only,
+		threshold_test_calibrated=threshold_test_calibrated,
+		anomaly_rate_test=anomaly_rate_test,
+		n_test=previous.get("n_test"),
+	)
+
+
+def _build_recalibration(reference_train: Any, holdout_reference: dict[str, Any] | None) -> dict[str, Any]:
+	"""Bloco `recalibration` do payload: graus (orientacao de atipico_degree) de onde saem os limites. float64: o
+	limite do treino e o percentil dos graus float64 e so assim o --recalibrate o reproduz exatamente."""
+	return {
+		"schema_version": RECALIBRATION_SCHEMA_VERSION,
+		"degree_orientation": "maior = mais atipico",
+		"reference": {"train": np.asarray(reference_train, dtype=np.float64)},
+		"rule": RECALIBRATION_RULE,
+		"holdout": None
+		if holdout_reference is None
+		else {name: np.asarray(values, dtype=np.float64) for name, values in holdout_reference.items()},
+	}
+
+
+def _format_holdout_log(holdout: dict[str, Any]) -> str:
+	if not holdout.get("enabled"):
+		return "diagnosticos desativados (HOLDOUT_DIAGNOSTICS=False)"
+	keys = [
+		"threshold_train_only",
+		"threshold_test_calibrated",
+		"anomaly_rate_test",
+		"contamination",
+		"threshold_delta_abs",
+		"threshold_delta_rel",
+		"threshold_stability_warning",
+		"n_test",
+	]
+	parts = []
+	for key in keys:
+		value = holdout.get(key)
+		parts.append(f"{key}={value:.6f}" if isinstance(value, float) else f"{key}={value}")
+	return "; ".join(parts)
 
 
 def _compute_degree_stats(values: np.ndarray) -> dict[str, float]:
-	"""Calcula estatisticas descritivas dos scores de anomalia."""
 	arr = np.asarray(values, dtype=np.float64)
 	arr = arr[np.isfinite(arr)]
 	if arr.size == 0:
@@ -552,58 +1055,88 @@ def _compute_degree_stats(values: np.ndarray) -> dict[str, float]:
 	}
 
 
-def _load_iqr_dictionary(path: Path) -> pd.DataFrame:
-	"""Carrega e valida o dicionario IQR usado para enriquecimento de referencia."""
+def _load_iqr_dictionary(path: Path) -> tuple[pd.DataFrame, pd.DataFrame]:
 	with open(path, "r", encoding="utf-8-sig") as fp:
 		payload = json.load(fp)
 
 	dict_pair_df = pd.DataFrame(payload.get("rows", []))
+	dict_1d_df = pd.DataFrame(payload.get("rows_tipo_doc", []))
 
-	required_pair = ["destino", "area_depto", "avg", "median"]
+	required_pair = ["destino", "area_depto", "sign", "avg", "median"]
+	required_1d = ["tipo_doc", "sign", "avg", "median"]
 	missing_pair = [col for col in required_pair if col not in dict_pair_df.columns]
+	missing_1d = [col for col in required_1d if col not in dict_1d_df.columns]
 	if missing_pair:
 		raise KeyError(f"Colunas obrigatorias ausentes no dict_iqr nivel par: {missing_pair}")
+	if missing_1d:
+		raise KeyError(f"Colunas obrigatorias ausentes no dict_iqr nivel 1d: {missing_1d}")
 
-	dict_pair_df = dict_pair_df[["destino", "area_depto", "avg", "median"]].copy()
+	dict_pair_df = dict_pair_df[["destino", "area_depto", "sign", "avg", "median"]].copy()
+	dict_1d_df = dict_1d_df[["tipo_doc", "sign", "avg", "median"]].copy()
 	dict_pair_df["destino"] = dict_pair_df["destino"].astype(str)
-	dict_pair_df["area_depto"] = dict_pair_df["area_depto"].astype(str)
+	# mesma normalizacao do painel (_prepare_reference_keys): strip; nulo/vazio -> "AUTO"
+	dict_pair_df["area_depto"] = dict_pair_df["area_depto"].fillna("AUTO").astype(str).str.strip().replace("", "AUTO")
+	dict_pair_df["sign"] = dict_pair_df["sign"].astype(str)
+	dict_1d_df["tipo_doc"] = dict_1d_df["tipo_doc"].astype(str)
+	dict_1d_df["sign"] = dict_1d_df["sign"].astype(str)
 	for col in ["avg", "median"]:
 		dict_pair_df[col] = pd.to_numeric(dict_pair_df[col], errors="coerce")
-	if dict_pair_df["median"].isna().all():
-		raise ValueError("Dicionario IQR invalido: coluna 'median' sem valores validos")
-	return dict_pair_df
+		dict_1d_df[col] = pd.to_numeric(dict_1d_df[col], errors="coerce")
+	return dict_pair_df, dict_1d_df
 
 
 def _enrich_with_reference_stats(
 	result_df: pd.DataFrame,
 	dict_pair_df: pd.DataFrame,
+	dict_1d_df: pd.DataFrame,
+	global_avg: float,
+	global_median: float,
 ) -> pd.DataFrame:
-	"""Enriquece os resultados com estatisticas de referencia por destino e area_depto."""
 	pair_stats = dict_pair_df.rename(columns={"avg": "avg_pair", "median": "median_pair"})
+	global_stats = dict_1d_df.rename(columns={"avg": "avg_1d", "median": "median_1d"})
 
 	enriched = result_df.merge(
 		pair_stats,
-		on=["destino", "area_depto"],
+		on=["destino", "area_depto", "sign"],
 		how="left",
 		validate="many_to_one",
 	)
-	enriched["avg"] = enriched["avg_pair"]
-	enriched["median"] = enriched["median_pair"]
+	enriched = enriched.merge(
+		global_stats,
+		on=["tipo_doc", "sign"],
+		how="left",
+		validate="many_to_one",
+	)
+	enriched["avg"] = enriched["avg_pair"].combine_first(enriched["avg_1d"]).fillna(global_avg)
+	enriched["median"] = enriched["median_pair"].combine_first(enriched["median_1d"]).fillna(global_median)
 	return enriched
 
 
+def _enrich_anomalies(result_df: pd.DataFrame, global_avg: float, global_median: float) -> pd.DataFrame:
+	# Filtra atipico == 1 ANTES dos merges (merge left many_to_one nao altera contagem).
+	anomalies = result_df.loc[result_df["atipico"] == 1]
+	dict_pair_df, dict_1d_df = _load_iqr_dictionary(DICT_IQR_PATH)
+	enriched = _enrich_with_reference_stats(anomalies, dict_pair_df, dict_1d_df, global_avg, global_median)
+	return enriched.loc[:, OUTPUT_COLUMNS].reset_index(drop=True)
+
+
 def _build_global_reference_stats(train_full: pd.DataFrame) -> tuple[float, float]:
-	"""Calcula media e mediana globais para fallback de referencias monetarias."""
-	base_col = "mont_mi_w" if "mont_mi_w" in train_full.columns else "mont_mi"
-	series = pd.to_numeric(train_full[base_col], errors="coerce").dropna()
+	series = pd.to_numeric(train_full["mont_mi"], errors="coerce").dropna()
 	if series.empty:
 		return 0.0, 0.0
 	return float(series.mean()), float(series.median())
 
 
+def _require_finite(values: dict[str, float | None]) -> None:
+	# None (diagnostico nao calculado) e aceito e gravado como null
+	invalid = {key: value for key, value in values.items() if value is not None and not np.isfinite(float(value))}
+	if invalid:
+		raise ValueError(f"Valores nao finitos nao podem ser persistidos no meta do COPOD: {invalid}")
+
+
 def _persist_model(
 	*,
-	model: COPOD,
+	model: Any,
 	feature_names: list[str],
 	active_features: list[str],
 	excluded_features: list[str],
@@ -611,20 +1144,29 @@ def _persist_model(
 	feature_variances: dict[str, float],
 	training_meta: dict[str, Any],
 	threshold_train_model: float,
-	threshold_test_calibrated: float,
-	threshold_delta_abs: float,
-	threshold_delta_rel: float,
-	score_rows: int,
-	anomaly_rows: int,
-	drift_stats_all: dict[str, float],
-	drift_stats_anomalies: dict[str, float],
+	holdout: dict[str, Any],
 	train_rows_after_downsampling: int,
-	n_jobs_effective: int,
-	pyod_version: str,
+	holdout_reference: dict[str, np.ndarray] | None = None,
 ) -> None:
-	"""Persiste o modelo treinado e os metadados de execucao."""
-	MODELS_DIR.mkdir(parents=True, exist_ok=True)
-	threshold_stability_warning = bool(float(threshold_delta_rel) > 0.10)
+	"""Payload joblib + meta. `recalibration` guarda model.decision_scores_ (limite do treino) e os graus do
+	auxiliar (holdout_reference) para o --recalibrate."""
+	MODEL_ARTIFACTS_DIR.mkdir(parents=True, exist_ok=True)
+	threshold_degree = float(threshold_train_model)
+	holdout = dict(holdout)
+	global_avg = float(training_meta["global_avg"])
+	global_median = float(training_meta["global_median"])
+	_require_finite(
+		{
+			"threshold_degree": threshold_degree,
+			"threshold_train_only": holdout.get("threshold_train_only"),
+			"threshold_test_calibrated": holdout.get("threshold_test_calibrated"),
+			"anomaly_rate_test": holdout.get("anomaly_rate_test"),
+			"threshold_delta_abs": holdout.get("threshold_delta_abs"),
+			"threshold_delta_rel": holdout.get("threshold_delta_rel"),
+			"global_avg": global_avg,
+			"global_median": global_median,
+		}
+	)
 	payload = {
 		"model": model,
 		"feature_names": feature_names,
@@ -632,36 +1174,32 @@ def _persist_model(
 		"excluded_features": excluded_features,
 		"active_mask": active_mask,
 		"feature_variances": feature_variances,
-		"features_dropped_constant": excluded_features,
-		"fill_values": {
-			"mont_mi_z": 0.0,
-			"tipo_doc_hot": 0.0,
-			"sin_data": 0.0,
-			"cos_data": 0.0,
-			"dias_ultimo": -1.0,
-			"e_primeiro": 0.0,
-			"log1p_var_median_3m": 0.0,
-		},
-		"threshold_train_model": threshold_train_model,
-		"threshold_test_calibrated": threshold_test_calibrated,
-		"threshold_delta_abs": threshold_delta_abs,
-		"threshold_delta_rel": threshold_delta_rel,
-		"threshold_stability_warning": threshold_stability_warning,
-		"scoring_mode": "full_batch",
-		"n_jobs": int(COPOD_N_JOBS),
-		"n_jobs_effective": int(n_jobs_effective),
-		"n_jobs_regulatory_rationale": N_JOBS_REGULATORY_RATIONALE,
-		"pyod_version": pyod_version,
+		"scoring_mode": "batched",
+		"score_batch_size": int(COPOD_SCORE_BATCH_SIZE),
+		"threshold_degree": threshold_degree,
+		"contamination": float(COPOD_CONTAMINATION),
+		"score_only_schema_version": SCORE_ONLY_SCHEMA_VERSION,
+		"global_avg": global_avg,
+		"global_median": global_median,
+		"implementation": IMPLEMENTATION_NOTE,
+		"recalibration_schema_version": RECALIBRATION_SCHEMA_VERSION,
+		"recalibration": _build_recalibration(model.decision_scores_, holdout_reference),
 	}
-	joblib.dump(payload, MODEL_PATH, compress="lz4")  # type: ignore[arg-type]
-
 	meta = {
 		"model_type": "COPOD",
 		"created_at": datetime.now().isoformat(timespec="seconds"),
+		"score_only_schema_version": SCORE_ONLY_SCHEMA_VERSION,
+		"recalibration_schema_version": RECALIBRATION_SCHEMA_VERSION,
+		"threshold_degree": threshold_degree,
+		"contamination": float(COPOD_CONTAMINATION),
+		"global_avg": global_avg,
+		"global_median": global_median,
+		"implementation": IMPLEMENTATION_NOTE,
+		"pyod_version": PYOD_VERSION,
+		"pyod_role": "referencia da formulacao; nao usado no fit nem no scoring",
 		"input_files": {
 			"train": str(TRAIN_PATH),
 			"test": str(TEST_PATH),
-			"score": str(SCORE_PATH),
 			"dict_iqr": str(DICT_IQR_PATH),
 		},
 		"output_files": {
@@ -672,79 +1210,97 @@ def _persist_model(
 		},
 		"parameters": {
 			"contamination": COPOD_CONTAMINATION,
-			"n_jobs": int(COPOD_N_JOBS),
+			"n_jobs": None,
+			"n_jobs_note": "nao aplicavel: EcdfOutlierScorer pontua com searchsorted single-thread",
 			"training_rows_cap": COPOD_TRAINING_ROWS_CAP,
+			"score_batch_size": int(COPOD_SCORE_BATCH_SIZE),
 			"zero_variance_epsilon": COPOD_ZERO_VARIANCE_EPSILON,
-			"threshold_degree": threshold_train_model,
 		},
-		"scoring_mode": "full_batch",
-		"n_jobs": int(COPOD_N_JOBS),
-		"n_jobs_effective": int(n_jobs_effective),
-		"n_jobs_regulatory_rationale": N_JOBS_REGULATORY_RATIONALE,
-		"pyod_version": pyod_version,
+		"scoring_mode": "batched",
+		"amount_contract": AMOUNT_CONTRACT_NOTE,
+		"feature_fill_values": {name: float(FEATURE_FILL_VALUES[name]) for name in feature_names if name in FEATURE_FILL_VALUES},
+		"feature_fill_note": "valores ausentes ou infinitos de cada feature sao substituidos por feature_fill_values antes do fit e do score",
 		"configured_features": feature_names,
 		"configured_features_count": len(feature_names),
-		"feature_inclusion_rationale": FEATURE_INCLUSION_RATIONALE,
 		"active_features": active_features,
 		"active_features_count": len(active_features),
 		"excluded_features": excluded_features,
 		"active_mask": active_mask,
 		"feature_variances": feature_variances,
-		"features_dropped_constant": excluded_features,
-		"threshold_train_model": threshold_train_model,
-		"threshold_test_calibrated": threshold_test_calibrated,
-		"threshold_delta_abs": threshold_delta_abs,
-		"threshold_delta_rel": threshold_delta_rel,
-		"threshold_stability_warning": threshold_stability_warning,
+		"holdout_diagnostics": holdout,
+		"threshold_decision_note": "threshold de decisao = threshold do modelo final (painel_train + painel_test); holdout_diagnostics e apenas informativo",
 		"training_rows": training_meta["training_rows_total"],
-		"training_rows_fit": min(training_meta["training_rows_total"], COPOD_TRAINING_ROWS_CAP),
-		"train_rows_after_downsampling": train_rows_after_downsampling,
-		"score_rows": int(score_rows),
-		"anomaly_rows": int(anomaly_rows),
-		"drift_stats_all": drift_stats_all,
-		"drift_stats_anomalies": drift_stats_anomalies,
+		"training_rows_fit": int(train_rows_after_downsampling),
 		"training_period": {
 			"start": training_meta["training_period_start"],
 			"end": training_meta["training_period_end"],
 		},
-		"fit_sampling": "estratificado proporcional por periodo (YYYY-MM) e destino",
+		"fit_sampling": "estratificado proporcional por periodo (YYYY-MM) e tipo_doc",
 		"feature_selection": "exclui colunas com variancia nula ou nao finita antes do fit e do score",
-		"reference_stats_source": "dict_iqr.json por par destino-area_depto",
-		"anomaly_degree_def": "decision_function output - maior = mais anomalo",
+		"reference_stats_source": "dict_iqr.json com fallback para tipo_doc e media/mediana global do treino",
+		"anomaly_degree_definition": "decision_function: soma por feature de max(U_skew, (U_l + U_r) / 2) com U = -log(ECDF do treino); maior = mais anomalo",
 		"output_filter": "apenas registros com atipico = 1",
 	}
-	with open(MODEL_META_PATH, "w", encoding="utf-8") as fp:
-		json.dump(meta, fp, ensure_ascii=True, indent=2)
+	# payload e meta gravados em temporarios e trocados com os.replace (meta por ultimo): falha no meio da escrita
+	# deixa o artefato anterior intacto, nunca payload novo com meta antigo/truncado.
+	_write_atomic_many(
+		[
+			(MODEL_PATH, lambda path: joblib.dump(payload, path, compress="lz4")),  # type: ignore[arg-type]
+			(MODEL_META_PATH, lambda path: _write_json(path, meta)),
+		]
+	)
 
 
 def _save_outputs(df: pd.DataFrame) -> None:
-	"""Salva os resultados finais em parquet e csv."""
 	OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 	_save_parquet(df, OUTPUT_PARQUET_PATH)
 	_save_csv_brl(df, OUTPUT_CSV_PATH)
 
 
 def _save_parquet(df: pd.DataFrame, path: Path) -> None:
-	"""Salva o dataframe em arquivo parquet com compressao."""
 	table = pa.Table.from_pandas(df, preserve_index=False)
 	pq.write_table(table, path, compression="snappy")
 
 
+def _format_brl_series(series: pd.Series) -> pd.Series:
+	# Serie vazia ou sem valores numericos: o acessor .str falharia em dtype nao-string.
+	if not pd.to_numeric(series, errors="coerce").notna().any():
+		return pd.Series("", index=series.index, dtype=object)
+	values = pd.to_numeric(series, errors="coerce").astype(np.float64)
+	mask = values.notna()
+	out = pd.Series("", index=series.index, dtype=object)
+	out[mask] = values[mask].map("{:,.2f}".format).str.translate(BRL_TRANSLATION)
+	return out
+
+
 def _save_csv_brl(df: pd.DataFrame, path: Path) -> None:
-	"""Salva o dataframe em CSV no padrao brasileiro."""
 	csv_df = df.copy()
 	csv_df["data_lancto"] = pd.to_datetime(csv_df["data_lancto"], errors="coerce").dt.strftime("%d/%m/%Y")
-	fixed_format_columns = {"mont_mi", "mont_mi_z", "atipico_degree", "avg", "median"}
-	shap_columns = [col for col in csv_df.columns if col.lower().startswith("shap")]
-	columns_to_format = [
-		col for col in csv_df.columns if col in fixed_format_columns or col in shap_columns
-	]
-	for col in columns_to_format:
-		csv_df[col] = _format_brl_series(csv_df[col])
+	for col in ["mont_mi", "mont_mi_z", "atipico_degree", "avg", "median"]:
+		if col in csv_df.columns:
+			csv_df[col] = _format_brl_series(csv_df[col])
 	csv_df.to_csv(path, sep=";", encoding="utf-8", index=False)
 
 
 if __name__ == "__main__":
-	main()
+	import argparse
 
-
+	parser = argparse.ArgumentParser(description="Treina e pontua o COPOD (padrao), apenas treina (--train-only), apenas pontua painel_score com o artefato treinado (--score-only) ou recalibra o limite com a contamination do config sem retreino (--recalibrate).")
+	mode = parser.add_mutually_exclusive_group()
+	mode.add_argument(
+		"--score-only",
+		action="store_true",
+		help="Pontua apenas painel_score usando o artefato treinado em model_artifacts/, sem treinar.",
+	)
+	mode.add_argument(
+		"--train-only",
+		action="store_true",
+		help="Apenas treina e persiste o artefato (painel_train + painel_test); nao le painel_score.",
+	)
+	mode.add_argument(
+		"--recalibrate",
+		action="store_true",
+		help="Recalcula threshold_degree com COPOD_CONTAMINATION atual a partir dos graus de referencia do treino; nao retreina, nao le paineis, nao pontua.",
+	)
+	args = parser.parse_args()
+	main(score_only=args.score_only, train_only=args.train_only, recalibrate=args.recalibrate)

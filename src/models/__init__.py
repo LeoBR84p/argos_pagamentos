@@ -1,1 +1,1 @@
-"""Pacote de modulos e artefatos de modelos."""
+"""Model modules and artifacts package."""
