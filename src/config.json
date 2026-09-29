@@ -2,9 +2,9 @@
   "_meta": {
     "generator": "convert_config2json.py",
     "source": "config.py",
-    "generated_at": "2026-09-29T11:08:38",
+    "generated_at": "2026-09-29T11:58:54",
     "description": "Parametros globais e por modelo extraidos de config.py",
-    "config_sha256": "352989d0b66d9a84521adb9d169cedf92f7f073a0249ffd1cc7cc70295ac6bc6"
+    "config_sha256": "430d85e1ae55fe1db663efe1f4063d6ad1700bc042d0c2b7e8c5324249b16473"
   },
   "globals": {
     "autoencoder_oov_train_rate": 0.01,
@@ -354,7 +354,7 @@
       "threshold_stability_alert": 0.1
     },
     "copod": {
-      "contamination": 0.0325,
+      "contamination": 0.0164,
       "random_state": 67,
       "score_batch_size": 250000,
       "threshold_stability_alert": 0.1,
@@ -362,7 +362,7 @@
       "zero_variance_epsilon": 1e-12
     },
     "ecod": {
-      "contamination": 0.0441,
+      "contamination": 0.04,
       "feature_columns": [
         "mont_mi_z",
         "tipo_doc_hot",
@@ -377,7 +377,7 @@
       "zero_variance_epsilon": 1e-12
     },
     "eif": {
-      "contamination": 0.0406,
+      "contamination": 0.0483,
       "max_depth": 8,
       "max_samples": 256,
       "n_estimators": 200,
@@ -404,7 +404,7 @@
       "training_rows_cap": 20000
     },
     "gmm": {
-      "contamination": 0.028,
+      "contamination": 0.032,
       "covariance_type": "full",
       "max_iter": 100,
       "n_components_candidates": [
@@ -497,7 +497,7 @@
     "knn": {
       "algorithm": "brute",
       "block_search": true,
-      "contamination": 0.0239,
+      "contamination": 0.0432,
       "holdout_test_sample": 250000,
       "leaf_size": 30,
       "method": "largest",
@@ -526,7 +526,7 @@
       "training_rows_cap": 1000000
     },
     "mcd": {
-      "contamination": 0.0283,
+      "contamination": 0.0468,
       "random_state": 67,
       "score_batch_size": 250000,
       "store_precision": true,
