@@ -25,13 +25,13 @@ TORCH_NUM_THREADS = N_JOBS
 # início e fim do período de interesse
 START_TRAIN = "2024-01-01"
 END_TRAIN = "2025-12-31"
-START_SCORE = "2026-05-01"
-END_SCORE = "2026-05-31"
+START_SCORE = "2026-01-01"
+END_SCORE = "2026-06-30"
 
 # parâmetros SAP (ingestion.py: extração FBL1N)
 VARIANTE = "DECOIPAG"
-DATA_DE = "2026-05-01"
-DATA_ATE = "2026-05-31"
+DATA_DE = "2024-01-01"
+DATA_ATE = "2026-06-30"
 
 # tipo_doc automatico
 
