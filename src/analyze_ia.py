@@ -186,7 +186,7 @@ def main() -> None:
         llm_error_count = 0
         first_non_proxy_error_logged = False
         group_cols = ["emp", "no_doc", "data_lancto"]
-        grouped_records = list(enriched.groupby(group_cols, dropna=False, sort=False))
+        grouped_records = list(enriched.groupby(group_cols, dropna=False, sort=False, observed=True))
         total_groups = len(grouped_records)
 
         for (emp_key, no_doc_key, _data_key), group_df in tqdm(
@@ -891,11 +891,11 @@ def _attach_ids(analysis_df: pd.DataFrame, painel_df: pd.DataFrame) -> pd.DataFr
 
     candidates = painel[key_cols + ["id", "mont_mi"]].copy()
     candidates["__cand_order"] = (
-        candidates.groupby(key_cols, dropna=False, observed=False).cumcount()
+        candidates.groupby(key_cols, dropna=False, observed=True).cumcount()
     )
 
     group_sizes = (
-        candidates.groupby(key_cols, dropna=False, observed=False)
+        candidates.groupby(key_cols, dropna=False, observed=True)
         .size()
         .rename("__cand_count")
         .reset_index()

@@ -1,5 +1,6 @@
 import sys
 import tempfile
+import tracemalloc
 import unittest
 import os
 from pathlib import Path
@@ -1094,6 +1095,29 @@ class TestAnalyzeIAPagamentos(unittest.TestCase):
 		painel_df = pd.DataFrame([{**keys, "id": "1", "mont_mi": 10.0}, {**keys, "id": "2", "mont_mi": 50.0}])
 		result = analyze_ia._attach_ids(analysis_df, painel_df)
 		self.assertEqual(result.iloc[0]["id"], "2")
+
+	def test_attach_ids_categorical_keys_use_only_observed_groups(self):
+		"""Chaves category nao geram produto cartesiano das categorias (observed=True)."""
+		cats = [f"C{i}" for i in range(150)]
+		painel_df = pd.DataFrame({
+			"id": ["1", "2"],
+			"emp_key": pd.Categorical(["E1", "E1"]),
+			"no_doc_key": pd.Categorical(["D1", "D2"], categories=cats + ["D1", "D2"]),
+			"data_lancto_key": [pd.Timestamp("2026-01-01")] * 2,
+			"destino": pd.Categorical(["100", "200"], categories=cats + ["100", "200"]),
+			"area_depto": pd.Categorical(["ADM", "ADM"], categories=cats + ["ADM"]),
+			"mont_mi": [10.0, 20.0],
+		})
+		analysis_df = painel_df.drop(columns=["id"]).iloc[[1]].reset_index(drop=True)
+		# Com observed=False o groupby materializaria ~150^3 combinacoes (centenas de MB); no caso real, MemoryError.
+		tracemalloc.start()
+		try:
+			result = analyze_ia._attach_ids(analysis_df, painel_df)
+			_, peak_bytes = tracemalloc.get_traced_memory()
+		finally:
+			tracemalloc.stop()
+		self.assertEqual(result.iloc[0]["id"], "2")
+		self.assertLess(peak_bytes, 20 * 1024 * 1024)
 
 	def test_attach_ids_without_candidate_returns_blank_id(self):
 		analysis_df = pd.DataFrame([{"emp_key": "E1", "no_doc_key": "D1", "data_lancto_key": pd.Timestamp("2026-01-01"),
